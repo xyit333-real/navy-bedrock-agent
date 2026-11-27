@@ -1,0 +1,1075 @@
+'use strict'
+const { describe, it } = require('node:test')
+const assert = require('assert')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+const { EventEmitter } = require('events')
+
+const { loadConfig } = require('../src/config')
+const { buildAgentOptions, createRealmPicker } = require('../src/connect')
+const { toGeminiTools, toOpenAITools, toAnthropicTools, rankGeminiCandidates, modelCooldowns } = require('../src/llm')
+const { TOOL_DEFINITIONS, isMatureCrop, dropItems } = require('../src/skills')
+const { MemoryStore } = require('../src/memory')
+const {
+  RealmBrain,
+  shouldRespondToChat,
+  cleanCommandText,
+  parseFallbackCommand,
+  nextSurvivalStep
+} = require('../src/brain')
+const { classifyPhobia, findNearestPhobia, checkChatEasterEgg, isOpenDoorOrGate } = require('../src/quirks')
+
+
+describe('@bedboo/realm-ai survival & recovery', () => {
+  it('tracks inventory gains near players and avoids furnace-less smelt loops', () => {
+    const { buildWorldState } = require('../src/state')
+    let items = [{ name: 'cinnabar', count: 1 }, { name: 'cobblestone', count: 64 }]
+    const fakeBot = {
+      username: 'NavyBench6484',
+      health: 20,
+      food: 20,
+      time: { timeOfDay: 1000 },
+      entity: { position: { x: 0, y: 70, z: 0, distanceTo: (p) => Math.hypot(p.x, p.y - 70, p.z) } },
+      entities: {
+        1: { type: 'player', username: 'jankboteko1153', position: { x: 2, y: 70, z: 0, distanceTo: (p) => Math.hypot(p.x - 2, p.y - 70, p.z) } }
+      },
+      inventory: {
+        items: () => items,
+        slots: [],
+        emptySlotCount: () => 4
+      },
+      registry: { blocksByName: {} }
+    }
+    const gainMemPath = path.join(os.tmpdir(), `realm-ai-gain-mem-${Date.now()}.json`)
+    try {
+      const brain = new RealmBrain({
+        agent: { bot: fakeBot },
+        llm: { configured: false },
+        memory: new MemoryStore(gainMemPath),
+        config: { autonomousPlay: false },
+        log: () => {}
+      })
+
+      // Initial snapshot ignores starting backpack
+      brain.syncInventoryDiff(fakeBot, 1000)
+      assert.strictEqual(brain.recentItemGains.length, 0)
+
+      // Receiving items near player records delta + merges quick multi-item pickups
+      items = [...items, { name: 'bread', count: 3 }, { name: 'diamond', count: 1 }]
+      brain.syncInventoryDiff(fakeBot, 2000)
+      items = items.map(i => i.name === 'bread' ? { name: 'bread', count: 6 } : i)
+      brain.syncInventoryDiff(fakeBot, 3500)
+
+      assert.strictEqual(brain.recentItemGains.length, 2)
+      assert.deepStrictEqual(brain.recentItemGains[0], { item: 'bread', count: 6, at: 3500, nearPlayer: 'jankboteko1153' })
+      assert.deepStrictEqual(brain.recentItemGains[1], { item: 'diamond', count: 1, at: 2000, nearPlayer: 'jankboteko1153' })
+
+      const snap = buildWorldState({ bot: fakeBot }, { recentItemGains: brain.recentItemGains })
+      assert.strictEqual(snap.freeInventorySlots, 4)
+      assert.strictEqual(snap.recentItemGains.length, 2)
+      assert.strictEqual(snap.recentItemGains[0].nearPlayer, 'jankboteko1153')
+    } finally {
+      fs.rmSync(gainMemPath, { force: true })
+    }
+
+    // Crafts a furnace when holding raw iron + coal + cobblestone without a furnace, and respects skipSmelt
+    const noFurnaceBot = {
+      food: 20,
+      time: { timeOfDay: 1000 },
+      inventory: {
+        items: () => [
+          { name: 'iron_pickaxe', count: 1 },
+          { name: 'stone_sword', count: 1 },
+          { name: 'raw_iron', count: 6 },
+          { name: 'coal', count: 4 },
+          { name: 'cobblestone', count: 16 }
+        ],
+        slots: []
+      }
+    }
+    assert.deepStrictEqual(nextSurvivalStep(noFurnaceBot), {
+      name: 'obtain_item',
+      args: { item: 'furnace', count: 1 }
+    })
+    const skipped = nextSurvivalStep(noFurnaceBot, { skipSmelt: true })
+    assert.notStrictEqual(skipped.name, 'smelt_item')
+  })
+
+  it('defaults to following/protecting online players, returns to following after bounded tasks, asks for food when out, and claims home beds', async () => {
+    const fs = require('fs')
+    const os = require('os')
+    const path = require('path')
+    const { EventEmitter } = require('events')
+    const { Vec3 } = require('vec3')
+    const combatMod = require('@bedboo/agent/src/skills/combat')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const { RealmBrain } = require('../src/brain')
+    const { MemoryStore } = require('../src/memory')
+    const { followPlayer, findThreatNearEscort, claimNearbyBed, tendAnimals } = require('../src/skills')
+
+    const tmpMemPath = path.join(os.tmpdir(), `navy-escort-${Date.now()}.json`)
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origEquip = combatMod.equipForCombat
+    const origFight = combatMod.fight
+    navigateMod.ensurePathfinder = () => {}
+    navigateMod.movements = () => ({})
+
+    try {
+      // 1. Default idle behavior: follows online player instead of digging for iron, falls back to survival only when solo
+      const mem = new MemoryStore(tmpMemPath)
+      mem.setNote('home_bed', 'Bed at x:1701 y:79 z:1769')
+      mem.setLastBed({ x: 741, y: 67, z: 862 })
+
+      const activatedBeds = []
+      const idleRuns = []
+      const escortBot = new EventEmitter()
+      escortBot.username = 'NavyBench6484'
+      escortBot.health = 20
+      escortBot.food = 18
+      escortBot.game = { dimension: 'overworld' }
+      escortBot.time = { timeOfDay: 4000 }
+      escortBot.entity = { position: new Vec3(1700, 79, 1768) }
+      escortBot.entities = {
+        10: { id: 10, type: 'player', username: 'vinifishy', position: new Vec3(1704, 79, 1770) }
+      }
+      escortBot.players = { vinifishy: { username: 'vinifishy', entity: escortBot.entities[10] } }
+      escortBot.inventory = { emptySlotCount: () => 28, items: () => [{ name: 'iron_pickaxe', count: 1 }, { name: 'iron_sword', count: 1 }], slots: [] }
+      escortBot.registry = { blocksByName: { bed: { id: 26 } }, itemsByName: {} }
+      escortBot.isABed = (b) => b?.name === 'bed'
+      escortBot.parseBedMetadata = () => ({ occupied: false, part: false, facing: 0, headOffset: new Vec3(0, 0, 1) })
+      escortBot.blockAt = (p) => {
+        if (Math.floor(p.x) === 1701 && Math.floor(p.y) === 79 && Math.floor(p.z) === 1769) {
+          return { name: 'bed', position: new Vec3(1701, 79, 1769), boundingBox: 'block', diggable: true }
+        }
+        return { name: p.y < 79 ? 'stone' : 'air', position: p, boundingBox: p.y < 79 ? 'block' : 'empty' }
+      }
+      escortBot.activateBlock = async (b) => { activatedBeds.push(b.position) }
+      escortBot.pathfinder = { setGoal: () => {}, setMovements: () => {} }
+      escortBot.clearControlStates = () => {}
+      const escortSpoken = []
+      escortBot.chat = (m) => escortSpoken.push(m)
+      const escortLogs = []
+
+      const escortBrain = new RealmBrain({
+        agent: { bot: escortBot, _abortTask: () => {} },
+        llm: { configured: false },
+        memory: mem,
+        config: {
+          autonomousPlay: true,
+          joinGreeting: false,
+          joinStandbyMs: 0,
+          idleDelayMs: 0,
+          autoLight: false,
+          autoSortDump: false,
+          botTrigger: '',
+          owners: []
+        },
+        log: (m) => escortLogs.push(m)
+      })
+      escortBrain.start()
+      // Startup synced home_bed note -> lastBed (1701, 79, 1769) instead of stale (741, 67, 862)
+      assert.deepStrictEqual(
+        { x: mem.getLastBed().x, y: mem.getLastBed().y, z: mem.getLastBed().z },
+        { x: 1701, y: 79, z: 1769 }
+      )
+
+      // Boat dismount physicsTick should NOT report a false stall
+      escortBrain.health.physicsTicks = 5
+      escortBrain.health.lastPhysicsTickAt = Date.now() - 90000
+      escortBrain._wasInVehicle = true
+      escortBot.emit('physicsTick')
+      assert.strictEqual(escortBrain.health.maxPhysicsGapMs, 0)
+      assert.ok(!escortLogs.some(l => l.includes('RECOVERED after')))
+
+      escortBrain.executeTool = async (name, args) => {
+        idleRuns.push({ name, args })
+        return { ok: true }
+      }
+      escortBrain._idlePausedUntil = 0
+      await escortBrain.runIdleCycle()
+      // Claimed home_bed once on idle AND chose follow_player instead of mining raw_iron!
+      assert.strictEqual(activatedBeds.length, 1)
+      assert.strictEqual(idleRuns.length, 1)
+      assert.deepStrictEqual(idleRuns[0], { name: 'follow_player', args: { username: 'vinifishy', range: 3 } })
+
+      // When zero other players are online, solo survival progression still runs
+      escortBot.entities = {}
+      escortBot.players = {}
+      idleRuns.length = 0
+      await escortBrain.runIdleCycle()
+      assert.strictEqual(idleRuns.length, 1)
+      assert.notStrictEqual(idleRuns[0].name, 'follow_player')
+      escortBrain.stop()
+
+      // 2. Post-task return to following + standing escort preservation ("follow jank" -> "tend animals" -> resumes "follow jank") + explicit stop hold
+      const cmdHistory = []
+      let llmCallIdx = 0
+      const cmdBot = new EventEmitter()
+      cmdBot.username = 'NavyBench6484'
+      cmdBot.health = 20
+      cmdBot.food = 20
+      cmdBot.game = { dimension: 'overworld' }
+      cmdBot.time = { timeOfDay: 5000 }
+      cmdBot.entity = { position: new Vec3(100, 64, 100) }
+      cmdBot.entities = {
+        1: { id: 1, type: 'player', username: 'vinifishy', position: new Vec3(102, 64, 100) },
+        2: { id: 2, type: 'player', username: 'jankboteko1153', position: new Vec3(105, 64, 102) }
+      }
+      cmdBot.players = {
+        vinifishy: { username: 'vinifishy', entity: cmdBot.entities[1] },
+        jankboteko1153: { username: 'jankboteko1153', entity: cmdBot.entities[2] }
+      }
+      cmdBot.inventory = { emptySlotCount: () => 30, items: () => [], slots: [] }
+      cmdBot.registry = { blocksByName: {}, itemsByName: {} }
+      cmdBot.pathfinder = { setGoal: () => {}, setMovements: () => {} }
+      cmdBot.clearControlStates = () => {}
+      cmdBot.chat = () => {}
+
+      const cmdBrain = new RealmBrain({
+        agent: { bot: cmdBot, _abortTask: () => {} },
+        llm: {
+          configured: true,
+          complete: async () => {
+            llmCallIdx++
+            // Command 1: "mine 6 coal" (2 turns: mine_blocks -> say)
+            if (llmCallIdx === 1) return { text: '', calls: [{ id: '1', name: 'mine_blocks', args: { item: 'coal', count: 6 } }] }
+            if (llmCallIdx === 2) return { text: '', calls: [{ id: '2', name: 'say', args: { message: 'Affirmative. Mined 6 coal.' } }] }
+            // Command 2: "follow jank" (1 turn: follow_player + say)
+            if (llmCallIdx === 3) return { text: '', calls: [{ id: '3', name: 'follow_player', args: { username: 'jankboteko1153' } }, { id: '4', name: 'say', args: { message: 'Affirmative. Following jank.' } }] }
+            // Command 3: "tend to the nearby animals" (2 turns: tend_animals -> say)
+            if (llmCallIdx === 4) return { text: '', calls: [{ id: '5', name: 'tend_animals', args: { action: 'all' } }] }
+            if (llmCallIdx === 5) return { text: '', calls: [{ id: '6', name: 'say', args: { message: 'No supplies carried.' } }] }
+            // Command 4: "stay here" (1 turn: stop_current_task + say)
+            if (llmCallIdx === 6) return { text: '', calls: [{ id: '7', name: 'stop_current_task', args: {} }, { id: '8', name: 'say', args: { message: 'Standing by.' } }] }
+            return { text: 'Done.', calls: [] }
+          }
+        },
+        memory: new MemoryStore(tmpMemPath),
+        config: { autonomousPlay: true, joinGreeting: false, idleDelayMs: 0, joinStandbyMs: 0, botTrigger: '', owners: [] },
+        log: () => {}
+      })
+      const origCmdExec = cmdBrain.executeTool.bind(cmdBrain)
+      cmdBrain.executeTool = async (name, args, ctx) => {
+        cmdHistory.push({ name, args })
+        if (name === 'mine_blocks') return { ok: true, count: 6 }
+        if (name === 'tend_animals') return { ok: false, error: 'No supplies' }
+        if (name === 'follow_player') {
+          await new Promise((resolve) => {
+            if (ctx.signal?.aborted) return resolve()
+            const t = setTimeout(resolve, 40)
+            ctx.signal?.addEventListener('abort', () => { clearTimeout(t); resolve() }, { once: true })
+          })
+          return { ok: true, status: 'stopped', following: args.username }
+        }
+        return origCmdExec(name, args, ctx)
+      }
+      cmdBrain._running = true
+      cmdBrain._startedAt = Date.now()
+
+      // Bounded command "mine 6 coal" -> automatically returns to following vinifishy!
+      await cmdBrain.executeCommand('vinifishy', 'go mine 6 coal')
+      if (cmdBrain._taskPromise) await cmdBrain._taskPromise
+      assert.ok(cmdHistory.some(c => c.name === 'mine_blocks'))
+      assert.deepStrictEqual(cmdHistory[cmdHistory.length - 1], { name: 'follow_player', args: { username: 'vinifishy' } })
+
+      // "follow jank" -> then "tend to the nearby animals" -> automatically resumes following jankboteko1153!
+      cmdHistory.length = 0
+      await cmdBrain.executeCommand('vinifishy', 'follow jank')
+      if (cmdBrain._taskPromise) await cmdBrain._taskPromise
+      cmdHistory.length = 0
+      await cmdBrain.executeCommand('vinifishy', 'tend to the nearby animals')
+      if (cmdBrain._taskPromise) await cmdBrain._taskPromise
+      assert.ok(cmdHistory.some(c => c.name === 'tend_animals'))
+      assert.deepStrictEqual(cmdHistory[cmdHistory.length - 1], { name: 'follow_player', args: { username: 'jankboteko1153' } })
+
+      // Explicit "stay here" -> sets _holdPosition = true and does NOT auto-follow
+      cmdHistory.length = 0
+      await cmdBrain.executeCommand('vinifishy', 'stay here')
+      assert.strictEqual(cmdBrain._holdPosition, true)
+      assert.ok(!cmdHistory.some(c => c.name === 'follow_player'))
+      cmdBrain._idlePausedUntil = 0
+      await cmdBrain.runIdleCycle()
+      assert.ok(!cmdHistory.some(c => c.name === 'follow_player'))
+      cmdBrain.stop()
+
+      // 3. Active bodyguard hostile interception + out-of-food polite request & thank-you in followPlayer
+      const foughtTargets = []
+      combatMod.equipForCombat = async () => {}
+      combatMod.fight = async (_bot, target) => {
+        foughtTargets.push(target.name)
+        target.health = 0
+        return { outcome: 'killed', byBot: true }
+      }
+
+      let carriedItems = []
+      const guardBot = new EventEmitter()
+      guardBot.username = 'NavyBench6484'
+      guardBot.health = 18
+      guardBot.food = 9
+      guardBot.entity = { position: new Vec3(0, 64, 0) }
+      const viniEnt = { id: 1, type: 'player', username: 'vinifishy', position: new Vec3(2, 64, 0) }
+      const zombieNearPlayer = { id: 2, name: 'zombie', type: 'hostile', health: 20, position: new Vec3(9, 64, 0) }
+      guardBot.entities = { 1: viniEnt, 2: zombieNearPlayer }
+      guardBot.players = { vinifishy: { username: 'vinifishy', entity: viniEnt } }
+      guardBot.inventory = { items: () => carriedItems, slots: [] }
+      guardBot.registry = { foodsByName: { cooked_beef: { foodPoints: 8 } } }
+      guardBot.blockAt = (p) => ({ name: p.y < 64 ? 'grass_block' : 'air', position: p, boundingBox: p.y < 64 ? 'block' : 'empty' })
+      guardBot.pathfinder = { setGoal: () => {}, setMovements: () => {} }
+      guardBot.clearControlStates = () => {}
+      guardBot.lookAt = async () => {}
+
+      // Creeper inside structure without bow is NOT detonated next to build
+      const creeperInHouse = { id: 9, name: 'creeper', type: 'hostile', health: 20, position: new Vec3(4, 64, 0) }
+      const houseBot = {
+        entity: { position: new Vec3(0, 64, 0) },
+        entities: { 9: creeperInHouse },
+        inventory: { items: () => [] },
+        blockAt: () => ({ name: 'oak_planks', boundingBox: 'block' })
+      }
+      assert.strictEqual(findThreatNearEscort(houseBot, viniEnt), null)
+
+      const foodAsks = []
+      const foodThanks = []
+      const followAbort = new AbortController()
+      const followRun = followPlayer(
+        { bot: guardBot, safety: { busy: false }, event: () => {} },
+        {
+          username: 'vinifishy',
+          range: 3,
+          protect: true,
+          onRequestFood: (info) => {
+            foodAsks.push(info)
+            carriedItems = [{ name: 'cooked_beef', count: 4 }]
+          },
+          onFoodReceived: (info) => {
+            foodThanks.push(info)
+            followAbort.abort()
+          },
+          signal: followAbort.signal
+        }
+      )
+      await followRun
+      assert.deepStrictEqual(foughtTargets, ['zombie'])
+      assert.strictEqual(foodAsks.length, 1)
+      assert.strictEqual(foodAsks[0].username, 'vinifishy')
+      assert.strictEqual(foodAsks[0].food, 9)
+      assert.strictEqual(foodThanks.length, 1)
+
+      // 4. claimNearbyBed & tendAnimals clear supply diagnostics
+      const noSupplyAnimalBot = {
+        entity: { position: new Vec3(0, 64, 0) },
+        entities: {
+          1: { id: 1, name: 'cow', health: 10, position: new Vec3(10, 64, 0) },
+          2: { id: 2, name: 'sheep', health: 8, position: new Vec3(26, 64, 0) }
+        },
+        inventory: { items: () => [], slots: [] },
+        pathfinder: { setGoal: () => {}, setMovements: () => {} }
+      }
+      const noSupplyRes = await tendAnimals({ bot: noSupplyAnimalBot }, { action: 'all' })
+      assert.strictEqual(noSupplyRes.ok, false)
+      assert.match(noSupplyRes.error, /Found 1 cow, 1 sheep within 32 blocks.*no matching breeding food/i)
+
+      const claimRes = await claimNearbyBed({ bot: escortBot }, { x: 1701, y: 79, z: 1769, memory: mem })
+      assert.strictEqual(claimRes.ok, true)
+      assert.strictEqual(claimRes.spawnSet, true)
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      combatMod.equipForCombat = origEquip
+      combatMod.fight = origFight
+      fs.rmSync(tmpMemPath, { force: true })
+    }
+  })
+
+  it('caps Gemini timeout fallback chains, routes food-in-chest commands, keeps a surplus survival reserve, triggers death recovery + home chest restock, and shields active work_orders from tether', async () => {
+    const fs = require('fs')
+    const os = require('os')
+    const path = require('path')
+    const { EventEmitter } = require('events')
+    const { Vec3 } = require('vec3')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const { callGemini, modelCooldowns } = require('../src/llm')
+    const { RealmBrain, parseFallbackCommand } = require('../src/brain')
+    const { MemoryStore } = require('../src/memory')
+    const { QuirkMonitor } = require('../src/quirks')
+    const { containerAction } = require('../src/skills')
+
+    const origFetch = globalThis.fetch
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    const tmpMemPath = path.join(os.tmpdir(), `navy-recovery-${Date.now()}.json`)
+    navigateMod.ensurePathfinder = () => {}
+    navigateMod.movements = () => ({})
+    navigateMod.goto = async () => ({ reached: true })
+    modelCooldowns.clear()
+
+    try {
+      // 1. callGemini stops after 2 consecutive timeouts instead of hanging across all 6 models
+      let fetchCalls = 0
+      globalThis.fetch = async () => {
+        fetchCalls++
+        const err = new Error('The operation was aborted due to timeout')
+        err.name = 'TimeoutError'
+        throw err
+      }
+      await assert.rejects(
+        () => callGemini({
+          apiKey: 'fake',
+          model: 'gemini-3.5-flash-lite',
+          systemPrompt: 'sys',
+          messages: [{ role: 'user', content: 'hi' }],
+          tools: [],
+          timeoutMs: 2000,
+          totalDeadlineMs: 10000
+        }),
+        /timeout/i
+      )
+      assert.strictEqual(fetchCalls, 2)
+      globalThis.fetch = origFetch
+      modelCooldowns.clear()
+
+      // 2. Fallback routes "theres food in your chest..." to chest_interact(withdraw, food) BEFORE get_food
+      const chestFoodCmd = parseFallbackCommand('theres food in your chest cook and use for ur journey', 'jankboteko1153', null)
+      assert.deepStrictEqual(chestFoodCmd, { name: 'chest_interact', args: { action: 'withdraw', item: 'food' } })
+
+      // 3. containerAction surplus keeps best 1 per gear slot, 1 table, 1 furnace, up to 8 logs & 8 coal,
+      //    while depositing duplicate spare gear (extra golden_sword), excess logs, and cobble;
+      //    and withdraw(food) pulls raw meat + coal when cooked food isn't present
+      const deposited = []
+      const withdrew = []
+      const chestItems = [
+        { type: 363, name: 'beef', metadata: 0, count: 6 },
+        { type: 263, name: 'coal', metadata: 0, count: 16 }
+      ]
+      const kitBot = {
+        entity: { position: new Vec3(0.5, 64, 0.5), yaw: 0 },
+        registry: { blocksByName: { chest: { id: 54 } } },
+        findBlocks: () => [new Vec3(1, 64, 0)],
+        blockAt: (p) => ({ name: p.x === 1 && p.y === 64 && p.z === 0 ? 'chest' : 'air', position: p }),
+        inventory: {
+          emptySlotCount: () => 20,
+          items: () => [
+            { type: 274, name: 'stone_pickaxe', metadata: 0, count: 1 },
+            { type: 283, name: 'golden_sword', metadata: 0, count: 1 },
+            { type: 283, name: 'golden_sword', metadata: 0, count: 1 },
+            { type: 272, name: 'stone_sword', metadata: 0, count: 1 },
+            { type: 58, name: 'crafting_table', metadata: 0, count: 2 },
+            { type: 61, name: 'furnace', metadata: 0, count: 1 },
+            { type: 17, name: 'oak_log', metadata: 0, count: 14 },
+            { type: 4, name: 'cobblestone', metadata: 0, count: 40 }
+          ],
+          slots: []
+        },
+        openContainer: async () => ({
+          containerItems: () => chestItems,
+          deposit: async (type, _meta, amount) => { deposited.push({ type, amount }) },
+          withdraw: async (type, _meta, amount) => { withdrew.push({ type, amount }) },
+          close: async () => {}
+        })
+      }
+      const depRes = await containerAction({ bot: kitBot }, { action: 'deposit', item: 'surplus' })
+      assert.strictEqual(depRes.ok, true)
+      assert.strictEqual(depRes.deposited.cobblestone, 40)
+      assert.strictEqual(depRes.deposited.oak_log, 6) // keeps 8 logs, deposits 6
+      assert.strictEqual(depRes.deposited.crafting_table, 1) // keeps 1 table, deposits extra 1
+      assert.strictEqual(depRes.deposited.golden_sword, 2) // keeps best sword (stone_sword), deposits both golden_swords
+      assert.strictEqual(depRes.deposited.stone_sword, undefined)
+      assert.strictEqual(depRes.deposited.stone_pickaxe, undefined)
+      assert.strictEqual(depRes.deposited.furnace, undefined)
+
+      const foodRes = await containerAction({ bot: kitBot }, { action: 'withdraw', item: 'food' })
+      assert.strictEqual(foodRes.ok, true)
+      assert.strictEqual(foodRes.mode, 'food')
+      assert.strictEqual(foodRes.withdrew.beef, 6)
+      assert.strictEqual(foodRes.withdrew.coal, 8)
+      assert.strictEqual(foodRes.needsCooking, true)
+
+      // 4. Death during activeOrder: aborts active task, triggers agent.recover(), clears activeOrder so no naked spin loop,
+      //    and auto-restocks essentials from notes.my_chest upon respawn
+      const mem = new MemoryStore(tmpMemPath)
+      mem.setNote('my_chest', 'Chest at x:1699 y:79 z:1771')
+      const recoverCalls = []
+      const restockWithdrew = []
+      let dInv = [{ name: 'stone_pickaxe', count: 1 }]
+      const dBot = new EventEmitter()
+      dBot.username = 'NavyBench6484'
+      dBot.health = 20
+      dBot.food = 20
+      dBot.game = { dimension: 'overworld' }
+      dBot.time = { timeOfDay: 4000 }
+      dBot.entity = { position: new Vec3(1908, 9, 1800) }
+      dBot.entities = {}
+      dBot.players = {}
+      dBot.inventory = { emptySlotCount: () => 24, items: () => dInv, slots: [] }
+      dBot.registry = { blocksByName: { chest: { id: 54 } }, itemsByName: {} }
+      dBot.blockAt = (p) => {
+        if (Math.floor(p.x) === 1699 && Math.floor(p.y) === 79 && Math.floor(p.z) === 1771) {
+          return { name: 'chest', position: new Vec3(1699, 79, 1771) }
+        }
+        return { name: 'air', position: p }
+      }
+      dBot.openContainer = async () => ({
+        containerItems: () => [
+          { type: 257, name: 'iron_pickaxe', metadata: 0, count: 1 },
+          { type: 267, name: 'iron_sword', metadata: 0, count: 1 }
+        ],
+        withdraw: async (type, _meta, count) => {
+          restockWithdrew.push({ type, count })
+          dInv.push({ name: type === 257 ? 'iron_pickaxe' : 'iron_sword', count })
+        },
+        close: async () => {}
+      })
+      dBot.pathfinder = { setGoal: () => {}, setMovements: () => {} }
+      dBot.clearControlStates = () => {}
+      dBot.chat = () => {}
+
+      const mockAgent = {
+        bot: dBot,
+        tasks: [],
+        state: { lastDeath: { at: { x: 1908, y: 9, z: 1800 }, feet: 'air', inventory: { raw_iron: 9, bed: 1 } } },
+        recover: async () => { recoverCalls.push(true) }
+      }
+      const dBrain = new RealmBrain({
+        agent: mockAgent,
+        llm: { configured: false },
+        memory: mem,
+        config: { autonomousPlay: true, joinGreeting: false, joinStandbyMs: 0, idleDelayMs: 0, botTrigger: '', owners: [] },
+        log: () => {}
+      })
+      dBrain.start()
+      assert.deepStrictEqual(dBrain.getHomeChest(), { x: 1699, y: 79, z: 1771, key: 'my_chest' })
+      dBrain.activeOrder = { item: 'raw_iron', ore: 'iron', mode: 'strip_mine', targetCount: 32, totalDeposited: 0 }
+
+      // QuirkMonitor tether must NOT abort an active work_order
+      let abortedForTether = false
+      const qm = new QuirkMonitor({
+        brain: {
+          agent: {
+            bot: {
+              ...dBot,
+              entities: { 1: { id: 1, type: 'player', username: 'vinifishy', position: new Vec3(1700, 79, 1770) } },
+              inventory: dBot.inventory
+            },
+            safety: { busy: null }
+          },
+          activeOrder: dBrain.activeOrder,
+          mode: 'idle',
+          soak: null,
+          getProximitySettings: () => ({ stayNearPlayers: true, maxWanderRadius: 48 }),
+          findNearestPlayer: () => ({ username: 'vinifishy', distance: 120 }),
+          abortCurrentTask: () => { abortedForTether = true }
+        },
+        log: () => {}
+      })
+      qm.tick()
+      assert.strictEqual(abortedForTether, false)
+
+      // Simulate death + respawn at bed near my_chest
+      dBot.health = 0
+      dInv = []
+      dBot.emit('death')
+      assert.strictEqual(dBrain.activeOrder, null)
+      dBot.health = 20
+      dBot.entity.position = new Vec3(1701, 79, 1769)
+      dBot.emit('spawn')
+      await new Promise(resolve => setTimeout(resolve, 1400))
+      await dBrain._commandQueue
+      if (dBrain._taskPromise) await dBrain._taskPromise.catch(() => {})
+      assert.strictEqual(recoverCalls.length, 1)
+      assert.ok(restockWithdrew.length >= 1)
+      dBrain.stop()
+    } finally {
+      globalThis.fetch = origFetch
+      modelCooldowns.clear()
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+      fs.rmSync(tmpMemPath, { force: true })
+    }
+  })
+
+  it('self-provisions tools and scaffolding a priori, avoids protected dirt, and bails cleanly on unreachable terraform blocks', async () => {
+    const { Vec3 } = require('vec3')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const { setContext } = require('@bedboo/agent/src/skill')
+    const { ensureTaskSupplies, terraformArea } = require('../src/skills')
+
+    // 1. hasReplacementMaterials recognizes any wood species + deepslate cobble
+    const matBrain = new RealmBrain({
+      agent: { bot: null },
+      llm: { configured: false },
+      memory: new MemoryStore(path.join(os.tmpdir(), `realm-ai-mat-${Date.now()}.json`)),
+      config: { autonomousPlay: false, joinGreeting: false },
+      log: () => {}
+    })
+    assert.strictEqual(matBrain.hasReplacementMaterials({ cherry_planks: 2, cobbled_deepslate: 3 }, 'axe'), true)
+    assert.strictEqual(matBrain.hasReplacementMaterials({ poplar_log: 1, iron_ingot: 3 }, 'pickaxe'), true)
+    assert.strictEqual(matBrain.hasReplacementMaterials({ cherry_planks: 2, cobbled_deepslate: 2 }, 'axe'), false)
+
+    // 2. ensureTaskSupplies self-crafts stone_axe + gathers natural dirt outside protected zone
+    let supInv = [{ name: 'cobblestone', count: 3 }, { name: 'stick', count: 2 }]
+    const supRuns = []
+    const supAgent = {
+      bot: {
+        entity: { position: new Vec3(0.5, 64, 0.5), yaw: 0 },
+        game: { dimension: 'overworld' },
+        inventory: { items: () => supInv, slots: [], emptySlotCount: () => 25 },
+        registry: { blocksByName: {}, itemsByName: {} },
+        blockAt: (p) => ({ name: p.y < 64 ? 'grass_block' : 'air', position: p })
+      },
+      state: { protectedZones: [] },
+      run: async (skill, args) => {
+        supRuns.push({ skill, args })
+        if (skill === 'obtain' && args.item === 'stone_axe') {
+          supInv.push({ name: 'stone_axe', count: 1 })
+        } else if (skill === 'gather' && args.item === 'dirt') {
+          supInv.push({ name: 'dirt', count: args.count })
+        }
+        return { ok: true }
+      }
+    }
+    supAgent.bot._agent = supAgent
+    setContext(supAgent.bot, { agent: supAgent })
+
+    const prov1 = await ensureTaskSupplies(supAgent, { needTools: ['axe'], needScaffold: 16 })
+    assert.deepStrictEqual(prov1.obtainedTools, ['stone_axe'])
+    assert.strictEqual(prov1.obtainedScaffold, 13)
+    assert.ok(supRuns.some(c => c.skill === 'obtain' && c.args.item === 'stone_axe'))
+    assert.ok(supRuns.some(c => c.skill === 'gather' && c.args.item === 'dirt'))
+
+    // Calling again when tool & scaffold are carried performs 0 agent.run calls
+    const runsBeforeNoop = supRuns.length
+    const provNoop = await ensureTaskSupplies(supAgent, { needTools: ['axe'], needScaffold: 16 })
+    assert.strictEqual(supRuns.length, runsBeforeNoop)
+    assert.deepStrictEqual(provNoop.obtainedTools, [])
+    assert.strictEqual(provNoop.obtainedScaffold, 0)
+
+    // 3. ensureTaskSupplies refuses to dig natural dirt inside a protected zone
+    const protRuns = []
+    const protAgent = {
+      bot: {
+        entity: { position: new Vec3(0.5, 64, 0.5), yaw: 0 },
+        game: { dimension: 'overworld' },
+        inventory: { items: () => [{ name: 'stone_axe', count: 1 }], slots: [], emptySlotCount: () => 25 },
+        registry: { blocksByName: {}, itemsByName: {} },
+        blockAt: (p) => ({ name: p.y < 64 ? 'grass_block' : 'air', position: p })
+      },
+      state: {
+        protectedZones: [{ name: 'base', dimension: 'overworld', min: { x: -16, y: 0, z: -16 }, max: { x: 16, y: 256, z: 16 } }]
+      },
+      run: async (skill, args) => {
+        protRuns.push({ skill, args })
+        return { ok: true }
+      }
+    }
+    protAgent.bot._agent = protAgent
+    setContext(protAgent.bot, { agent: protAgent })
+    await ensureTaskSupplies(protAgent, { needTools: ['axe'], needScaffold: 16 })
+    assert.strictEqual(protRuns.length, 0)
+
+    // 4. terraformArea bails cleanly on unreachable floating blocks without calling dig()
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    navigateMod.ensurePathfinder = () => {}
+    navigateMod.movements = () => ({})
+    let digCalls = 0
+    let gotoCalls = 0
+    navigateMod.goto = async () => {
+      gotoCalls++
+      throw new Error('No path to the goal!')
+    }
+    try {
+      const floatBot = {
+        entity: { position: new Vec3(0.5, 64, 0.5), yaw: 0 },
+        game: { dimension: 'overworld' },
+        inventory: { items: () => [], slots: [], emptySlotCount: () => 25 },
+        registry: { blocksByName: {}, itemsByName: {} },
+        blockAt: (p) => {
+          if (p.y === 74 && Math.abs(p.x) <= 2 && Math.abs(p.z) <= 2) {
+            return { name: 'cherry_leaves', position: p, boundingBox: 'block', diggable: true }
+          }
+          return { name: p.y < 64 ? 'grass_block' : 'air', position: p, boundingBox: p.y < 64 ? 'block' : 'empty', diggable: p.y < 64 }
+        },
+        canDigBlock: () => true,
+        dig: async () => { digCalls++ }
+      }
+      const tfRes = await terraformArea({ bot: floatBot }, { mode: 'clear', width: 5, length: 5, height: 12, x: 0, y: 64, z: 0 })
+      assert.strictEqual(tfRes.ok, false)
+      assert.strictEqual(tfRes.dug, 0)
+      assert.ok(tfRes.skippedUnreachable > 0)
+      assert.strictEqual(digCalls, 0)
+      assert.ok(gotoCalls <= 12, `expected fast unreachable cap, got ${gotoCalls} goto calls`)
+      assert.match(tfRes.error || '', /out of reach/i)
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+    }
+  })
+
+  it('hardens Phase 1 LLM headers/retries, atomic memory recovery, Nether bed guard, ref-counted tool-break suppression, locator self-ID guard, and fallback/ack safety', async () => {
+    const { Vec3 } = require('vec3')
+    const { LLMClient, callGemini, modelCooldowns } = require('../src/llm')
+    const { PlayerLocator } = require('../src/locator')
+    const { claimNearbyBed } = require('../src/skills')
+
+    const origFetch = globalThis.fetch
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'realm-ai-phase1-'))
+    try {
+      // 1. Gemini sends API key in x-goog-api-key header (never URL query), fails fast on HTTP 400, and fails over on HTTP 500 / 404
+      const seenRequests = []
+      let callCount = 0
+      modelCooldowns.clear()
+      globalThis.fetch = async (url, init) => {
+        callCount++
+        seenRequests.push({ url: String(url), headers: init?.headers || {} })
+        if (callCount === 1) {
+          return { ok: false, status: 404, text: async () => 'model deprecated' }
+        }
+        if (callCount === 2) {
+          return { ok: false, status: 500, text: async () => 'internal error' }
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: 'Nominal.' }] }, finishReason: 'STOP' }]
+          })
+        }
+      }
+      const gemRes = await callGemini({
+        apiKey: 'secret-test-key-999',
+        model: 'gemini-3.5-flash-lite',
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'ping' }],
+        tools: []
+      })
+      assert.strictEqual(gemRes.text, 'Nominal.')
+      assert.strictEqual(callCount, 3)
+      for (const req of seenRequests) {
+        assert.ok(!req.url.includes('secret-test-key-999'), 'API key must not appear in request URL')
+        assert.strictEqual(req.headers['x-goog-api-key'], 'secret-test-key-999')
+      }
+      // 404 gets 1h cooldown (> 30m), 500 gets 5m cooldown
+      assert.ok((modelCooldowns.get('gemini-3.5-flash-lite') || 0) > Date.now() + 30 * 60 * 1000)
+
+      // Non-retryable HTTP 400 on OpenAI fails immediately on attempt 1 + malformed JSON tool args are skipped
+      let oaiCalls = 0
+      globalThis.fetch = async () => {
+        oaiCalls++
+        return { ok: false, status: 400, text: async () => 'bad schema' }
+      }
+      const oaiClient = new LLMClient({ provider: 'openai', apiKey: 'sk-test', model: 'gpt-4o-mini' })
+      await assert.rejects(
+        () => oaiClient.complete({ systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }], tools: [] }),
+        /LLM HTTP 400/
+      )
+      assert.strictEqual(oaiCalls, 1, 'HTTP 400 must not retry')
+
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{
+            message: {
+              content: 'ok',
+              tool_calls: [
+                { id: 'bad', function: { name: 'go_to_position', arguments: '{broken json' } },
+                { id: 'good', function: { name: 'say', arguments: '{"message":"hello"}' } }
+              ]
+            }
+          }]
+        })
+      })
+      const parsedOai = await oaiClient.complete({ systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }], tools: [] })
+      assert.strictEqual(parsedOai.calls.length, 1)
+      assert.strictEqual(parsedOai.calls[0].name, 'say')
+
+      // 2. MemoryStore .bak corruption recovery, rules allowlist, and deep-cloned storage positions
+      const memFile = path.join(tmpDir, 'mem.json')
+      const m1 = new MemoryStore(memFile)
+      m1.setNickname('vinifishy', 'Captain')
+      m1.setRule('maxWanderRadius', 64)
+      m1.setRule('arbitraryInjectedKey', 'evil')
+      m1.updateStorage({
+        schemaVersion: 2,
+        roomCenter: { x: 1, y: 64, z: 1 },
+        chests: {
+          '1,64,1': { id: '1,64,1', at: { x: 1, y: 64, z: 1 }, positions: [{ x: 1, y: 64, z: 1 }], items: { oak_log: 16 } }
+        }
+      })
+      // Second save writes valid .bak before updating primary
+      m1.setNote('base', '100, 64, 100')
+      assert.strictEqual(m1.getRules().arbitraryInjectedKey, undefined)
+      assert.strictEqual(m1.getRules().maxWanderRadius, 64)
+      const snapSt = m1.getStorage()
+      snapSt.chests['1,64,1'].at.x = 9999
+      snapSt.chests['1,64,1'].positions[0].x = 9999
+      assert.strictEqual(m1.getStorage().chests['1,64,1'].at.x, 1)
+      assert.strictEqual(m1.getStorage().chests['1,64,1'].positions[0].x, 1)
+
+      // Corrupt primary JSON -> load() recovers from .bak
+      fs.writeFileSync(memFile, '{corrupted-truncated-json', 'utf8')
+      const recovered = new MemoryStore(memFile)
+      assert.strictEqual(recovered.snapshot().nicknames.vinifishy, 'Captain')
+      assert.strictEqual(recovered.getRules().maxWanderRadius, 64)
+
+      // 3. claimNearbyBed refuses Nether/End dimensions so beds never explode
+      let netherActivated = false
+      const netherBedRes = await claimNearbyBed({
+        bot: {
+          game: { dimension: 'the_nether' },
+          entity: { position: new Vec3(0, 64, 0) },
+          activateBlock: async () => { netherActivated = true }
+        }
+      }, { x: 1, y: 64, z: 0 })
+      assert.strictEqual(netherBedRes.ok, false)
+      assert.strictEqual(netherActivated, false)
+      assert.match(netherBedRes.error, /explode/i)
+
+      // 4. PlayerLocator ignores bot's own entity.uniqueId when 1 human player is online and clears state on detach()
+      const locClient = new EventEmitter()
+      const locBot = Object.assign(new EventEmitter(), {
+        username: 'NavyBench6484',
+        _client: locClient,
+        game: { dimension: 'overworld' },
+        entity: { uniqueId: 777n, position: new Vec3(10, 64, 10) },
+        players: {
+          NavyBench6484: { username: 'NavyBench6484', uuid: 'uuid-self' },
+          vinifishy: { username: 'vinifishy', uuid: 'uuid-vini' }
+        },
+        entities: {}
+      })
+      const loc = new PlayerLocator({ log: () => {} })
+      loc.attach(locBot)
+      locClient.emit('player_location', {
+        type: 'coordinates',
+        entity_unique_id: 777n,
+        position: { x: 10, y: 64, z: 10 }
+      })
+      assert.strictEqual(loc.getLocation('vinifishy'), null, 'self uniqueId must not be attributed to sole human player')
+      loc.detach()
+      assert.strictEqual(loc.uuidToName.size, 0)
+
+      // 5. RealmBrain: ref-counted withSuppressedToolBreak, leading-slash saySafe guard, non-owner chat filter,
+      //    destination coords not overwriting player coords, auto-ack preserving step-1 text, and fallback stop clearing activeOrder
+      const spoken = []
+      let botItems = [{ name: 'iron_pickaxe', count: 1 }]
+      const bBot = Object.assign(new EventEmitter(), {
+        username: 'NavyBench6484',
+        health: 20,
+        food: 20,
+        game: { dimension: 'overworld' },
+        time: { timeOfDay: 1000 },
+        entity: { position: new Vec3(0, 64, 0) },
+        entities: {},
+        players: { vinifishy: { username: 'vinifishy' } },
+        inventory: { items: () => botItems, slots: [], emptySlotCount: () => 30 },
+        registry: { blocksByName: {}, itemsByName: {} },
+        pathfinder: { setGoal: () => {} },
+        clearControlStates: () => {},
+        chat: (m) => spoken.push(m)
+      })
+      let stepIdx = 0
+      const p1Brain = new RealmBrain({
+        agent: { bot: bBot, _abortTask: () => {} },
+        llm: {
+          configured: true,
+          provider: 'gemini',
+          model: 'gemini-3.5-flash-lite',
+          complete: async () => {
+            stepIdx++
+            if (stepIdx === 1) {
+              return { text: '', calls: [{ id: 'g1', name: 'go_to_player', args: { username: 'vinifishy' } }] }
+            }
+            return { text: 'Player vinifishy is out of range. Please share your coordinates.', calls: [] }
+          }
+        },
+        memory: new MemoryStore(path.join(tmpDir, 'brain.json')),
+        config: {
+          autonomousPlay: false,
+          joinGreeting: false,
+          botTrigger: 'navy',
+          owners: ['vinifishy']
+        },
+        log: () => {}
+      })
+      p1Brain.start()
+
+      // Leading slash is neutralized
+      p1Brain.saySafe('/kill @e')
+      assert.strictEqual(spoken[spoken.length - 1], '.kill @e')
+
+      // Non-owner chat is excluded from chatHistory and manual coords; owner destination/chest coords don't overwrite owner's position
+      bBot.emit('chat', 'griefer99', 'I am at 999, 64, 999')
+      assert.strictEqual(p1Brain.chatHistory.some(l => l.includes('griefer99')), false)
+      assert.strictEqual(p1Brain.locator.getLocation('griefer99'), null)
+
+      bBot.emit('chat', 'vinifishy', 'I am at 120, 65, 240')
+      assert.strictEqual(p1Brain.locator.getLocation('vinifishy')?.x, 120)
+      bBot.emit('chat', 'vinifishy', 'go to 500, 70, 500')
+      bBot.emit('chat', 'vinifishy', 'my chest is at 300, 64, 300')
+      assert.strictEqual(p1Brain.locator.getLocation('vinifishy')?.x, 120, 'destination/chest coords must not overwrite player position')
+
+      // Ref-counted withSuppressedToolBreak suppresses tool-break chat even past +10s clock jump while operation is still open
+      p1Brain.syncInventoryDiff(bBot, 1000)
+      spoken.length = 0
+      await p1Brain.withSuppressedToolBreak(async () => {
+        botItems = [] // pickaxe deposited into chest
+        p1Brain.syncInventoryDiff(bBot, 25000) // 24s later while still inside chest flow!
+      })
+      assert.strictEqual(spoken.length, 0, 'expected zero false tool-break messages while withSuppressedToolBreak is active')
+
+      // Auto-ack on go_to_player still allows step-1 plain-text outcome to be spoken
+      spoken.length = 0
+      const origExec = p1Brain.executeTool.bind(p1Brain)
+      p1Brain.executeTool = async (name, args, ctx) => {
+        if (name === 'go_to_player') return { ok: false, needsCoordinates: true, error: 'not tracked' }
+        return origExec(name, args, ctx)
+      }
+      await p1Brain.executeCommand('vinifishy', 'come here')
+      assert.ok(spoken.some(s => /Affirmative\. En route to vinifishy/i.test(s)), 'expected pre-action Affirmative')
+      assert.ok(spoken.some(s => /Please share your coordinates/i.test(s)), 'expected step-1 plain-text outcome after auto-ack')
+
+      // Fallback stop_current_task clears activeOrder and pauses autonomous play for >=100s
+      p1Brain.executeTool = origExec
+      p1Brain.llm = { configured: false }
+      p1Brain.activeOrder = { item: 'raw_iron', targetCount: 64, totalDeposited: 0 }
+      await p1Brain.executeCommand('vinifishy', 'stop')
+      assert.strictEqual(p1Brain.activeOrder, null)
+      assert.strictEqual(p1Brain._holdPosition, true)
+      assert.ok(p1Brain._idlePausedUntil >= Date.now() + 100000)
+
+      p1Brain.stop()
+    } finally {
+      globalThis.fetch = origFetch
+      modelCooldowns.clear()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('optimizes Phase 2 LLM memoization/trimming, skips redundant step-1 turns, and speeds up sky/escort checks', async () => {
+    const { Vec3 } = require('vec3')
+    const { buildWorldState } = require('../src/state')
+    const { underOpenSkyIgnoringTrees, findThreatNearEscort } = require('../src/skills')
+
+    // 1. WeakMap memoization for tool schema conversions
+    assert.strictEqual(toGeminiTools(TOOL_DEFINITIONS), toGeminiTools(TOOL_DEFINITIONS))
+    assert.strictEqual(toOpenAITools(TOOL_DEFINITIONS), toOpenAITools(TOOL_DEFINITIONS))
+    assert.strictEqual(toAnthropicTools(TOOL_DEFINITIONS), toAnthropicTools(TOOL_DEFINITIONS))
+
+    // 2. buildWorldState omits empty fields, strips memory.playerLocations, and keeps chests out of nearbyStations
+    const chestPos = new Vec3(2, 64, 0)
+    const tablePos = new Vec3(3, 64, 0)
+    const stBot = {
+      username: 'NavyBench6484',
+      health: 20,
+      food: 20,
+      game: { dimension: 'overworld' },
+      time: { timeOfDay: 1000 },
+      entity: { position: new Vec3(0, 64, 0) },
+      entities: {},
+      inventory: { items: () => [], slots: [], emptySlotCount: () => 36 },
+      registry: { blocksByName: { chest: { id: 54 }, crafting_table: { id: 58 } } },
+      findBlocks: ({ matching }) => {
+        if (matching.includes(54) && !matching.includes(58)) return [chestPos]
+        return [tablePos]
+      },
+      blockAt: (p) => {
+        if (p.equals(chestPos)) return { name: 'chest', position: p, boundingBox: 'block' }
+        if (p.equals(tablePos)) return { name: 'crafting_table', position: p, boundingBox: 'block' }
+        return { name: 'air', position: p, boundingBox: 'empty' }
+      }
+    }
+    const compactSnap = buildWorldState({ bot: stBot }, {
+      memory: {
+        nicknames: { vinifishy: 'Boss' },
+        notes: {},
+        playerLocations: { vinifishy: { x: 100, y: 64, z: 100 } }
+      },
+      recentActions: [],
+      recentItemGains: []
+    })
+    assert.strictEqual(compactSnap.nearbyContainerCount, 1)
+    assert.deepStrictEqual(compactSnap.nearbyStations.map(s => s.name), ['crafting_table'])
+    assert.strictEqual(compactSnap.memory.playerLocations, undefined)
+    assert.strictEqual('nearbyBoats' in compactSnap, false)
+    assert.strictEqual('nearbyHostiles' in compactSnap, false)
+    assert.strictEqual('recentActions' in compactSnap, false)
+
+    // 3. underOpenSkyIgnoringTrees scans bottom-up underground instead of from y=319
+    let skyReads = 0
+    const deepBot = {
+      entity: { position: new Vec3(0.5, -58, 0.5) },
+      blockAt: (p) => {
+        skyReads++
+        return { name: p.y > -57 ? 'deepslate' : 'air', boundingBox: p.y > -57 ? 'block' : 'empty', position: p }
+      }
+    }
+    assert.strictEqual(underOpenSkyIgnoringTrees(deepBot), false)
+    assert.ok(skyReads < 20, `expected bottom-up scan (<20 reads), got ${skyReads}`)
+
+    // 4. findThreatNearEscort does NOT scan nearStructure when no creeper is present
+    let escortBlockReads = 0
+    const escortTarget = findThreatNearEscort({
+      entity: { position: new Vec3(0, 64, 0) },
+      inventory: { items: () => [], slots: [] },
+      entities: {
+        1: { id: 1, name: 'zombie', type: 'hostile', health: 20, position: new Vec3(4, 64, 0) }
+      },
+      blockAt: () => { escortBlockReads++; return { name: 'stone', boundingBox: 'block' } }
+    }, null)
+    assert.strictEqual(escortTarget?.name, 'zombie')
+    assert.strictEqual(escortBlockReads, 0)
+
+    // 5. executeCommand skips redundant step-1 LLM turn after [stop_current_task, say]
+    let llmTurns = 0
+    const oneShotBot = Object.assign(new EventEmitter(), {
+      username: 'NavyBench6484',
+      health: 20,
+      food: 20,
+      game: { dimension: 'overworld' },
+      time: { timeOfDay: 1000 },
+      entity: { position: new Vec3(0, 64, 0) },
+      entities: {},
+      players: {},
+      inventory: { items: () => [], slots: [], emptySlotCount: () => 36 },
+      registry: { blocksByName: {} },
+      pathfinder: { setGoal: () => {} },
+      clearControlStates: () => {},
+      chat: () => {}
+    })
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'realm-ai-p2-'))
+    try {
+      const p2Brain = new RealmBrain({
+        agent: { bot: oneShotBot, _abortTask: () => {} },
+        llm: {
+          configured: true,
+          complete: async () => {
+            llmTurns++
+            return {
+              text: '',
+              calls: [
+                { id: 'c1', name: 'stop_current_task', args: {} },
+                { id: 'c2', name: 'say', args: { message: 'Halted.' } }
+              ]
+            }
+          }
+        },
+        memory: new MemoryStore(path.join(tmpDir, 'mem.json')),
+        config: { autonomousPlay: false, joinGreeting: false, botTrigger: 'navy', owners: [] },
+        log: () => {}
+      })
+      p2Brain.start()
+      await p2Brain.executeCommand('vinifishy', 'stop')
+      assert.strictEqual(llmTurns, 1, 'expected 1 LLM turn for one-shot [stop_current_task, say]')
+      p2Brain.stop()
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+})

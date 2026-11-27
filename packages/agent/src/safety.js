@@ -57,7 +57,7 @@ class Safety extends EventEmitter {
   constructor (bot, opts = {}) {
     super()
     this.bot = bot
-    this.opts = { engageRadius: 5, alertRadius: 12, fleeHealth: 4, fightTimeout: 25000, fightGiveUpMs: 12000, maxChase: 24, ignoreMs: 60000, pickupDrops: true, ...opts }
+    this.opts = { engageRadius: 5, alertRadius: 12, fleeHealth: 4, fightTimeout: 25000, fightGiveUpMs: 12000, maxChase: 24, ignoreMs: 60000, pickupDrops: true, maxInterventions: 500, ...opts }
     this.ignored = new Map() // entity id → until (fights given up: the mob cannot get at the bot either)
     this._givenUp = new Map() // entity id → { n: fights given up on it (within GIVEN_UP_MS of each other), at: the last }
     this.attackers = new Map() // entity → until: mobs that hurt the bot (retaliation)
@@ -67,6 +67,7 @@ class Safety extends EventEmitter {
     this.log = opts.log ?? (() => {})
     this.busy = null // { type, since, token }
     this.interventions = []
+    this.interventionCount = 0
     this.lastHurt = 0
     this.enabled = false
     this.combatPaused = false
@@ -405,7 +406,7 @@ class Safety extends EventEmitter {
     const token = this.busy.token
     const bot = this.bot
     const started = Date.now()
-    const record = { type, target: target?.name, at: posOf(bot), startedAt: new Date(started).toISOString() }
+    const record = { type, target: target?.name, at: posOf(bot), startedAt: new Date(started).toISOString(), startedAtMs: started }
     this.log(`safety: ${type}${target ? ` ${target.name} at ${target.position.distanceTo(bot.entity.position).toFixed(1)}` : ''}`)
     this.emit('intervention', record)
     // take the controls: stop walking / digging, close windows
@@ -423,6 +424,10 @@ class Safety extends EventEmitter {
       record.ms = Date.now() - started
       this.lastInterventionEnd = Date.now()
       this.interventions.push(record)
+      this.interventionCount++
+      if (this.interventions.length > this.opts.maxInterventions) {
+        this.interventions.splice(0, this.interventions.length - this.opts.maxInterventions)
+      }
       if (this.busy?.token === token) {
         try { bot.clearControlStates() } catch {}
         this.release(type, token)
@@ -468,10 +473,16 @@ class Safety extends EventEmitter {
     }
     if (r.outcome !== 'switched') this.attackers.delete(target) // (stopped for another one / to get out of a wall: still one)
     if (['timeout', 'unreachable', 'escaped'].includes(r.outcome)) {
-      this.ignored.set(target.id, Date.now() + this.opts.ignoreMs)
-      const g = this._givenUp.get(target.id)
       const now = Date.now()
+      this.ignored.set(target.id, now + this.opts.ignoreMs)
+      const g = this._givenUp.get(target.id)
       this._givenUp.set(target.id, { n: (g && now - g.at < GIVEN_UP_MS ? g.n : 0) + 1, at: now })
+      if (this.ignored.size > 64) {
+        for (const [id, until] of this.ignored) if (until <= now) this.ignored.delete(id)
+      }
+      if (this._givenUp.size > 64) {
+        for (const [id, entry] of this._givenUp) if (now - entry.at >= GIVEN_UP_MS) this._givenUp.delete(id)
+      }
     }
     if (r.outcome === 'killed' && this.opts.pickupDrops) await this.collectDrops(target.position.clone()).catch(() => {})
     return r.outcome

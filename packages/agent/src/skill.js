@@ -174,6 +174,36 @@ async function eatNow (bot, { below = 16 } = {}) {
   }
 }
 
+const autoLightFns = new WeakMap()
+const preserveOrePickaxes = new WeakMap()
+
+/** register a per-bot auto-light callback (prefers WeakMap, avoiding private bot properties) */
+function setAutoLight (bot, fn) {
+  if (!bot) return
+  if (typeof fn === 'function') autoLightFns.set(bot, fn)
+  else autoLightFns.delete(bot)
+}
+
+/** get the bot's auto-light callback if active */
+function getAutoLight (bot) {
+  const fn = bot ? autoLightFns.get(bot) : null
+  if (typeof fn === 'function') return fn
+  return typeof bot?._autoLight === 'function' ? bot._autoLight : null
+}
+
+/** toggle ore-pickaxe preservation when bulk-digging rock during deep strip mining */
+function setPreserveOrePickaxe (bot, active) {
+  if (!bot) return
+  if (active) preserveOrePickaxes.set(bot, true)
+  else preserveOrePickaxes.delete(bot)
+}
+
+/** whether ore-pickaxe preservation is enabled for this bot */
+function isPreserveOrePickaxe (bot) {
+  if (bot && preserveOrePickaxes.get(bot)) return true
+  return Boolean(bot?._preserveOrePickaxe)
+}
+
 /** wait `n` physics ticks (wall clock fallback: no physicsTick while dead / unloaded) */
 function waitTicks (bot, n, signal) {
   const ticks = Math.max(1, Math.round(n))
@@ -183,4 +213,4 @@ function waitTicks (bot, n, signal) {
     .finally(() => clearTimeout(timer))
 }
 
-module.exports = { defineSkill, setContext, context, log, progress, heartbeat, agentOf, sleep, withTimeout, waitTicks, withoutMeals, eatNow }
+module.exports = { defineSkill, setContext, context, log, progress, heartbeat, agentOf, setAutoLight, getAutoLight, setPreserveOrePickaxe, isPreserveOrePickaxe, sleep, withTimeout, waitTicks, withoutMeals, eatNow }

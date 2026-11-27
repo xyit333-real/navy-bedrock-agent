@@ -1,0 +1,1212 @@
+'use strict'
+const { describe, it } = require('node:test')
+const assert = require('assert')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+const { EventEmitter } = require('events')
+
+const { loadConfig } = require('../src/config')
+const { buildAgentOptions, createRealmPicker } = require('../src/connect')
+const { toGeminiTools, toOpenAITools, toAnthropicTools, rankGeminiCandidates, modelCooldowns } = require('../src/llm')
+const { TOOL_DEFINITIONS, isMatureCrop, dropItems } = require('../src/skills')
+const { MemoryStore } = require('../src/memory')
+const {
+  RealmBrain,
+  shouldRespondToChat,
+  cleanCommandText,
+  parseFallbackCommand,
+  nextSurvivalStep
+} = require('../src/brain')
+const { classifyPhobia, findNearestPhobia, checkChatEasterEgg, isOpenDoorOrGate } = require('../src/quirks')
+
+
+describe('@bedboo/realm-ai skills & containers', () => {
+  it('checks mature crops, open doors/gates, and persists nicknames/notes in MemoryStore', () => {
+    assert.strictEqual(isMatureCrop({ name: 'wheat', metadata: 7 }), true)
+    assert.strictEqual(isMatureCrop({ name: 'wheat', metadata: 4 }), false)
+    assert.strictEqual(isMatureCrop({ name: 'carrots', getProperties: () => ({ growth: 7 }) }), true)
+    assert.strictEqual(isMatureCrop({ name: 'grass_block', metadata: 7 }), false)
+
+    assert.strictEqual(isOpenDoorOrGate({ name: 'wooden_door', getProperties: () => ({ open_bit: 1, upper_block_bit: 0 }) }), true)
+    assert.strictEqual(isOpenDoorOrGate({ name: 'wooden_door', getProperties: () => ({ open_bit: 1, upper_block_bit: 1 }) }), false)
+    assert.strictEqual(isOpenDoorOrGate({ name: 'fence_gate', getProperties: () => ({ open_bit: 1 }) }), true)
+    assert.strictEqual(isOpenDoorOrGate({ name: 'fence_gate', getProperties: () => ({ open_bit: 0 }) }), false)
+    assert.strictEqual(isOpenDoorOrGate({ name: 'iron_door', getProperties: () => ({ open_bit: 1, upper_block_bit: 0 }) }), false)
+
+    const tmpFile = path.join(os.tmpdir(), `realm-ai-test-mem-${Date.now()}.json`)
+    try {
+      const store = new MemoryStore(tmpFile)
+      store.setNickname('jankboteko1153', 'Jank')
+      store.setNote('base', '-10, 70, 6')
+      store.setRule('maxWanderRadius', 32)
+      const reloaded = new MemoryStore(tmpFile)
+      const snap = reloaded.snapshot()
+      assert.deepStrictEqual(snap.nicknames, { jankboteko1153: 'Jank' })
+      assert.strictEqual(snap.notes.base, '-10, 70, 6')
+      assert.ok(snap.notes.proximity_protocol)
+      assert.deepStrictEqual(snap.rules, { stayNearPlayers: true, maxWanderRadius: 32 })
+    } finally {
+      fs.rmSync(tmpFile, { force: true })
+    }
+  })
+
+  it('auto-lights dark caves, parses new fallback commands, terraforms safely, and tends farm animals', async () => {
+    const { isVeryDark, maybeAutoPlaceTorch, terraformArea, tendAnimals } = require('../src/skills')
+    const { Vec3 } = require('vec3')
+
+    assert.deepStrictEqual(parseFallbackCommand('light up this cave', 'Alex'), {
+      name: 'place_torches',
+      args: { count: 6 }
+    })
+    assert.deepStrictEqual(parseFallbackCommand('flatten this area', 'Alex'), {
+      name: 'terraform_area',
+      args: { mode: 'flatten', width: 5, length: 5, height: 3 }
+    })
+    assert.deepStrictEqual(parseFallbackCommand('dig a tunnel', 'Alex'), {
+      name: 'terraform_area',
+      args: { mode: 'tunnel', width: 2, height: 3, length: 8 }
+    })
+    assert.deepStrictEqual(parseFallbackCommand('breed the cows', 'Alex'), {
+      name: 'tend_animals',
+      args: { action: 'breed', animal: 'cows' }
+    })
+    assert.deepStrictEqual(parseFallbackCommand('shear sheep', 'Alex'), {
+      name: 'tend_animals',
+      args: { action: 'shear', animal: 'sheep' }
+    })
+    assert.deepStrictEqual(parseFallbackCommand('milk cow', 'Alex'), {
+      name: 'tend_animals',
+      args: { action: 'milk', animal: 'cow' }
+    })
+
+    // 1. Darkness detection & auto-torch placement
+    const caveBlocks = new Map()
+    const keyOf = (p) => `${p.x},${p.y},${p.z}`
+    const mkBlock = (pos, name) => ({
+      position: new Vec3(pos.x, pos.y, pos.z),
+      name,
+      boundingBox: name === 'air' || name === 'torch' ? 'empty' : 'block',
+      diggable: name !== 'air'
+    })
+    const makeCaveBot = ({ hasRoof = true } = {}) => ({
+      health: 20,
+      food: 20,
+      time: { timeOfDay: 1000 },
+      entity: { position: new Vec3(0.5, 64, 0.5), yaw: 0 },
+      inventory: {
+        items: () => [{ type: 50, name: 'torch', count: 8 }],
+        slots: []
+      },
+      registry: { blocksByName: {}, itemsByName: {} },
+      blockAt: (p) => {
+        const k = keyOf(p)
+        if (caveBlocks.has(k)) return mkBlock(p, caveBlocks.get(k))
+        if (p.y < 64) return mkBlock(p, 'stone')
+        if (hasRoof && p.y >= 67) return mkBlock(p, 'stone')
+        return mkBlock(p, 'air')
+      },
+      equip: async () => {},
+      placeBlock: async (ref, face) => {
+        const dst = ref.position.plus(face)
+        caveBlocks.set(keyOf(dst), 'torch')
+      }
+    })
+
+    const surfaceBot = makeCaveBot({ hasRoof: false })
+    assert.strictEqual(isVeryDark(surfaceBot), false)
+
+    const caveBot = makeCaveBot({ hasRoof: true })
+    assert.strictEqual(isVeryDark(caveBot), true)
+    const torchRes = await maybeAutoPlaceTorch({ bot: caveBot, event: () => {} })
+    assert.strictEqual(torchRes.ok, true)
+    assert.strictEqual(torchRes.placed, true)
+    assert.strictEqual(isVeryDark(caveBot), false)
+
+    const cooldownRes = await maybeAutoPlaceTorch({ bot: caveBot })
+    assert.strictEqual(cooldownRes.placed, false)
+    assert.strictEqual(cooldownRes.reason, 'cooldown')
+
+    // 2. Terraform: clear/flatten skips oak_planks, digs stone, and fills floor hole
+    const tfMap = new Map()
+    tfMap.set('1,64,0', 'stone')
+    tfMap.set('-1,64,0', 'oak_planks')
+    tfMap.set('0,63,1', 'air')
+    const tfBot = {
+      entity: { position: new Vec3(0.5, 64, 0.5), yaw: 0 },
+      inventory: {
+        items: () => [{ type: 3, name: 'dirt', count: 16 }],
+        slots: [],
+        emptySlotCount: () => 20
+      },
+      registry: { blocksByName: {}, itemsByName: {} },
+      loadPlugin: () => {},
+      pathfinder: { bestHarvestTool: () => null, setMovements: () => {}, setGoal: () => {}, goto: async () => {} },
+      blockAt: (p) => {
+        const k = keyOf(p)
+        const name = tfMap.get(k) ?? (p.y < 64 ? 'stone' : 'air')
+        return mkBlock(p, name)
+      },
+      canDigBlock: () => true,
+      equip: async () => {},
+      dig: async (b) => { tfMap.set(keyOf(b.position), 'air') },
+      placeBlock: async (ref, face) => {
+        const dst = ref.position.plus(face)
+        tfMap.set(keyOf(dst), 'dirt')
+      }
+    }
+    const navigate = require('@bedboo/agent/src/skills/navigate')
+    const origMovements = navigate.movements
+    navigate.movements = () => ({})
+    try {
+      const flatRes = await terraformArea({ bot: tfBot }, { mode: 'flatten', width: 3, length: 3, height: 2 })
+      assert.strictEqual(flatRes.ok, true)
+      assert.strictEqual(flatRes.dug, 1)
+      assert.strictEqual(flatRes.placed, 1)
+      assert.ok(flatRes.skippedStructure >= 1)
+      assert.strictEqual(tfMap.get('1,64,0'), 'air')
+      assert.strictEqual(tfMap.get('-1,64,0'), 'oak_planks')
+      assert.strictEqual(tfMap.get('0,63,1'), 'dirt')
+
+      tfMap.set('0,64,-1', 'stone')
+      const tunnelRes = await terraformArea({ bot: tfBot }, { mode: 'tunnel', direction: 'north', width: 1, height: 2, length: 1 })
+      assert.strictEqual(tunnelRes.ok, true)
+      assert.strictEqual(tunnelRes.dug, 1)
+      assert.strictEqual(tunnelRes.get ? tunnelRes.get('0,64,-1') : tfMap.get('0,64,-1'), 'air')
+
+      // 3. Animal care: breed cows, shear sheep, milk cow, refuse phobia animals
+      const activated = []
+      const animalBot = {
+        entity: { position: new Vec3(0, 64, 0) },
+        entities: {
+          1: { id: 1, name: 'cow', health: 10, position: new Vec3(1, 64, 0) },
+          2: { id: 2, name: 'cow', health: 10, position: new Vec3(2, 64, 0) },
+          3: { id: 3, name: 'sheep', health: 8, position: new Vec3(0, 64, 2) },
+          4: { id: 4, name: 'cat', health: 10, position: new Vec3(1, 64, 1) }
+        },
+        inventory: {
+          items: () => [
+            { type: 296, name: 'wheat', count: 4 },
+            { type: 359, name: 'shears', count: 1 },
+            { type: 325, name: 'bucket', count: 1 }
+          ],
+          slots: []
+        },
+        registry: { blocksByName: {}, itemsByName: {} },
+        loadPlugin: () => {},
+        pathfinder: { bestHarvestTool: () => null, setMovements: () => {}, setGoal: () => {}, goto: async () => {} },
+        equip: async () => {},
+        activateEntity: async (e) => { activated.push(e.name) }
+      }
+      const breedRes = await tendAnimals({ bot: animalBot }, { action: 'breed', animal: 'cow' })
+      assert.strictEqual(breedRes.ok, true)
+      assert.deepStrictEqual(breedRes.fed, { cow: 2 })
+
+      const shearRes = await tendAnimals({ bot: animalBot }, { action: 'shear' })
+      assert.strictEqual(shearRes.ok, true)
+      assert.strictEqual(shearRes.sheared, 1)
+
+      const milkRes = await tendAnimals({ bot: animalBot }, { action: 'milk', animal: 'cow' })
+      assert.strictEqual(milkRes.ok, true)
+      assert.strictEqual(milkRes.milked, 1)
+
+      const catRefusal = await tendAnimals({ bot: animalBot }, { action: 'breed', animal: 'cat' })
+      assert.strictEqual(catRefusal.ok, false)
+      assert.match(catRefusal.error, /phobia/i)
+      assert.ok(!activated.includes('cat'))
+    } finally {
+      navigate.movements = origMovements
+    }
+  })
+
+  it('keeps cooked food on surplus chest deposit, closes windows async, ignores non-surface "up" phrases, and respects netherite/diamond armor', async () => {
+    const { containerAction, terraformArea } = require('../src/skills')
+    const { Vec3 } = require('vec3')
+    const navigate = require('@bedboo/agent/src/skills/navigate')
+
+    // 1. parseFallbackCommand surface check
+    assert.strictEqual(parseFallbackCommand('clean up', 'Alex'), null)
+    assert.strictEqual(parseFallbackCommand('pick up', 'Alex'), null)
+    assert.deepStrictEqual(parseFallbackCommand('go up', 'Alex'), { name: 'surface', args: {} })
+    assert.deepStrictEqual(parseFallbackCommand('surface', 'Alex'), { name: 'surface', args: {} })
+
+    // 2. nextSurvivalStep respects netherite tools & diamond/netherite chestplate
+    const netheriteBot = {
+      food: 20,
+      time: { timeOfDay: 1000 },
+      entity: { position: new Vec3(0, 70, 0) },
+      inventory: {
+        items: () => [
+          { name: 'netherite_pickaxe', count: 1 },
+          { name: 'netherite_sword', count: 1 },
+          { name: 'diamond_chestplate', count: 1 },
+          { name: 'shield', count: 1 },
+          { name: 'coal', count: 8 },
+          { name: 'torch', count: 16 },
+          { name: 'iron_ingot', count: 30 },
+          { name: 'iron_axe', count: 1 },
+          { name: 'iron_shovel', count: 1 },
+          { name: 'iron_hoe', count: 1 },
+          { name: 'oak_log', count: 16 }
+        ],
+        slots: []
+      }
+    }
+    assert.strictEqual(nextSurvivalStep(netheriteBot), null)
+
+    // 3. containerAction surplus keeps cooked_beef, deposits cobblestone, awaits async close()
+    const origMovements = navigate.movements
+    const origGoto = navigate.goto
+    navigate.movements = () => ({})
+    navigate.goto = async () => ({ reached: true })
+    try {
+      const deposited = []
+      let closedAsync = false
+      const cBot = {
+        entity: { position: new Vec3(0.5, 64, 0.5), yaw: 0 },
+        registry: { blocksByName: { chest: { id: 54 } } },
+        loadPlugin: () => {},
+        pathfinder: { bestHarvestTool: () => null, setMovements: () => {}, setGoal: () => {}, goto: async () => {} },
+        findBlocks: () => [new Vec3(1, 64, 0)],
+        blockAt: (p) => ({ name: p.x === 1 && p.y === 64 && p.z === 0 ? 'chest' : 'air', position: p }),
+        inventory: {
+          items: () => [
+            { type: 364, name: 'cooked_beef', metadata: 0, count: 8 },
+            { type: 4, name: 'cobblestone', metadata: 0, count: 32 }
+          ],
+          slots: []
+        },
+        openContainer: async () => ({
+          containerItems: () => [],
+          deposit: async (type, _meta, count) => { deposited.push({ type, count }) },
+          close: async () => {
+            await new Promise(resolve => setTimeout(resolve, 20))
+            closedAsync = true
+          }
+        })
+      }
+      const depRes = await containerAction({ bot: cBot }, { action: 'deposit', item: 'surplus' })
+      assert.strictEqual(depRes.ok, true)
+      assert.deepStrictEqual(depRes.deposited, { cobblestone: 32 })
+      assert.deepStrictEqual(deposited, [{ type: 4, count: 32 }])
+      assert.strictEqual(closedAsync, true)
+
+      // 4. terraformArea tunnel scouting does not inflate skippedStructure when structure sits behind/aside
+      const sMap = new Map()
+      sMap.set('0,64,1', 'oak_planks') // behind (south)
+      sMap.set('0,64,-1', 'stone') // ahead target (north)
+      sMap.set('0,65,-1', 'stone')
+      const sBot = {
+        entity: { position: new Vec3(0.5, 64, 0.5), yaw: Math.PI }, // facing south (air/oak_planks), mountain is north
+        inventory: { items: () => [], slots: [], emptySlotCount: () => 20 },
+        registry: { blocksByName: {}, itemsByName: {} },
+        loadPlugin: () => {},
+        pathfinder: { bestHarvestTool: () => null, setMovements: () => {}, setGoal: () => {}, goto: async () => {} },
+        blockAt: (p) => {
+          const k = `${p.x},${p.y},${p.z}`
+          const name = sMap.get(k) ?? (p.y < 64 ? 'stone' : 'air')
+          return { position: new Vec3(p.x, p.y, p.z), name, boundingBox: name === 'air' ? 'empty' : 'block', diggable: name !== 'air' }
+        },
+        canDigBlock: () => true,
+        equip: async () => {},
+        dig: async (b) => { sMap.set(`${b.position.x},${b.position.y},${b.position.z}`, 'air') }
+      }
+      const tunnelRes = await terraformArea({ bot: sBot }, { mode: 'tunnel', direction: 'forward', width: 1, height: 2, length: 1 })
+      assert.strictEqual(tunnelRes.ok, true)
+      assert.strictEqual(tunnelRes.skippedStructure, 0)
+    } finally {
+      navigate.movements = origMovements
+      navigate.goto = origGoto
+    }
+  })
+
+  it('supports multi-species log quotas, essentials chest kit, tunnel face advance, room unload, and task resumption', async () => {
+    const { Vec3 } = require('vec3')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const { containerAction, terraformArea } = require('../src/skills')
+    const { unloadToStorageRoom } = require('../src/storage')
+    const { countOrderItem } = require('../src/brain')
+
+    // 1. Multi-species log counting for work_order
+    const logBot = {
+      inventory: {
+        slots: [],
+        items: () => [
+          { name: 'oak_log', count: 24 },
+          { name: 'birch_log', count: 20 },
+          { name: 'spruce_log', count: 20 },
+          { name: 'cobblestone', count: 15 }
+        ]
+      }
+    }
+    assert.strictEqual(countOrderItem(logBot, 'log'), 64)
+
+    const origEnsure = navigateMod.ensurePathfinder
+    const origGoto = navigateMod.goto
+    const origMoves = navigateMod.movements
+    navigateMod.ensurePathfinder = () => {}
+    navigateMod.movements = () => ({})
+    navigateMod.goto = async (b, goal) => {
+      if (Number.isFinite(goal?.x) && Number.isFinite(goal?.y) && Number.isFinite(goal?.z) && b?.entity) {
+        b.entity.position = new Vec3(goal.x + 0.5, goal.y, goal.z + 0.5)
+      }
+      return { reached: true, ms: 1 }
+    }
+
+    const tmpMemPath = path.join(os.tmpdir(), `realm-ai-v1-${Date.now()}.json`)
+    try {
+      // 2. chest_interact withdraw with item="essentials"
+      const chestPos = new Vec3(2, 45, 0)
+      const chestStacks = [
+        { name: 'stone_pickaxe', type: 10, count: 1 },
+        { name: 'iron_pickaxe', type: 11, count: 1 },
+        { name: 'iron_sword', type: 12, count: 1 },
+        { name: 'torch', type: 13, count: 64 },
+        { name: 'cooked_beef', type: 14, count: 32 },
+        { name: 'rotten_flesh', type: 15, count: 40 }
+      ]
+      const kitCarried = []
+      const kitBot = {
+        entity: { position: new Vec3(0.5, 45, 0.5) },
+        registry: { blocksByName: { chest: { id: 54 } } },
+        findBlocks: () => [chestPos],
+        blockAt: (p) => (p.x === 2 && p.y === 45 && p.z === 0
+          ? { name: 'chest', position: chestPos, boundingBox: 'block' }
+          : { name: 'air', position: p, boundingBox: 'empty' }),
+        inventory: {
+          slots: [],
+          emptySlotCount: () => 27 - kitCarried.length,
+          items: () => kitCarried
+        },
+        equip: async () => {},
+        openContainer: async () => ({
+          containerItems: () => chestStacks.filter(s => s.count > 0),
+          withdraw: async (type, _meta, amount) => {
+            const st = chestStacks.find(s => s.type === type)
+            st.count -= amount
+            kitCarried.push({ name: st.name, type: st.type, count: amount })
+          },
+          close: () => {}
+        })
+      }
+      const kitRes = await containerAction({ bot: kitBot }, { action: 'withdraw', item: 'essentials' })
+      assert.strictEqual(kitRes.ok, true)
+      assert.strictEqual(kitRes.mode, 'essentials')
+      assert.strictEqual(kitRes.withdrew.iron_pickaxe, 1)
+      assert.strictEqual(kitRes.withdrew.stone_pickaxe, undefined)
+      assert.strictEqual(kitRes.withdrew.iron_sword, 1)
+      assert.strictEqual(kitRes.withdrew.torch, 32)
+      assert.strictEqual(kitRes.withdrew.cooked_beef, 16)
+      assert.strictEqual(kitRes.withdrew.rotten_flesh, undefined)
+
+      // 3. terraformArea mode="tunnel" advances past cleared entrance air to dig the rock face
+      const dugCoords = []
+      const tunMap = new Map()
+      const tunBot = {
+        entity: { position: new Vec3(0.5, 45, 0.5), yaw: -Math.PI / 2, eyeHeight: 1.62 },
+        heldItem: { name: 'iron_pickaxe', type: 11 },
+        inventory: {
+          slots: [],
+          items: () => [{ name: 'iron_pickaxe', type: 11, count: 1 }]
+        },
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          const k = `${f.x},${f.y},${f.z}`
+          if (tunMap.has(k)) {
+            const nm = tunMap.get(k)
+            return { name: nm, position: f, boundingBox: nm === 'air' ? 'empty' : 'block', diggable: nm !== 'air' }
+          }
+          const inClearedEntrance = f.x >= 0 && f.x <= 4 && f.y >= 45 && f.y <= 47 && f.z >= -1 && f.z <= 1
+          const nm = inClearedEntrance ? 'air' : 'stone'
+          return { name: nm, position: f, boundingBox: nm === 'air' ? 'empty' : 'block', diggable: nm !== 'air' }
+        },
+        canDigBlock: () => true,
+        equip: async () => {},
+        unequip: async () => {},
+        dig: async (blk) => {
+          dugCoords.push(blk.position.x)
+          tunMap.set(`${blk.position.x},${blk.position.y},${blk.position.z}`, 'air')
+        },
+        waitForTicks: async () => {},
+        entities: {}
+      }
+      const tunRes = await terraformArea({ bot: tunBot }, { mode: 'tunnel', width: 3, height: 3, length: 2, direction: 'east' })
+      assert.strictEqual(tunRes.ok, true)
+      assert.ok(tunRes.dug >= 9)
+      assert.ok(dugCoords.every(x => x >= 5), `expected tunnel to advance to rock face x>=5, got ${JSON.stringify(dugCoords)}`)
+
+      // 4. unloadToStorageRoom deposits non-gear resources into sorted room chests while keeping tools/cooked food
+      const unloadMem = new MemoryStore(tmpMemPath)
+      unloadMem.updateStorage({
+        schemaVersion: 2,
+        roomCenter: { x: 2, y: 45, z: 0 },
+        radius: 10,
+        chests: {
+          '2,45,0': { id: '2,45,0', pos: { x: 2, y: 45, z: 0 }, role: 'group', categories: ['stone', 'wood'], label: 'Blocks', manual: true, fromSign: false },
+          '4,45,0': { id: '4,45,0', pos: { x: 4, y: 45, z: 0 }, role: 'group', categories: ['ores', 'tools'], label: 'Ores & Gear', manual: true, fromSign: false }
+        }
+      })
+      const chestBins = { '2,45,0': [], '4,45,0': [] }
+      let unloadInv = [
+        { name: 'oak_log', type: 17, metadata: 0, count: 32 },
+        { name: 'raw_iron', type: 18, metadata: 0, count: 16 },
+        { name: 'iron_pickaxe', type: 11, metadata: 0, count: 1 },
+        { name: 'cooked_beef', type: 14, metadata: 0, count: 8 }
+      ]
+      const unloadBot = {
+        entity: { position: new Vec3(0.5, 45, 0.5) },
+        registry: { blocksByName: { chest: { id: 54 } } },
+        findBlocks: () => [new Vec3(2, 45, 0), new Vec3(4, 45, 0)],
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if ((f.x === 2 || f.x === 4) && f.y === 45 && f.z === 0) {
+            return { name: 'chest', position: f, boundingBox: 'block', getProperties: () => ({}) }
+          }
+          return { name: 'air', position: f, boundingBox: 'empty' }
+        },
+        inventory: {
+          slots: [],
+          emptySlotCount: () => 27 - unloadInv.length,
+          items: () => unloadInv
+        },
+        openContainer: async (blk) => {
+          const cid = `${blk.position.x},${blk.position.y},${blk.position.z}`
+          return {
+            slots: new Array(27).fill(null),
+            inventoryStart: 27,
+            containerItems: () => chestBins[cid],
+            deposit: async (type, _meta, amount) => {
+              const idx = unloadInv.findIndex(i => i.type === type)
+              const it = unloadInv[idx]
+              chestBins[cid].push({ name: it.name, type: it.type, count: amount })
+              unloadInv.splice(idx, 1)
+            },
+            close: () => {}
+          }
+        }
+      }
+      const unloadRes = await unloadToStorageRoom({ bot: unloadBot }, { memory: unloadMem, radius: 10 })
+      assert.strictEqual(unloadRes.ok, true)
+      assert.strictEqual(unloadRes.deposited.oak_log, 32)
+      assert.strictEqual(unloadRes.deposited.raw_iron, 16)
+      assert.strictEqual(chestBins['2,45,0'][0]?.name, 'oak_log')
+      assert.strictEqual(chestBins['4,45,0'][0]?.name, 'raw_iron')
+      assert.deepStrictEqual(unloadInv.map(i => i.name).sort(), ['cooked_beef', 'iron_pickaxe'])
+
+      // 5. Resumable directive persists across mid-task question + sends immediate Affirmative
+      const spoken = []
+      let stripMineRuns = 0
+      let firstRunStarted
+      const firstRunReady = new Promise(resolve => { firstRunStarted = resolve })
+      let llmTurn = 0
+      const rBot = Object.assign(new EventEmitter(), {
+        username: 'NavyBench6484',
+        health: 20,
+        food: 20,
+        isRaining: false,
+        game: { dimension: 'overworld', difficulty: 'normal' },
+        time: { timeOfDay: 1000 },
+        heldItem: { name: 'iron_pickaxe', count: 1 },
+        entity: { position: new Vec3(0, 45, 0) },
+        registry: { blocksByName: {} },
+        findBlocks: () => [],
+        players: { vinifishy: { username: 'vinifishy', entity: { position: new Vec3(2, 45, 0) } } },
+        entities: {},
+        inventory: { slots: [], emptySlotCount: () => 30, items: () => [{ name: 'iron_pickaxe', count: 1 }] },
+        blockAt: () => ({ name: 'stone' }),
+        chat: (msg) => spoken.push(msg)
+      })
+      const rBrain = new RealmBrain({
+        agent: { bot: rBot, _abortTask: () => {} },
+        llm: {
+          configured: true,
+          complete: async () => {
+            llmTurn++
+            if (llmTurn === 1) {
+              return { text: '', calls: [{ id: 'c1', name: 'strip_mine', args: { ore: 'diamond', count: 8 } }] }
+            }
+            if (llmTurn === 2) {
+              return { text: '', calls: [{ id: 'c2', name: 'say', args: { message: 'Coal and copper are most plentiful.' } }] }
+            }
+            return { text: 'Strip mining complete.', calls: [] }
+          }
+        },
+        memory: new MemoryStore(tmpMemPath),
+        config: {
+          autonomousPlay: false,
+          joinGreeting: false,
+          botTrigger: 'navy',
+          respondToAllChat: false,
+          owners: []
+        },
+        log: () => {}
+      })
+      const origExec = rBrain.executeTool.bind(rBrain)
+      rBrain.executeTool = async (name, args, ctx) => {
+        if (name === 'strip_mine') {
+          stripMineRuns++
+          if (stripMineRuns === 1) {
+            firstRunStarted()
+            await new Promise((resolve) => {
+              ctx.signal.addEventListener('abort', resolve, { once: true })
+            })
+            throw new Error('aborted')
+          }
+          return { ok: true, ore: args.ore, gained: 8 }
+        }
+        return origExec(name, args, ctx)
+      }
+      rBrain._running = true
+      rBrain.handlePlayerCommand('vinifishy', 'navy strip mine diamonds')
+      await firstRunReady
+      assert.ok(spoken.some(s => /Affirmative\. Strip mining diamond/i.test(s)), `expected Affirmative, got ${JSON.stringify(spoken)}`)
+      assert.strictEqual(rBrain.resumableTask?.name, 'strip_mine')
+
+      // Interrupt with a question -> answers question AND resumes strip_mine automatically!
+      rBrain.handlePlayerCommand('vinifishy', 'navy what ore is most plentiful?')
+      await rBrain._commandQueue
+      if (rBrain._taskPromise) await rBrain._taskPromise.catch(() => {})
+      assert.ok(spoken.some(s => /Coal and copper are most plentiful/i.test(s)))
+      assert.strictEqual(stripMineRuns, 2)
+      rBrain.stop()
+
+      // 6. Extended solo soak directives: strip_mine_ore, craft_upgrade, and unload_storage
+      const { SoakTestController, SOAK_DIRECTIVES } = require('../src/soak')
+      const soakLogs = []
+      const soakMem2 = new MemoryStore(tmpMemPath)
+      soakMem2.updateStorage({
+        schemaVersion: 2,
+        roomCenter: { x: 10, y: 64, z: 0 },
+        radius: 12,
+        chests: {}
+      })
+      const soakCtrl = new SoakTestController({
+        brain: { agent: { bot: null }, memory: soakMem2, mode: 'idle' },
+        nextSurvivalStep: () => null,
+        radius: 48,
+        log: (m) => soakLogs.push(m)
+      })
+      const sBot = {
+        entity: { position: new Vec3(0, 64, 0) },
+        registry: { blocksByName: { chest: { id: 54 } } },
+        findBlocks: () => [],
+        blockAt: (p) => (p.y < 64 ? { name: 'stone', boundingBox: 'block' } : { name: 'air', boundingBox: 'empty' }),
+        inventory: {
+          slots: [],
+          emptySlotCount: () => 20,
+          items: () => [
+            { name: 'iron_pickaxe', count: 1 },
+            { name: 'iron_sword', count: 1 },
+            { name: 'iron_axe', count: 1 },
+            { name: 'iron_shovel', count: 1 },
+            { name: 'iron_hoe', count: 1 },
+            { name: 'iron_chestplate', count: 1 },
+            { name: 'shield', count: 1 },
+            { name: 'iron_ingot', count: 6 },
+            { name: 'torch', count: 8 },
+            { name: 'oak_log', count: 16 },
+            { name: 'coal', count: 4 }
+          ]
+        }
+      }
+      soakCtrl.brain.agent.bot = sBot
+      soakCtrl._cursor = SOAK_DIRECTIVES.indexOf('diamond_pickaxe_goal')
+      // Readiness step 1: crafts a portable crafting_table before descending when none is carried
+      const prepTable = soakCtrl.pickNextStep(sBot, {}, 200)
+      assert.strictEqual(prepTable?.soakKey, 'diamond_pickaxe_goal')
+      assert.strictEqual(prepTable?.name, 'obtain_item')
+      assert.strictEqual(prepTable?.args?.item, 'crafting_table')
+
+      // With crafting_table, spare stone_pickaxe, and >=12 torches ready -> launches diamond strip_mine!
+      const baseItems = sBot.inventory.items()
+      sBot.inventory.items = () => [
+        ...baseItems.map((i) => i.name === 'torch' ? { ...i, count: 14 } : i),
+        { name: 'crafting_table', count: 1 },
+        { name: 'stone_pickaxe', count: 1 },
+        { name: 'cobblestone', count: 32 }
+      ]
+      soakCtrl._cursor = SOAK_DIRECTIVES.indexOf('diamond_pickaxe_goal')
+      const diaDir = soakCtrl.pickNextStep(sBot, {}, 500)
+      assert.strictEqual(diaDir?.soakKey, 'diamond_pickaxe_goal')
+      assert.strictEqual(diaDir?.name, 'strip_mine')
+      assert.strictEqual(diaDir?.args?.ore, 'diamond')
+      assert.strictEqual(diaDir?.args?.count, 3)
+
+      const smDir = soakCtrl.pickNextStep(sBot, {}, 1000)
+      assert.strictEqual(smDir?.soakKey, 'strip_mine_ore')
+      assert.strictEqual(smDir?.name, 'strip_mine')
+      assert.strictEqual(smDir?.args?.ore, 'iron')
+
+      const upDir = soakCtrl.pickNextStep(sBot, {}, 2000)
+      assert.strictEqual(upDir?.soakKey, 'craft_upgrade')
+      assert.strictEqual(upDir?.name, 'obtain_item')
+      assert.strictEqual(upDir?.args?.item, 'iron_helmet')
+
+      const unDir = soakCtrl.pickNextStep(sBot, {}, 3000)
+      assert.strictEqual(unDir?.soakKey, 'unload_storage')
+      assert.strictEqual(unDir?.name, 'soak_unload_storage')
+
+      // Once 3 diamonds are carried, immediately crafts diamond_pickaxe!
+      const origSBotItems = sBot.inventory.items
+      sBot.inventory.items = () => [...origSBotItems(), { name: 'diamond', count: 3 }]
+      const craftDia = soakCtrl.pickNextStep(sBot, {}, 4000)
+      assert.strictEqual(craftDia?.soakKey, 'diamond_pickaxe_goal')
+      assert.strictEqual(craftDia?.name, 'obtain_item')
+      assert.strictEqual(craftDia?.args?.item, 'diamond_pickaxe')
+
+      // Underground without a pickaxe and food=13 crafts stone_pickaxe BEFORE attempting to surface for food
+      const deepNoPickBot = {
+        food: 13,
+        time: { timeOfDay: 1000 },
+        entity: { position: new Vec3(18, -52, 32) },
+        inventory: {
+          slots: [],
+          items: () => [{ name: 'oak_log', count: 4 }, { name: 'cobblestone', count: 64 }]
+        }
+      }
+      const deepStep = nextSurvivalStep(deepNoPickBot)
+      assert.strictEqual(deepStep?.name, 'obtain_item')
+      assert.strictEqual(deepStep?.args?.item, 'stone_pickaxe')
+
+      // Boxed-in tidyInventory carves a 2-deep side trash cubby, tosses excess rock via KEEP_TIGHT, and plugs the mouth
+      const { tidyInventory } = require('../src/skills')
+      const cubbyDug = []
+      const cubbyPlaced = []
+      const cubbyTossed = []
+      const cubbyMap = new Map()
+      let cubbyInv = [
+        { name: 'iron_pickaxe', id: 257, type: 257, count: 1 },
+        { name: 'cobblestone', id: 4, type: 4, count: 128 },
+        { name: 'granite', id: 5, type: 5, count: 16 },
+        { name: 'diorite', id: 6, type: 6, count: 16 },
+        { name: 'andesite', id: 7, type: 7, count: 16 },
+        { name: 'tuff', id: 8, type: 8, count: 16 }
+      ]
+      const cubbyBot = {
+        health: 20,
+        entity: { position: new Vec3(0.5, -58, 0.5), eyeHeight: 1.62 },
+        heldItem: { name: 'iron_pickaxe', type: 257 },
+        registry: {
+          items: { 257: { name: 'iron_pickaxe' } },
+          itemsByName: {
+            cobblestone: { id: 4 },
+            granite: { id: 5 },
+            diorite: { id: 6 },
+            andesite: { id: 7 },
+            tuff: { id: 8 }
+          }
+        },
+        inventory: {
+          slots: [],
+          emptySlotCount: () => Math.max(0, 7 - cubbyInv.length),
+          items: () => cubbyInv
+        },
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          const k = `${f.x},${f.y},${f.z}`
+          if (cubbyMap.has(k)) {
+            const nm = cubbyMap.get(k)
+            return { name: nm, position: f, boundingBox: nm === 'air' ? 'empty' : 'block', diggable: nm !== 'air' }
+          }
+          if (f.x === 0 && f.z === 0 && (f.y === -58 || f.y === -57)) {
+            return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+          }
+          return { name: 'deepslate', position: f, boundingBox: 'block', diggable: true }
+        },
+        canDigBlock: () => true,
+        dig: async (b) => {
+          cubbyDug.push(`${b.position.x},${b.position.y},${b.position.z}`)
+          cubbyMap.set(`${b.position.x},${b.position.y},${b.position.z}`, 'air')
+        },
+        equip: async () => {},
+        look: async () => {},
+        toss: async (id, _m, n) => {
+          cubbyTossed.push({ id, n })
+          const idx = cubbyInv.findIndex((i) => i.id === id)
+          if (idx >= 0) {
+            cubbyInv[idx].count -= n
+            if (cubbyInv[idx].count <= 0) cubbyInv.splice(idx, 1)
+          }
+        },
+        placeBlock: async (ref, face) => {
+          cubbyPlaced.push(ref.position.plus(face))
+        }
+      }
+      const tidyBoxRes = await tidyInventory({ bot: cubbyBot }, { minFree: 5 })
+      assert.strictEqual(tidyBoxRes.ok, true)
+      assert.strictEqual(cubbyDug.length, 3, `expected 3-deep trash cubby dug outside pickup radius, got ${JSON.stringify(cubbyDug)}`)
+      assert.ok(cubbyTossed.length >= 3, 'KEEP_TIGHT second pass should shed granite/diorite/andesite/tuff')
+      assert.strictEqual(cubbyPlaced.length, 1, 'trash cubby mouth should be sealed with 1 filler block')
+
+      // stripMine direction="forward" turns away from an already-cleared air corridor into fresh solid deepslate
+      const { stripMine } = require('../src/skills')
+      const origStepTo = navigateMod.stepTo
+      const branchDug = []
+      const branchMap = new Map()
+      const branchBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(0.5, -58, 0.5), yaw: Math.PI, eyeHeight: 1.62 }, // yaw=PI faces south (+Z)
+        heldItem: { name: 'iron_pickaxe', type: 257 },
+        registry: { items: { 257: { name: 'iron_pickaxe' } }, itemsByName: {} },
+        inventory: {
+          slots: [],
+          emptySlotCount: () => 10,
+          items: () => [{ name: 'iron_pickaxe', type: 257, count: 1 }]
+        },
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          const k = `${f.x},${f.y},${f.z}`
+          if (branchMap.has(k)) {
+            const nm = branchMap.get(k)
+            return { name: nm, position: f, boundingBox: nm === 'air' ? 'empty' : 'block', diggable: nm !== 'air' }
+          }
+          // South (+Z) and North (-Z) are already-mined empty air tunnels; East (+X) and West (-X) are fresh deepslate
+          const inOldTunnel = f.x === 0 && f.z >= -6 && f.z <= 6 && (f.y === -58 || f.y === -57)
+          const nm = inOldTunnel ? 'air' : 'deepslate'
+          return { name: nm, position: f, boundingBox: nm === 'air' ? 'empty' : 'block', diggable: nm !== 'air' }
+        },
+        canDigBlock: () => true,
+        equip: async () => {},
+        dig: async (blk) => {
+          branchDug.push({ x: blk.position.x, z: blk.position.z })
+          branchMap.set(`${blk.position.x},${blk.position.y},${blk.position.z}`, 'air')
+        },
+        waitForTicks: async () => {},
+        entities: {}
+      }
+      navigateMod.stepTo = async (b, dest) => {
+        b.entity.position = new Vec3(dest.x + 0.5, dest.y, dest.z + 0.5)
+        return true
+      }
+      try {
+        const bRes = await stripMine({ bot: branchBot }, { ore: 'diamond', count: 3, maxLength: 4, direction: 'forward' })
+        assert.strictEqual(bRes.ok, true)
+        assert.ok(branchDug.length >= 4, 'expected fresh rock dug instead of walking down old air tunnel')
+        assert.ok(branchDug.every((c) => c.x !== 0), `expected branch into East/West fresh rock, got ${JSON.stringify(branchDug)}`)
+      } finally {
+        navigateMod.stepTo = origStepTo
+      }
+
+      // Prefix/possessive player matching in PlayerLocator ("janks" -> "jankboteko1153") + coord fallback + persistence
+      const { PlayerLocator } = require('../src/locator')
+      const persistMem = new MemoryStore(tmpMemPath)
+      const pLoc = new PlayerLocator({ memory: persistMem, log: () => {} })
+      pLoc._setLocation('jankboteko1153', { x: 653, y: 64, z: 466, source: 'locator_bar', now: 100_000 })
+      const foundJank = pLoc.getLocation('janks', { now: 100_000 })
+      assert.strictEqual(foundJank?.username, 'jankboteko1153')
+      assert.strictEqual(foundJank?.x, 653)
+      // Reloaded MemoryStore + new PlayerLocator remembers jankboteko1153 across restarts
+      const reloadedMem = new MemoryStore(tmpMemPath)
+      const pLoc2 = new PlayerLocator({ memory: reloadedMem, log: () => {} })
+      pLoc2.attach(new EventEmitter())
+      const recalledJank = pLoc2.getLocation('janks')
+      assert.strictEqual(recalledJank?.username, 'jankboteko1153')
+      assert.strictEqual(recalledJank?.x, 653)
+      const coordFb = parseFallbackCommand('jank is at 653 64 466, go to her location', 'vinifishy', branchBot)
+      assert.deepStrictEqual(coordFb, { name: 'go_to_position', args: { x: 653, y: 64, z: 466 } })
+
+      // Health watchdog telemetry, boat tether skip, and 10-test autonomous battery execution
+      const { BATTERY_TESTS, SoakTestController: BatSoakController, formatSoakTelemetry: fmtBatTele } = require('../src/soak')
+      const { QuirkMonitor: BatQuirkMonitor } = require('../src/quirks')
+      const batCfg = loadConfig({ IDLE_TEST_BATTERY: 'true' })
+      assert.strictEqual(batCfg.idleTestMode, true)
+      assert.strictEqual(batCfg.idleTestBattery, true)
+      assert.strictEqual(batCfg.idleTestLogMs, 30000)
+
+      // Boat riding skips proximity tether abort
+      let boatTetherAborted = false
+      const boatQm = new BatQuirkMonitor({
+        brain: {
+          agent: { bot: { health: 20, vehicle: { id: 77 }, entity: { position: new Vec3(0, 64, 0) }, entities: {} } },
+          soak: null,
+          mode: 'idle',
+          getProximitySettings: () => ({ stayNearPlayers: true, maxWanderRadius: 10 }),
+          findNearestPlayer: () => ({ username: 'vinifishy', distance: 99 }),
+          abortCurrentTask: () => { boatTetherAborted = true },
+          syncInventoryDiff: () => {}
+        },
+        log: () => {}
+      })
+      boatQm.tick()
+      assert.strictEqual(boatTetherAborted, false)
+
+      // Watchdog catches chunkRecovery, nearBotProtected, physics stall, and stuck idle jump
+      const wLogs = []
+      const wBot = new EventEmitter()
+      wBot.username = 'NavyBench6484'
+      wBot.health = 20
+      wBot.food = 20
+      wBot.entity = { position: new Vec3(100, 64, 100) }
+      wBot.entities = {}
+      wBot.world = { getColumnAt: () => null, async: { columns: {} } }
+      wBot._bedrock = { world: { pendingColumns: new Map() } }
+      wBot.inventory = { items: () => [], slots: [], emptySlotCount: () => 25 }
+      wBot.registry = { blocksByName: {} }
+      wBot.pathfinder = { setGoal: () => {} }
+      wBot.jumpQueued = false
+      let clearedInWatchdog = 0
+      wBot.getControlState = () => false
+      wBot.setControlState = (c, v) => { if (c === 'jump' && v) wBot.jumpQueued = true }
+      wBot.clearControlStates = () => { clearedInWatchdog++; wBot.jumpQueued = false }
+      const wBrain = new RealmBrain({
+        agent: { bot: wBot, _abortTask: () => {} },
+        llm: { configured: false },
+        memory: reloadedMem,
+        config: { autonomousPlay: false, idleTestBattery: true, joinGreeting: false, botTrigger: '', owners: [] },
+        log: (m) => wLogs.push(m)
+      })
+      wBrain.start()
+      wBot.emit('chunkRecovery', { action: 'commit_partial', cx: 6, cz: 6, received: 22, missing: 2 })
+      wBot.emit('chunkNearBotProtected', { count: 4, cx: 6, cz: 6, publisher: { x: 500, z: 500 } })
+      wBot.emit('physicsTick')
+      wBrain.health.lastPhysicsTickAt = Date.now() - 4500
+      wBot.jumpQueued = true
+      wBrain.checkHealthWatchdog(Date.now())
+      wBrain.checkHealthWatchdog(Date.now() + 100)
+      assert.strictEqual(wBrain.health.chunkRecoveries, 1)
+      assert.strictEqual(wBrain.health.nearBotSaves, 4)
+      assert.strictEqual(wBrain.health.physicsStalls, 1)
+      assert.strictEqual(wBrain.health.stuckJumpAlerts, 1)
+      assert.ok(clearedInWatchdog >= 1)
+      assert.strictEqual(wBot.jumpQueued, false)
+      assert.ok(wLogs.some((l) => l.includes('[chunk] ensureColumn commit_partial')))
+      assert.ok(wLogs.some((l) => l.includes('[physics] STALL')))
+      assert.ok(wLogs.some((l) => l.includes('[physics] WARN jump active while idle')))
+
+      // Battery runs locator_persistence and stop_and_stillness in order and formats health telemetry
+      assert.strictEqual(BATTERY_TESTS.length, 10)
+      const batCtrl = new BatSoakController({
+        brain: wBrain,
+        nextSurvivalStep,
+        radius: 64,
+        batteryMode: true,
+        log: (m) => wLogs.push(m)
+      })
+      const b1 = batCtrl.pickNextStep(wBot)
+      assert.strictEqual(b1.name, 'battery:locator_persistence')
+      const r1 = await b1.run(new AbortController().signal)
+      assert.strictEqual(r1.ok, true)
+      const b2 = batCtrl.pickNextStep(wBot)
+      assert.strictEqual(b2.name, 'battery:stop_and_stillness')
+      const r2 = await b2.run(new AbortController().signal)
+      assert.strictEqual(r2.ok, true)
+      const teleWithHealth = fmtBatTele({
+        bot: wBot,
+        anchor: batCtrl.anchor,
+        startedAt: Date.now() - 60000,
+        stats: batCtrl.stats,
+        health: wBrain.health,
+        batterySummary: batCtrl.formatBatterySummary()
+      })
+      assert.match(teleWithHealth, /chunk=\(6,6\)/)
+      assert.match(teleWithHealth, /health=\{chunkRec:1,nearBot:4,physStalls:1/)
+      assert.match(teleWithHealth, /battery=2\/10\(pass:2,fail:0,skip:0\)/)
+
+      // Fractional low HP (>0 and <0.05) displays as hp=0.1 instead of hp=0, and agent log e.msg increments noPaths
+      wBot.health = 0.03
+      const tinyHpTele = fmtBatTele({ bot: wBot, anchor: batCtrl.anchor, startedAt: Date.now(), stats: batCtrl.stats })
+      assert.match(tinyHpTele, /\bhp=0\.1\b/)
+      wBrain._onAgentEvent({ type: 'log', msg: 'goto: NoPath No path to the goal! (failure 1)' })
+      assert.strictEqual(wBrain.health.noPaths, 1)
+
+      // Bed-seeking base instinct & opportunistic bed crafting (without going out of the way for wool)
+      const { findOpportunisticBedCraft } = require('../src/brain')
+      reloadedMem.setLastBed({ x: 741, y: 67, z: 862, dimension: 'overworld' })
+      const nightRememberedBot = {
+        food: 18,
+        game: { dimension: 'overworld' },
+        time: { timeOfDay: 14000 },
+        entity: { position: new Vec3(760, 68, 870) },
+        registry: { blocksByName: {}, itemsByName: { bed: { id: 355 } } },
+        inventory: { items: () => [{ name: 'iron_pickaxe', count: 1 }, { name: 'iron_sword', count: 1 }], slots: [] }
+      }
+      assert.deepStrictEqual(
+        nextSurvivalStep(nightRememberedBot, { memory: reloadedMem }),
+        { name: 'sleep_or_shelter', args: { shelter: false, bedPos: { x: 741, y: 67, z: 862 } } }
+      )
+      reloadedMem.setLastBed(null)
+
+      // Carrying 3 matching wool + 1 log opportunistically crafts a pocket bed even in daytime
+      const woolReadyBot = {
+        food: 18,
+        time: { timeOfDay: 4000 },
+        registry: { blocksByName: {}, itemsByName: { bed: { id: 355 } } },
+        inventory: { items: () => [{ name: 'white_wool', count: 3 }, { name: 'oak_log', count: 2 }], slots: [] }
+      }
+      assert.deepStrictEqual(nextSurvivalStep(woolReadyBot), { name: 'obtain_item', args: { item: 'bed', count: 1 } })
+
+      // Sheep far away (40m) does NOT trigger a wool expedition; sheep right nearby (12m) at night DOES craft & sleep
+      const sheepNightBot = {
+        food: 18,
+        game: { dimension: 'overworld' },
+        time: { timeOfDay: 14000 },
+        entity: { position: new Vec3(0, 64, 0) },
+        entities: {
+          1: { id: 1, name: 'sheep', health: 8, position: new Vec3(40, 64, 0) },
+          2: { id: 2, name: 'sheep', health: 8, position: new Vec3(42, 64, 0) }
+        },
+        registry: { blocksByName: {}, itemsByName: { bed: { id: 355 } } },
+        inventory: { items: () => [{ name: 'white_wool', count: 1 }, { name: 'oak_log', count: 2 }, { name: 'stone_pickaxe', count: 1 }], slots: [] }
+      }
+      assert.strictEqual(findOpportunisticBedCraft(sheepNightBot, { allowNearbySheep: true }), null)
+      sheepNightBot.entities = {
+        1: { id: 1, name: 'sheep', health: 8, position: new Vec3(10, 64, 0) },
+        2: { id: 2, name: 'sheep', health: 8, position: new Vec3(14, 64, 0) }
+      }
+      assert.deepStrictEqual(nextSurvivalStep(sheepNightBot), {
+        name: 'craft_opportunistic_bed',
+        args: { woolColor: 'white', bedItem: 'bed', sheepNeeded: 2, sleepAfter: true }
+      })
+
+      // Unarmed & without a pickaxe on the open surface at night shelters instead of marching naked into skeletons
+      const nakedNightSurfaceBot = {
+        food: 18,
+        game: { dimension: 'overworld' },
+        time: { timeOfDay: 15000 },
+        entity: { position: new Vec3(0, 64, 0) },
+        entities: {},
+        blockAt: (p) => ({ name: p.y < 64 ? 'grass_block' : 'air', position: p, boundingBox: p.y < 64 ? 'block' : 'empty' }),
+        registry: { blocksByName: {}, itemsByName: {} },
+        inventory: { items: () => [], slots: [] }
+      }
+      assert.deepStrictEqual(nextSurvivalStep(nakedNightSurfaceBot), { name: 'sleep_or_shelter', args: { shelter: true } })
+      wBrain.stop()
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.goto = origGoto
+      navigateMod.movements = origMoves
+      fs.rmSync(tmpMemPath, { force: true })
+    }
+  })
+
+  it('hardens Phase 3 dropItems, containerAction NBT/upgrades/armor, boat follow dead-zone, ensureTaskSupplies, and stripMine guards', async () => {
+    const { Vec3 } = require('vec3')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const combatMod = require('@bedboo/agent/src/skills/combat')
+    const digMod = require('@bedboo/agent/src/dig')
+    const {
+      containerAction,
+      followPlayer,
+      ensureTaskSupplies,
+      stripMine
+    } = require('../src/skills')
+
+    // 1. dropItems skips worn armor (slot 6) & offhand (slot 45) even if returned by items()
+    const tossed = []
+    const dropBot = {
+      entity: { position: new Vec3(0, 64, 0) },
+      inventory: {
+        items: () => [
+          { type: 307, name: 'iron_chestplate', slot: 6, count: 1 },
+          { type: 442, name: 'shield', slot: 45, count: 1 },
+          { type: 4, name: 'cobblestone', slot: 9, count: 12 }
+        ]
+      },
+      toss: async (type, _meta, count) => { tossed.push({ type, count }) }
+    }
+    assert.strictEqual((await dropItems({ bot: dropBot }, { item: 'iron_chestplate' })).ok, false)
+    assert.strictEqual((await dropItems({ bot: dropBot }, { item: 'shield' })).ok, false)
+    const cobbleDrop = await dropItems({ bot: dropBot }, { item: 'cobblestone', count: 5 })
+    assert.strictEqual(cobbleDrop.ok, true)
+    assert.deepStrictEqual(tossed, [{ type: 4, count: 5 }])
+
+    // 2. containerAction passes NBT, upgrades lower-tier gear on essentials, and deposits surplus armor if better/equal is worn
+    const origNavMoves = navigateMod.movements
+    const origNavGoto = navigateMod.goto
+    const origEquipCombat = combatMod.equipForCombat
+    navigateMod.movements = () => ({})
+    navigateMod.goto = async () => {}
+    combatMod.equipForCombat = async () => {}
+    try {
+      const nbtTag = { ench: [{ id: 32, lvl: 3 }] }
+      const withdrawnNbt = []
+      const depositedItems = []
+      let chestStacks = [
+        { type: 257, name: 'iron_pickaxe', metadata: 0, count: 1, nbt: nbtTag }
+      ]
+      let botItems = [
+        { type: 274, name: 'stone_pickaxe', metadata: 0, count: 1 },
+        { type: 306, name: 'iron_helmet', metadata: 0, count: 1 },
+        { type: 442, name: 'shield', metadata: 0, count: 1 }
+      ]
+      const slots = new Array(46).fill(null)
+      slots[5] = { type: 310, name: 'diamond_helmet', count: 1 }
+      slots[45] = { type: 442, name: 'shield', count: 1 }
+      const contBot = {
+        entity: { position: new Vec3(0, 64, 0) },
+        loadPlugin: () => {},
+        pathfinder: { setGoal: () => {}, setMovements: () => {} },
+        blockAt: (p) => ({ name: p.x === 2 ? 'chest' : 'air', position: p }),
+        inventory: {
+          items: () => botItems,
+          slots,
+          emptySlotCount: () => 20
+        },
+        openContainer: async () => ({
+          containerItems: () => chestStacks,
+          withdraw: async (type, _meta, count, nbt) => {
+            withdrawnNbt.push({ type, count, nbt })
+            chestStacks = chestStacks.filter(s => s.type !== type)
+            botItems.push({ type, name: 'iron_pickaxe', metadata: 0, count, nbt })
+          },
+          deposit: async (type, _meta, count, nbt) => {
+            const found = botItems.find(s => s.type === type)
+            depositedItems.push({ name: found?.name, count, nbt })
+            botItems = botItems.filter(s => s.type !== type)
+          },
+          close: async () => {}
+        })
+      }
+      const upRes = await containerAction({ bot: contBot }, { action: 'withdraw', item: 'essentials', x: 2, y: 64, z: 0 })
+      assert.strictEqual(upRes.withdrew.iron_pickaxe, 1)
+      assert.deepStrictEqual(withdrawnNbt[0]?.nbt, nbtTag)
+
+      const depRes = await containerAction({ bot: contBot }, { action: 'deposit', item: 'surplus', x: 2, y: 64, z: 0 })
+      assert.strictEqual(depRes.deposited.iron_helmet, 1)
+      assert.strictEqual(depRes.deposited.shield, 1)
+      assert.strictEqual(depRes.deposited.iron_pickaxe, undefined)
+
+      // 3. ensureTaskSupplies checks homeChest only once and avoids findBlocks on storage miss
+      let openCalls = 0
+      let findBlockCalls = 0
+      const supplyBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(0, 64, 0) },
+        loadPlugin: () => {},
+        pathfinder: { setGoal: () => {}, setMovements: () => {} },
+        blockAt: () => ({ name: 'chest', position: new Vec3(2, 64, 0) }),
+        findBlocks: () => { findBlockCalls++; return [] },
+        inventory: { items: () => [], slots: [], emptySlotCount: () => 30 },
+        openContainer: async () => {
+          openCalls++
+          return { containerItems: () => [], close: async () => {} }
+        }
+      }
+      const tmpMem = new MemoryStore(path.join(os.tmpdir(), `realm-ai-sup-${Date.now()}.json`))
+      await ensureTaskSupplies(
+        { bot: supplyBot },
+        { needTools: ['pickaxe', 'axe', 'shovel'], needScaffold: 4, memory: tmpMem, homeChest: { x: 2, y: 64, z: 0 } }
+      )
+      assert.strictEqual(openCalls, 1)
+      assert.strictEqual(findBlockCalls, 0)
+      fs.rmSync(tmpMem.filePath, { force: true })
+    } finally {
+      navigateMod.movements = origNavMoves
+      navigateMod.goto = origNavGoto
+      combatMod.equipForCombat = origEquipCombat
+    }
+
+    // 4. followPlayer boat: stays seated at 6m, dismounts at 10m; ignores item_frame objects
+    const origPickupNear = digMod.pickupNear
+    const origBoatMoves = navigateMod.movements
+    const origBoatEnsure = navigateMod.ensurePathfinder
+    let pickupCalls = 0
+    digMod.pickupNear = async () => { pickupCalls++ }
+    navigateMod.movements = () => ({})
+    navigateMod.ensurePathfinder = () => {}
+    try {
+      let dismountCalls = 0
+      let setGoalCalls = 0
+      const pEnt = { id: 1, type: 'player', username: 'vinifishy', position: new Vec3(6, 64, 0) }
+      const boatBot = Object.assign(new EventEmitter(), {
+        username: 'NavyBench6484',
+        health: 20,
+        food: 8,
+        vehicle: { name: 'oak_boat' },
+        entity: { position: new Vec3(0, 64, 0) },
+        entities: {
+          1: pEnt,
+          2: { id: 2, type: 'object', name: 'item_frame', position: new Vec3(1, 64, 0) }
+        },
+        players: { vinifishy: { username: 'vinifishy', entity: pEnt } },
+        inventory: { items: () => [], slots: [] },
+        registry: { blocksByName: {}, itemsByName: {} },
+        loadPlugin: () => {},
+        pathfinder: { setGoal: (g) => { if (g !== null) setGoalCalls++ }, setMovements: () => {} },
+        clearControlStates: () => {},
+        dismount: () => { dismountCalls++; boatBot.vehicle = null },
+        moveVehicle: () => {}
+      })
+      const ac1 = new AbortController()
+      setTimeout(() => ac1.abort(), 80)
+      await followPlayer({ bot: boatBot }, { username: 'vinifishy', protect: false, autoSleep: false, signal: ac1.signal })
+      assert.strictEqual(dismountCalls, 0)
+      assert.strictEqual(setGoalCalls, 0)
+
+      pEnt.position = new Vec3(10, 64, 0)
+      const ac2 = new AbortController()
+      setTimeout(() => ac2.abort(), 80)
+      await followPlayer({ bot: boatBot }, { username: 'vinifishy', protect: false, autoSleep: false, signal: ac2.signal })
+      assert.ok(dismountCalls >= 1)
+
+      // Disembarked at <=6m with item_frame nearby -> hungry pickup ignores item_frame
+      boatBot.vehicle = null
+      pEnt.position = new Vec3(3, 64, 0)
+      const ac3 = new AbortController()
+      setTimeout(() => ac3.abort(), 80)
+      await followPlayer({ bot: boatBot }, { username: 'vinifishy', protect: false, autoSleep: false, signal: ac3.signal })
+      assert.strictEqual(pickupCalls, 0)
+    } finally {
+      digMod.pickupNear = origPickupNear
+      navigateMod.movements = origBoatMoves
+      navigateMod.ensurePathfinder = origBoatEnsure
+    }
+
+    // 5. stripMine enforces descent depth check and mineAdjacentVein never digs block under feet
+    const origStair = digMod.staircaseTo
+    const origNearStr = digMod.nearStructure
+    const origDigBlock = digMod.digBlock
+    const origStepTo = navigateMod.stepTo
+    const origMakeRoom = require('@bedboo/agent/src/inventory').makeRoom
+    digMod.pickupNear = async () => {}
+    try {
+      digMod.nearStructure = () => false
+      digMod.staircaseTo = async (bot) => { bot.entity.position = new Vec3(0, 50, 0) }
+      const blockedBot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(0, 64, 0), yaw: 0 },
+        inventory: { items: () => [{ name: 'iron_pickaxe', count: 1 }], slots: [], emptySlotCount: () => 20 },
+        blockAt: () => ({ name: 'stone', boundingBox: 'block', diggable: true })
+      }
+      const blockedRes = await stripMine({ bot: blockedBot }, { ore: 'diamond', count: 4 })
+      assert.strictEqual(blockedRes.ok, false)
+      assert.strictEqual(blockedRes.stoppedReason, 'descent_blocked')
+
+      const dugCoords = []
+      digMod.digBlock = async (_bot, block) => {
+        dugCoords.push(`${block.position.x},${block.position.y},${block.position.z}`)
+        return true
+      }
+      navigateMod.stepTo = async () => true
+      require('@bedboo/agent/src/inventory').makeRoom = async () => {}
+      const veinBot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(0, -58, 0), yaw: 0 },
+        inventory: {
+          items: () => [{ name: 'iron_pickaxe', count: 1 }],
+          slots: [],
+          emptySlotCount: () => 20
+        },
+        blockAt: (p) => {
+          const f = p.floored()
+          if (f.x === 0 && f.y === -59 && f.z === 0) return { name: 'diamond_ore', position: f, boundingBox: 'block', diggable: true }
+          if (f.x === 0 && f.y === -57 && f.z === 1) return { name: 'diamond_ore', position: f, boundingBox: 'block', diggable: true }
+          if (f.x === 1 && (f.y === -58 || f.y === -57) && f.z === 0) return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+          return { name: 'stone', position: f, boundingBox: 'block', diggable: true }
+        }
+      }
+      await stripMine({ bot: veinBot }, { ore: 'diamond', count: 1, maxLength: 1, direction: 'east' })
+      assert.ok(!dugCoords.includes('0,-59,0'), 'must never dig block directly under bot feet')
+      assert.ok(dugCoords.includes('0,-57,1'), 'should still mine adjacent safe vein block')
+    } finally {
+      digMod.staircaseTo = origStair
+      digMod.nearStructure = origNearStr
+      digMod.digBlock = origDigBlock
+      digMod.pickupNear = origPickupNear
+      navigateMod.stepTo = origStepTo
+      require('@bedboo/agent/src/inventory').makeRoom = origMakeRoom
+    }
+  })
+})

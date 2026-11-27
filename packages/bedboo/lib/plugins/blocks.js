@@ -140,7 +140,8 @@ function inject (bot) {
     if (now - (ensureCooldown.get(key) || 0) < 3000) return false
     ensureCooldown.set(key, now)
     const column = newColumn(cx, cz)
-    bot.emit('chunkRecovery', { action: 'request_missing', cx, cz, received: 0, missing: 24 })
+    const { min, max } = subChunkRange(dimension)
+    bot.emit('chunkRecovery', { action: 'request_missing', cx, cz, received: 0, missing: max - min + 1 })
     requestSubChunks(column, dimensionId(dimension))
     return false
   }
@@ -247,12 +248,22 @@ function inject (bot) {
     const outside = (cx, cz) => !nearBot(cx, cz) && beyondLimit(cx, cz)
     let protectedCount = 0
     for (const [key, { column }] of pendingColumns) {
-      if (outside(column.x, column.z)) pendingColumns.delete(key)
-      else if (nearBot(column.x, column.z) && beyondLimit(column.x, column.z)) protectedCount++
+      if (outside(column.x, column.z)) {
+        pendingColumns.delete(key)
+        ensureCooldown.delete(key)
+      } else if (nearBot(column.x, column.z) && beyondLimit(column.x, column.z)) protectedCount++
     }
     for (const [cx, cz] of loadedColumnCoords()) {
-      if (outside(cx, cz)) bot.world.unloadColumn(cx, cz)
-      else if (nearBot(cx, cz) && beyondLimit(cx, cz)) protectedCount++
+      if (outside(cx, cz)) {
+        bot.world.unloadColumn(cx, cz)
+        ensureCooldown.delete(`${cx},${cz}`)
+      } else if (nearBot(cx, cz) && beyondLimit(cx, cz)) protectedCount++
+    }
+    if (ensureCooldown.size > 256) {
+      const cutoff = Date.now() - 60000
+      for (const [k, t] of ensureCooldown) {
+        if (t < cutoff) ensureCooldown.delete(k)
+      }
     }
     if (protectedCount > 0) {
       bot.emit('chunkNearBotProtected', { count: protectedCount, cx: botCx, cz: botCz, publisher: { x, z }, limit })

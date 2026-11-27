@@ -194,7 +194,12 @@ async function hunt (bot, { mobs, item, count, signal, radius = 64, filter = () 
       if (outcome === 'timeout') {
         // behind a fence / across water: leave that one alone for a while
         if (!unreachablePrey.has(bot)) unreachablePrey.set(bot, new Map())
-        unreachablePrey.get(bot).set(target.id, Date.now() + 120000)
+        const map = unreachablePrey.get(bot)
+        const now = Date.now()
+        map.set(target.id, now + 120000)
+        if (map.size > 64) {
+          for (const [k, until] of map) if (until <= now) map.delete(k)
+        }
       }
       if (outcome === 'killed') {
         kills++

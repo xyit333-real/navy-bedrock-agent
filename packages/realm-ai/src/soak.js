@@ -5,6 +5,7 @@ const survive = require('@bedboo/agent/src/skills/survive')
 const { isNight } = require('@bedboo/agent/src/skills/rest')
 const dig = require('@bedboo/agent/src/dig')
 const { BREED_FOODS, walkToPosition, underOpenSkyIgnoringTrees, isVeryDark, tidyInventory } = require('./skills')
+const { LOG_ITEMS, TOOL_TIER_ORDER: TIER_PREFIX_ORDER } = require('./skills/common')
 const { discoverStorageContainers, scanStorageRoom, sortStorageRoom, unloadToStorageRoom } = require('./storage')
 const { classifyPhobia } = require('./quirks')
 
@@ -54,12 +55,6 @@ const SOAK_DIRECTIVES = [
 
 const SOAK_STRIP_ORES = ['iron', 'coal', 'copper']
 
-const LOG_ITEMS = [
-  'oak_log', 'birch_log', 'spruce_log', 'jungle_log',
-  'acacia_log', 'dark_oak_log', 'cherry_log', 'mangrove_log',
-  'pale_oak_log', 'poplar_log'
-]
-
 const FARM_ANIMALS = new Set([
   'cow', 'mooshroom', 'sheep', 'goat', 'pig',
   'chicken', 'rabbit', 'horse', 'donkey', 'llama'
@@ -69,7 +64,6 @@ const READY_FOOD_RE = /^(?:cooked_.*|bread|apple|baked_potato|golden_carrot)$/
 const RAW_MEAT_ITEMS = ['beef', 'porkchop', 'mutton', 'chicken', 'rabbit']
 const CROP_BLOCKS = ['wheat', 'carrots', 'potatoes', 'beetroot']
 const SEED_ITEMS = ['wheat_seeds', 'carrot', 'potato', 'beetroot_seeds']
-const TIER_PREFIX_ORDER = ['netherite', 'diamond', 'iron', 'copper', 'stone', 'golden', 'wooden']
 
 function distXZ (a, b) {
   return Math.hypot((a.x ?? 0) - (b.x ?? 0), (a.z ?? 0) - (b.z ?? 0))

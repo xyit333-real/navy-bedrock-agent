@@ -1,5 +1,6 @@
 'use strict'
 /** Inventory helpers over the public mineflayer API (`bot.inventory`, `bot.heldItem`, `bot.equip`). */
+const { isPreserveOrePickaxe } = require('./skill')
 
 /** items the bot carries: main inventory + hotbar, the off-hand and the armor slots too */
 function allItems (bot) {
@@ -88,7 +89,7 @@ function bestToolFor (bot, block) {
   let best = null
   let bestTime = Infinity
   const items = bot.inventory.items()
-  if (bot._preserveOrePickaxe && block?.name && BULK_ROCK_BLOCKS.has(block.name)) {
+  if (isPreserveOrePickaxe(bot) && block?.name && BULK_ROCK_BLOCKS.has(block.name)) {
     const have = counts(bot)
     if ((have.iron_pickaxe ?? 0) === 1 && !(have.diamond_pickaxe > 0) && !(have.netherite_pickaxe > 0)) {
       const workhorse = items.find((i) => (i.name === 'stone_pickaxe' || i.name === 'copper_pickaxe') && (!harvest || harvest.includes(i.name)))
@@ -173,7 +174,7 @@ function junk (bot, { late = false, tight = false } = {}) {
       // piglins as armor, never as tools)
       const tier = toolTier(name)
       const better = Object.keys(have).some((o) => o !== name && toolKind(o) === kind && toolTier(o) > tier && !o.startsWith('golden_'))
-      if (bot._preserveOrePickaxe && (name === 'stone_pickaxe' || name === 'copper_pickaxe')) continue
+      if (isPreserveOrePickaxe(bot) && (name === 'stone_pickaxe' || name === 'copper_pickaxe')) continue
       if (better && !(name.startsWith('iron_') && kind === 'pickaxe')) out.push({ name, count: n })
     }
   }

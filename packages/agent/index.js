@@ -17,5 +17,12 @@ module.exports = {
   world: require('./src/world'),
   inventory: require('./src/inventory'),
   errors: require('./src/errors'),
-  skill: require('./src/skill')
+  skill: require('./src/skill'),
+  dig: require('./src/dig'),
+  stations: require('./src/stations'),
+  safety: require('./src/safety'),
+  combat: require('./src/skills/combat'),
+  navigate: require('./src/skills/navigate'),
+  survive: require('./src/skills/survive'),
+  rest: require('./src/skills/rest')
 }

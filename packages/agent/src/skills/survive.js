@@ -434,7 +434,7 @@ function safetyMsSince (safety, since) {
   if (!safety) return 0
   let ms = 0
   for (const r of safety.interventions ?? []) {
-    const t = Date.parse(r.startedAt)
+    const t = r.startedAtMs ?? Date.parse(r.startedAt)
     if (t >= since) ms += r.ms ?? 0
   }
   if (safety.busy?.since >= since) ms += Date.now() - safety.busy.since

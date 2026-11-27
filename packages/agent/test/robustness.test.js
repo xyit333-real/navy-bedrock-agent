@@ -825,3 +825,136 @@ describe('phase 2 speed and caching optimizations', () => {
     assert.strictEqual(minedOk, true)
   })
 })
+
+describe('Phase 4 lifecycle caps, cancellation, and WeakMap hooks', () => {
+  it('cleans up bot/safety listeners on stop(), enforces task/death/intervention caps, and tracks startedAtMs', async () => {
+    const { Agent } = require('../src/runner')
+    const { Safety } = require('../src/safety')
+    const navigateMod = require('../src/skills/navigate')
+    const origMovements = navigateMod.movements
+    navigateMod.movements = () => ({})
+    try {
+      const bot = Object.assign(new EventEmitter(), {
+        username: 'CapBot',
+        health: 20,
+        food: 20,
+        oxygenLevel: 20,
+        entity: { position: new Vec3(0, 64, 0) },
+        entities: {},
+        game: { gameMode: 'survival', dimension: 'overworld' },
+        inventory: { items: () => [], slots: [] },
+        registry: { blocksByName: {}, itemsByName: {} },
+        blockAt: () => ({ name: 'stone' }),
+        waitForChunksToLoad: async () => {},
+        waitForTicks: async () => {},
+        clearControlStates: () => {},
+        loadPlugin: () => {},
+        pathfinder: { setGoal: () => {}, setMovements: () => {} },
+        tool: {},
+        collectBlock: {},
+        armorManager: {},
+        pvp: {}
+      })
+
+      const agent = new Agent({
+        bot,
+        autoEat: false,
+        safety: { maxInterventions: 2 },
+        maxTasks: 2,
+        maxDeaths: 2,
+        skills: { noop: async () => 'done' }
+      })
+      await agent.start()
+      assert.ok(bot.listenerCount('death') >= 1)
+      assert.ok(bot.listenerCount('health') >= 1)
+      assert.ok(bot.listenerCount('blockUpdate') >= 1)
+      assert.strictEqual(agent.safety.listenerCount('intervention'), 1)
+
+      await agent.run('noop')
+      await agent.run('noop')
+      await agent.run('noop')
+      assert.strictEqual(agent.tasks.length, 2)
+
+      agent.onDeath()
+      agent.onDeath()
+      agent.onDeath()
+      assert.strictEqual(agent.deaths.length, 2)
+
+      agent.event('mine', { block: 'iron_ore', at: { x: 1, y: 2, z: 3 } })
+      assert.strictEqual(agent._mined.size, 1)
+
+      await agent.stop()
+      assert.strictEqual(bot.listenerCount('death'), 0)
+      assert.strictEqual(bot.listenerCount('health'), 0)
+      assert.strictEqual(bot.listenerCount('blockUpdate'), 0)
+      assert.strictEqual(agent.safety.listenerCount('intervention'), 0)
+      assert.strictEqual(agent._mined.size, 0)
+
+      // Safety intervention cap & numeric startedAtMs
+      const saf = new Safety(bot, { maxInterventions: 2 })
+      saf.run('fight', async () => 'ok')
+      await saf.idle()
+      saf.run('fight', async () => 'ok')
+      await saf.idle()
+      saf.run('fight', async () => 'ok')
+      await saf.idle()
+      assert.strictEqual(saf.interventions.length, 2)
+      assert.strictEqual(saf.interventionCount, 3)
+      assert.strictEqual(typeof saf.interventions[0].startedAtMs, 'number')
+    } finally {
+      navigateMod.movements = origMovements
+    }
+  })
+
+  it('supports Agent#run({ signal }), cancelTask, isRunning/isRecovering, submodule exports, and WeakMap hooks', async () => {
+    const pkg = require('../index')
+    const skillMod = require('../src/skill')
+
+    for (const key of ['Agent', 'dig', 'stations', 'safety', 'combat', 'navigate', 'survive', 'rest']) {
+      assert.ok(pkg[key] !== undefined, `missing package export: ${key}`)
+    }
+
+    const hookBot = {}
+    const lightFn = () => true
+    skillMod.setAutoLight(hookBot, lightFn)
+    skillMod.setPreserveOrePickaxe(hookBot, true)
+    assert.strictEqual(skillMod.getAutoLight(hookBot), lightFn)
+    assert.strictEqual(skillMod.isPreserveOrePickaxe(hookBot), true)
+    assert.strictEqual('_autoLight' in hookBot, false)
+    assert.strictEqual('_preserveOrePickaxe' in hookBot, false)
+    skillMod.setAutoLight(hookBot, null)
+    skillMod.setPreserveOrePickaxe(hookBot, false)
+    assert.strictEqual(skillMod.getAutoLight(hookBot), null)
+    assert.strictEqual(skillMod.isPreserveOrePickaxe(hookBot), false)
+
+    const bot = {
+      pathfinder: { setGoal: () => {} },
+      clearControlStates: () => {},
+      inventory: { items: () => [], slots: [] }
+    }
+    const agent = new pkg.Agent({
+      bot,
+      safety: false,
+      skills: {
+        waitAbort: async (_b, { signal }) => new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason || new Error('aborted')), { once: true })
+        })
+      }
+    })
+    assert.strictEqual(agent.isRunning, false)
+    assert.strictEqual(agent.isRecovering, false)
+
+    const ac = new AbortController()
+    const p1 = agent.run('waitAbort', {}, { signal: ac.signal, retries: 0 })
+    assert.strictEqual(agent.isRunning, true)
+    ac.abort(new Error('external cancel'))
+    await assert.rejects(() => p1, /external cancel/)
+    assert.strictEqual(agent.isRunning, false)
+
+    const p2 = agent.run('waitAbort', {}, { retries: 0 })
+    assert.strictEqual(agent.isRunning, true)
+    agent.cancelTask('manual cancel')
+    await assert.rejects(() => p2, /manual cancel/)
+    assert.strictEqual(agent.isRunning, false)
+  })
+})

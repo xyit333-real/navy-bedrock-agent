@@ -9,6 +9,7 @@ const {
   itemMatchesChestRule,
   formatCategoryLabel
 } = require('./item_catalog')
+const { sleep, SURPLUS_KEEP_RE } = require('./skills/common')
 
 const COPPER_CHESTS = [
   'copper_chest', 'exposed_copper_chest', 'weathered_copper_chest', 'oxidized_copper_chest',
@@ -30,21 +31,6 @@ function posKey (p) {
 
 function toVec3 (p) {
   return p instanceof Vec3 ? p : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
-}
-
-function sleep (ms, signal) {
-  return new Promise((resolve) => {
-    if (signal?.aborted) return resolve()
-    const t = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    function onAbort () {
-      clearTimeout(t)
-      resolve()
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-  })
 }
 
 const storageMovementsCache = new WeakMap()
@@ -1653,8 +1639,7 @@ async function unloadToStorageRoom (agent, { memory, radius = 14, signal } = {})
   const usableDests = destinations.length ? destinations : containers.filter(c => !c.live?.unreachable)
   const usableById = new Map(usableDests.map(c => [c.id, c]))
 
-  const keepRegex = /(?:pickaxe|sword|axe|shovel|hoe|helmet|chestplate|leggings|boots|shield|bow|arrow|torch|bread|apple|bed|crafting_table)$|^cooked_/
-  const carried = (bot.inventory?.items?.() || []).filter(it => it && !keepRegex.test(it.name))
+  const carried = (bot.inventory?.items?.() || []).filter(it => it && !SURPLUS_KEEP_RE.test(it.name))
   if (!carried.length) {
     return { ok: true, status: 'nothing_to_unload', moved: 0, deposited: {}, chestsUsed: 0 }
   }
@@ -1665,7 +1650,7 @@ async function unloadToStorageRoom (agent, { memory, radius = 14, signal } = {})
   let moved = 0
 
   for (let pass = 0; pass < 3 && !signal?.aborted; pass++) {
-    const remaining = (bot.inventory?.items?.() || []).filter(it => it && !keepRegex.test(it.name))
+    const remaining = (bot.inventory?.items?.() || []).filter(it => it && !SURPLUS_KEEP_RE.test(it.name))
     if (!remaining.length) break
     const byDest = new Map()
     for (const stItem of remaining) {

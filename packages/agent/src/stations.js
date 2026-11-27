@@ -23,7 +23,12 @@ function isUnreachable (bot, pos) {
 }
 function markUnreachable (bot, pos) {
   if (!unreachable.has(bot)) unreachable.set(bot, new Map())
-  unreachable.get(bot).set(posKey(pos), Date.now() + UNREACHABLE_MS)
+  const map = unreachable.get(bot)
+  const now = Date.now()
+  map.set(posKey(pos), now + UNREACHABLE_MS)
+  if (map.size > 64) {
+    for (const [k, until] of map) if (until <= now) map.delete(k)
+  }
 }
 
 /** the default station search (the planner's world model and ensureStation agree on it) */

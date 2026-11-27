@@ -1,0 +1,737 @@
+'use strict'
+const { Vec3 } = require('vec3')
+const { goals } = require('mineflayer-pathfinder')
+const navigate = require('@bedboo/agent/src/skills/navigate')
+const dig = require('@bedboo/agent/src/dig')
+const combat = require('@bedboo/agent/src/skills/combat')
+const survive = require('@bedboo/agent/src/skills/survive')
+const inventory = require('@bedboo/agent/src/inventory')
+const world = require('@bedboo/agent/src/world')
+const restSkill = require('@bedboo/agent/src/skills/rest')
+const { isNight } = restSkill
+const { getAutoLight } = require('@bedboo/agent/src/skill')
+const { classifyPhobia } = require('../quirks')
+const {
+  sleep,
+  findPlayer,
+  carriedEdibleFoodPoints,
+  hasCarriedBedItem,
+  runCombatUnderSafety,
+  runAgentSkill,
+  createWalkMovements
+} = require('./common')
+const { maybeAutoPlaceTorch } = require('./lighting')
+
+function findThreatNearEscort (bot, playerEntity, { centerPos = null, protectRadius = 12, selfRadius = 8 } = {}) {
+  const pos = bot?.entity?.position
+  if (!pos || !bot?.entities) return null
+  const dead = typeof bot.on === 'function' && typeof combat.deadEntities === 'function' ? combat.deadEntities(bot) : new Set()
+  const countItem = (name) => Array.isArray(bot.inventory?.slots)
+    ? inventory.count(bot, name)
+    : (bot.inventory?.items?.() || []).reduce((s, i) => s + (i?.name === name ? (i.count || 0) : 0), 0)
+  const hasBow = countItem('bow') > 0 && countItem('arrow') > 0
+  let nearBuild = null
+  const refPos = centerPos || playerEntity?.position || null
+  let best = null
+  let bestScore = Infinity
+  for (const e of Object.values(bot.entities)) {
+    if (!e || e === bot.entity || !e.position || dead.has(e)) continue
+    if (e.health !== undefined && e.health <= 0) continue
+    if (e.name === 'warden' || classifyPhobia(e)) continue
+    if (!combat.isHostile(e)) continue
+    if (e.name === 'creeper' && !hasBow) {
+      if (nearBuild === null) {
+        nearBuild = typeof bot.blockAt === 'function' ? dig.nearStructure(bot) : false
+      }
+      if (nearBuild) continue
+    }
+    const botDist = e.position.distanceTo(pos)
+    const refDist = refPos ? e.position.distanceTo(refPos) : Infinity
+    if (refDist > protectRadius && botDist > selfRadius) continue
+    if (playerEntity?.position && !centerPos && pos.distanceTo(playerEntity.position) > 22 && refDist > 6) continue
+    const score = Math.min(refDist, botDist)
+    if (score < bestScore) {
+      bestScore = score
+      best = e
+    }
+  }
+  return best
+}
+
+/**
+ * Physically interact with a nearby bed to set the bot's vanilla server respawn point and persist lastBed in memory.
+ */
+async function claimNearbyBed (agent, { x, y, z, radius = 16, memory = null, stayAsleepAtNight = false, signal } = {}) {
+  const bot = agent?.bot
+  if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
+  const curDim = bot.game?.dimension || 'overworld'
+  if (curDim !== 'overworld') {
+    return { ok: false, error: `Cannot claim or use a bed in ${curDim} (beds explode outside the Overworld).` }
+  }
+  const isBed = (b) => Boolean(b && (bot.isABed?.(b) || b.name === 'bed' || /_bed$/.test(b.name || '')))
+  const isOccupied = (b) => Boolean(bot.parseBedMetadata?.(b)?.occupied)
+
+  let bedBlock = null
+  if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) && typeof bot.blockAt === 'function') {
+    const base = new Vec3(Math.floor(x), Math.floor(y), Math.floor(z))
+    for (let dy = -1; dy <= 1 && !bedBlock; dy++) {
+      for (let dx = -2; dx <= 2 && !bedBlock; dx++) {
+        for (let dz = -2; dz <= 2 && !bedBlock; dz++) {
+          const b = bot.blockAt(base.offset(dx, dy, dz))
+          if (isBed(b) && !isOccupied(b)) bedBlock = b
+        }
+      }
+    }
+  }
+  if (!bedBlock) {
+    const candidate = restSkill.bedNear(bot, radius)
+    if (candidate && !isOccupied(candidate)) bedBlock = candidate
+  }
+
+  if (!bedBlock) {
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+      memory?.setLastBed?.({ x, y, z, dimension: bot.game?.dimension || 'overworld' })
+      return { ok: true, spawnSet: false, recordedOnly: true, position: { x: Math.round(x), y: Math.round(y), z: Math.round(z) } }
+    }
+    return { ok: false, error: `No unoccupied bed found within ${radius} blocks.` }
+  }
+
+  const center = bedBlock.position.offset(0.5, 0.5, 0.5)
+  if (bot.entity.position.distanceTo(center) > 3.5) {
+    await walkToPosition(agent, bedBlock.position, {
+      range: 2,
+      timeout: 15000,
+      signal,
+      allowDigFallback: false
+    }).catch(() => {})
+  }
+  if (bot.entity.position.distanceTo(center) > 5.0) {
+    memory?.setLastBed?.({ x: bedBlock.position.x, y: bedBlock.position.y, z: bedBlock.position.z, dimension: bot.game?.dimension || 'overworld' })
+    return { ok: false, recordedOnly: true, error: 'Could not reach bed within interaction range.' }
+  }
+
+  let activated = false
+  if (typeof bot.activateBlock === 'function') {
+    await bot.activateBlock(bedBlock)
+    activated = true
+    await sleep(350, signal)
+    if (bot.isSleeping && !(stayAsleepAtNight && isNight(bot))) {
+      await bot.wake?.().catch(() => {})
+    }
+  }
+  const pos = { x: bedBlock.position.x, y: bedBlock.position.y, z: bedBlock.position.z }
+  memory?.setLastBed?.({ ...pos, dimension: bot.game?.dimension || 'overworld' })
+  return { ok: true, spawnSet: activated, position: pos }
+}
+
+/**
+ * Walk to a position without breaking blocks first (using doors/stairs), falling back to default navigate only if unreachable.
+ */
+async function walkToPosition (agent, position, { range = 2, goal = 'near', timeout = 90000, signal, allowDigFallback = true } = {}) {
+  const bot = agent.bot
+  const here = bot.entity?.position
+  const destVec = new Vec3(Math.floor(position.x), Math.floor(position.y ?? here?.y ?? 64), Math.floor(position.z))
+  const inProtectedBase = Boolean(
+    (here && world.isProtected(bot, here.floored())) ||
+    world.isProtected(bot, destVec)
+  )
+  const effectiveDigFallback = allowDigFallback && !inProtectedBase
+  const distXZ = here ? Math.hypot(position.x - here.x, position.z - here.z) : 0
+  if (distXZ > 48) {
+    if (effectiveDigFallback) {
+      if (dig.nearStructure(bot) || world.isProtected(bot, here?.floored?.())) {
+        await dig.exitStructure(bot, { signal, toward: new Vec3(position.x, position.y ?? here.y, position.z) }).catch((err) => {
+          if (signal?.aborted || err?.code === 'ABORTED') throw err
+        })
+      }
+      return runAgentSkill(agent, 'navigate', { position, range, goal, timeout }, { signal, timeout })
+    }
+    const walkMovesLong = createWalkMovements(bot)
+    const r = await navigate.goto(bot, navigate.goalFor({ position, range, goal }, bot), {
+      signal,
+      movements: walkMovesLong,
+      timeout,
+      attempts: 2,
+      legs: true,
+      escape: false
+    })
+    const p = bot.entity.position
+    return { reached: true, position: { x: p.x, y: p.y, z: p.z }, ms: r.ms }
+  }
+
+  const walkMoves = createWalkMovements(bot)
+  try {
+    const r = await navigate.goto(bot, navigate.goalFor({ position, range, goal }, bot), {
+      signal,
+      movements: walkMoves,
+      timeout: Math.min(timeout, 12000),
+      attempts: 1,
+      legs: false,
+      escape: false
+    })
+    const p = bot.entity.position
+    return { reached: true, position: { x: p.x, y: p.y, z: p.z }, ms: r.ms }
+  } catch (err) {
+    if (signal?.aborted || err?.code === 'ABORTED' || /preempted|aborted/i.test(err?.message || '')) throw err
+    if (!effectiveDigFallback) throw err
+    return runAgentSkill(agent, 'navigate', { position, range, goal, timeout }, { signal, timeout })
+  }
+}
+
+/**
+ * Continuously follow and protect a player until aborted or the player leaves.
+ */
+async function followPlayer (agent, {
+  username,
+  range = 3,
+  protect = true,
+  protectRadius = 12,
+  autoSleep = false,
+  memory = null,
+  onRequestFood = null,
+  onFoodReceived = null,
+  exitOnDisconnectMs = 0,
+  signal
+}) {
+  const bot = agent.bot
+  navigate.ensurePathfinder(bot)
+  const walkMoves = createWalkMovements(bot)
+  const terrainMoves = navigate.movements(bot, { allowSprinting: true, allow1by1towers: false, scafoldingBlocks: [] })
+  let lastNotice = 0
+  let activeEntity = null
+  let goalActive = false
+  let lastPathStatus = null
+  let lastPos = bot.entity?.position?.clone() || null
+  let lastMovedAt = Date.now()
+  let terrainUntil = 0
+  let usingTerrain = false
+  let activeMode = null
+  let lastLegAt = 0
+  let lastKnownPos = null
+  let lastSeenOnlineAt = Date.now()
+  let lastFoodAskAt = 0
+  let waitingForFoodAck = false
+  let foodPickupUntil = 0
+  let sleepRetryAfter = 0
+
+  const onPathUpdate = (r) => {
+    if (r?.status === 'noPath' || r?.status === 'timeout') lastPathStatus = r.status
+  }
+  bot.on?.('path_update', onPathUpdate)
+
+  try {
+    while (!signal?.aborted) {
+      if (agent.safety?.busy) {
+        goalActive = false
+        lastPathStatus = null
+        await agent.safety.idle(signal).catch(() => {})
+        lastMovedAt = Date.now()
+        continue
+      }
+      const player = findPlayer(bot, username)
+      const entity = player?.entity
+      const pos = bot.entity.position
+      const now = Date.now()
+
+      if (player || entity) lastSeenOnlineAt = now
+
+      if (entity?.position) {
+        lastKnownPos = entity.position.clone()
+      }
+
+      const foodPts = carriedEdibleFoodPoints(bot)
+      if (waitingForFoodAck && foodPts > 0) {
+        waitingForFoodAck = false
+        foodPickupUntil = 0
+        try { onFoodReceived?.({ username: player?.username || username, foodPoints: foodPts }) } catch {}
+      }
+
+      if (bot.vehicle) {
+        const riderDist = entity?.position ? pos.distanceTo(entity.position) : Infinity
+        if (entity?.position && riderDist <= 8) {
+          goalActive = false
+          await sleep(600, signal)
+          continue
+        }
+        try { bot.moveVehicle?.(0, 0) } catch {}
+        try { bot.dismount?.() } catch {}
+        goalActive = false
+        await sleep(300, signal)
+        continue
+      }
+
+      if (protect && !bot.vehicle) {
+        const threat = findThreatNearEscort(bot, entity, { protectRadius, selfRadius: 8 })
+        if (threat) {
+          if (goalActive) {
+            try { bot.pathfinder.setGoal(null) } catch {}
+            goalActive = false
+          }
+          activeEntity = null
+          activeMode = null
+          await runCombatUnderSafety(agent, async () => {
+            await combat.equipForCombat(bot, { armor: true, shield: true }).catch(() => {})
+            await combat.fight(bot, threat, {
+              safe: true,
+              eat: true,
+              maxChase: Math.max(10, protectRadius + 2),
+              timeout: 15000,
+              signal
+            }).catch(() => {})
+          })
+          lastMovedAt = Date.now()
+          continue
+        }
+      }
+
+      if (autoSleep && !bot.vehicle && isNight(bot) && now >= sleepRetryAfter && entity?.position && pos.distanceTo(entity.position) <= 18) {
+        const nearBed = hasCarriedBedItem(bot) || restSkill.bedNear(bot, 28)
+        if (nearBed) {
+          if (goalActive) {
+            try { bot.pathfinder.setGoal(null) } catch {}
+            goalActive = false
+          }
+          activeEntity = null
+          activeMode = null
+          sleepRetryAfter = Date.now() + 90000
+          const restRes = await runAgentSkill(agent, 'rest', { shelter: false }, { signal, timeout: 18000 }).catch(() => null)
+          if (restRes?.rested === 'slept' && bot.entity?.position) {
+            const b = restSkill.bedNear(bot, 8)
+            if (b?.position) memory?.setLastBed?.({ x: b.position.x, y: b.position.y, z: b.position.z, dimension: bot.game?.dimension || 'overworld' })
+          } else if (bot.isSleeping) {
+            await bot.wake?.().catch(() => {})
+          }
+          lastMovedAt = Date.now()
+          continue
+        } else {
+          sleepRetryAfter = now + 15000
+        }
+      }
+
+      if (!bot.vehicle && entity?.position) {
+        const playerDist = pos.distanceTo(entity.position)
+        const hungry = (bot.food ?? 20) <= 12 || ((bot.health ?? 20) < 15 && (bot.food ?? 20) < 18)
+        if (foodPts <= 0 && hungry && playerDist <= 14 && onRequestFood && (lastFoodAskAt === 0 || now - lastFoodAskAt >= 180000)) {
+          lastFoodAskAt = now
+          waitingForFoodAck = true
+          foodPickupUntil = now + 25000
+          if (goalActive) {
+            try { bot.pathfinder.setGoal(null) } catch {}
+            goalActive = false
+          }
+          try { await bot.lookAt?.(entity.position.offset(0, 1.5, 0), false) } catch {}
+          try {
+            onRequestFood({
+              username: player?.username || username,
+              food: Math.round(bot.food ?? 0),
+              health: Math.round(bot.health ?? 20)
+            })
+          } catch {}
+          await sleep(1200, signal)
+        }
+        if ((now < foodPickupUntil || (foodPts <= 0 && hungry)) && playerDist <= 10) {
+          const hasDroppedNear = Object.values(bot.entities || {}).some(e =>
+            e && e !== bot.entity && e.position &&
+            (e.name === 'item' || e.name === 'item_entity') &&
+            e.position.distanceTo(pos) <= 6
+          )
+          if (hasDroppedNear) {
+            if (goalActive) {
+              try { bot.pathfinder.setGoal(null) } catch {}
+              goalActive = false
+            }
+            await dig.pickupNear(bot, pos.clone(), { signal, radius: 6, wait: 150, timeout: 2500 }).catch(() => {})
+            lastMovedAt = Date.now()
+          }
+        }
+      }
+
+      let targetPos = entity?.position || null
+      if (!targetPos) {
+        if (lastKnownPos && pos.distanceTo(lastKnownPos) > 6) {
+          targetPos = lastKnownPos
+        } else {
+          lastKnownPos = null
+          const loc = bot._playerLocator?.getLocation?.(username, { maxAgeMs: 10 * 60 * 1000 })
+          const sameDim = !loc?.dimension || !bot.game?.dimension || loc.dimension === bot.game.dimension
+          if (loc && sameDim && Math.hypot(loc.x - pos.x, loc.z - pos.z) > 8) {
+            targetPos = new Vec3(loc.x, loc.y ?? pos.y, loc.z)
+            lastSeenOnlineAt = now
+          } else {
+            if (goalActive) {
+              bot.pathfinder.setGoal(null)
+              goalActive = false
+            }
+            activeEntity = null
+            activeMode = null
+            if (!player && exitOnDisconnectMs > 0 && now - lastSeenOnlineAt >= exitOnDisconnectMs) {
+              return { ok: true, status: 'player_left', following: username }
+            }
+            if (now - lastNotice > 15000) {
+              lastNotice = now
+              agent.event?.('log', { msg: `follow: waiting for ${username} to come within render distance` })
+            }
+            await sleep(1000, signal)
+            continue
+          }
+        }
+      }
+
+      if (!lastPos || pos.distanceTo(lastPos) > 0.6) {
+        lastPos = pos.clone()
+        lastMovedAt = now
+      }
+      const dist = pos.distanceTo(targetPos)
+      const trackingEntity = entity && targetPos === entity.position
+      if (dist <= range + 1.5) {
+        lastMovedAt = now
+        lastPathStatus = null
+      } else if (lastPathStatus === 'noPath' || lastPathStatus === 'timeout' || now - lastMovedAt > 4500) {
+        lastPathStatus = null
+        lastMovedAt = now
+        if (dig.nearStructure(bot)) {
+          await navigate.throughDoor(bot, pos.floored(), signal, targetPos).catch(() => {})
+        } else {
+          if (usingTerrain) {
+            try { bot.pathfinder.setGoal(null) } catch {}
+            await navigate.unstick(bot, { signal, toward: targetPos, canDig: true }).catch(() => {})
+          }
+          terrainUntil = Date.now() + 10000
+        }
+        goalActive = false
+      }
+
+      const wantTerrain = Date.now() < terrainUntil && !dig.nearStructure(bot)
+      const wantMode = !trackingEntity || dist > 24 ? 'leg' : 'follow'
+      if (
+        !goalActive ||
+        (trackingEntity ? entity : null) !== activeEntity ||
+        wantTerrain !== usingTerrain ||
+        wantMode !== activeMode ||
+        (wantMode === 'leg' && now - lastLegAt > 4000)
+      ) {
+        bot.pathfinder.setMovements(wantTerrain ? terrainMoves : walkMoves)
+        if (wantMode === 'leg') {
+          const dx = targetPos.x - pos.x
+          const dz = targetPos.z - pos.z
+          const xz = Math.hypot(dx, dz) || 1
+          const step = Math.min(20, xz)
+          const wx = pos.x + (dx / xz) * step
+          const wz = pos.z + (dz / xz) * step
+          bot.pathfinder.setGoal(new goals.GoalNearXZ(wx, wz, 3), false)
+          lastLegAt = now
+        } else {
+          bot.pathfinder.setGoal(new goals.GoalFollow(entity, range), true)
+        }
+        activeEntity = trackingEntity ? entity : null
+        usingTerrain = wantTerrain
+        activeMode = wantMode
+        goalActive = true
+      }
+      await sleep(600, signal)
+      if (getAutoLight(bot) && !agent.safety?.busy && !bot.vehicle) {
+        await maybeAutoPlaceTorch(agent, { signal }).catch(() => {})
+      }
+    }
+  } finally {
+    bot.removeListener?.('path_update', onPathUpdate)
+    try { bot.pathfinder?.setGoal(null) } catch {}
+    try { bot.clearControlStates() } catch {}
+  }
+  return { ok: true, status: 'stopped', following: username }
+}
+
+/**
+ * Guard a player (or current location if no username) by fighting off nearby hostiles.
+ */
+async function guardArea (agent, { username, radius = 14, signal }) {
+  const bot = agent.bot
+  if (!bot?.entity?.position) return { ok: false, error: 'Bot is not spawned.' }
+  navigate.ensurePathfinder(bot)
+  const moves = createWalkMovements(bot)
+  const anchor = bot.entity.position.clone()
+  let lastKnownCenter = anchor.clone()
+  await combat.equipForCombat(bot, { armor: true, shield: true }).catch(() => {})
+  let lastGoalPos = null
+
+  try {
+    while (!signal?.aborted) {
+      if (!bot.entity?.position) {
+        await sleep(500, signal)
+        continue
+      }
+      if (agent.safety?.busy) {
+        lastGoalPos = null
+        await agent.safety.idle(signal).catch(() => {})
+        continue
+      }
+      if (bot.vehicle) {
+        lastGoalPos = null
+        await sleep(600, signal)
+        continue
+      }
+      const targetPlayer = username ? findPlayer(bot, username)?.entity : null
+      if (targetPlayer?.position) {
+        lastKnownCenter = targetPlayer.position.clone()
+      }
+      const center = username ? lastKnownCenter : anchor
+      const hostile = findThreatNearEscort(bot, targetPlayer, {
+        centerPos: center,
+        protectRadius: radius + 2,
+        selfRadius: Math.min(radius, 10)
+      })
+      if (hostile) {
+        lastGoalPos = null
+        try { bot.pathfinder.setGoal(null) } catch {}
+        await runCombatUnderSafety(agent, async () => {
+          await combat.equipForCombat(bot, { armor: true, shield: true }).catch(() => {})
+          await combat.fight(bot, hostile, { safe: true, eat: true, maxChase: radius + 8, timeout: 20000, signal }).catch(() => {})
+        })
+        continue
+      }
+      if (bot.entity.position.distanceTo(center) > 4) {
+        if (!lastGoalPos || lastGoalPos.distanceTo(center) > 2) {
+          bot.pathfinder.setMovements(moves)
+          bot.pathfinder.setGoal(new goals.GoalNear(center.x, center.y, center.z, 3), false)
+          lastGoalPos = center.clone()
+        }
+      } else if (lastGoalPos !== null) {
+        lastGoalPos = null
+        try { bot.pathfinder.setGoal(null) } catch {}
+      }
+      await sleep(600, signal)
+      if (getAutoLight(bot) && !agent.safety?.busy && !bot.vehicle) {
+        await maybeAutoPlaceTorch(agent, { signal }).catch(() => {})
+      }
+    }
+  } finally {
+    try { bot.pathfinder?.setGoal(null) } catch {}
+    try { bot.clearControlStates() } catch {}
+  }
+  return { status: 'stopped', guarding: username || 'area' }
+}
+
+async function surfaceIfNeededFor (agent, targetPos, signal) {
+  const bot = agent.bot
+  if (!bot?.entity || !targetPos) return
+  const distXZ = Math.hypot((targetPos.x ?? 0) - bot.entity.position.x, (targetPos.z ?? 0) - bot.entity.position.z)
+  if ((targetPos.y - bot.entity.position.y > 10 || distXZ > 48) && !survive.underOpenSky(bot)) {
+    await runAgentSkill(agent, 'surface', {}, { signal, timeout: 120000 }).catch(() => {})
+  }
+}
+
+async function goToPlayer (agent, { username, range = 2, signal }) {
+  const bot = agent.bot
+  let player = findPlayer(bot, username)
+  if (!player?.entity) {
+    const loc = bot._playerLocator?.getLocation?.(username)
+    if (!loc) {
+      return { ok: false, needsCoordinates: true, error: `Player "${username}" is not currently visible or tracked. Please share your coordinates (X, Y, Z) so I can head there.` }
+    }
+    const myDim = bot.game?.dimension || 'overworld'
+    if (loc.dimension && loc.dimension !== myDim) {
+      return { ok: false, error: `Player "${username}" is in ${loc.dimension} (I am in ${myDim}).` }
+    }
+    await surfaceIfNeededFor(agent, loc, signal)
+    const dist = bot.entity?.position ? Math.hypot(loc.x - bot.entity.position.x, loc.z - bot.entity.position.z) : 0
+    const navTimeout = Math.min(480000, Math.max(120000, Math.round(dist * 550)))
+    await walkToPosition(agent, { x: loc.x, y: loc.y, z: loc.z }, { range: Math.max(range, 3), goal: 'near', timeout: navTimeout, signal })
+    player = findPlayer(bot, username)
+    if (!player?.entity) {
+      const p = bot.entity.position
+      return { reached: true, via: loc.source, note: `Reached ${loc.source} coordinates for ${username}.`, position: { x: p.x, y: p.y, z: p.z } }
+    }
+    if (player.entity.position.distanceTo(bot.entity.position) <= range + 1.5) {
+      const p = bot.entity.position
+      return { reached: true, via: loc.source, position: { x: p.x, y: p.y, z: p.z } }
+    }
+  }
+  await surfaceIfNeededFor(agent, player.entity.position, signal)
+  const fresh = findPlayer(bot, username)
+  const p = fresh?.entity?.position || player.entity.position
+  return walkToPosition(agent, { x: p.x, y: p.y, z: p.z }, { range, goal: 'near', timeout: 120000, signal })
+}
+
+function isBoatEntity (entity) {
+  return Boolean(entity?.name && /boat/i.test(entity.name))
+}
+
+function findNearestBoat (bot, { maxDistance = 24, nearPos = null } = {}) {
+  const pos = bot?.entity?.position
+  if (!pos) return null
+  const ref = nearPos || pos
+  let best = null
+  let bestScore = Infinity
+  for (const e of Object.values(bot.entities ?? {})) {
+    if (!e || e === bot.entity || !e.position || !isBoatEntity(e)) continue
+    if (e.position.distanceTo(pos) > maxDistance) continue
+    const score = e.position.distanceTo(ref)
+    if (score < bestScore) {
+      bestScore = score
+      best = e
+    }
+  }
+  return best
+}
+
+function wrapAngleRad (a) {
+  while (a > Math.PI) a -= 2 * Math.PI
+  while (a < -Math.PI) a += 2 * Math.PI
+  return a
+}
+
+/**
+ * Board, dismount, place, or row a Bedrock boat.
+ */
+async function boatAction (agent, { action = 'board', username, x, y, z, signal } = {}) {
+  const bot = agent.bot
+  if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
+  const act = String(action || 'board').trim().toLowerCase()
+
+  if (act === 'dismount' || act === 'exit' || act === 'leave') {
+    if (!bot.vehicle) return { ok: true, status: 'not_in_boat' }
+    try { bot.moveVehicle?.(0, 0) } catch {}
+    try { bot.dismount?.() } catch {}
+    for (let i = 0; i < 15 && bot.vehicle && !signal?.aborted; i++) {
+      await sleep(100, signal)
+    }
+    return { ok: !bot.vehicle, status: bot.vehicle ? 'dismount_pending' : 'dismounted' }
+  }
+
+  let placedBoat = null
+  let placedAt = null
+  if (act === 'place' || act === 'place_and_board') {
+    const boatItem = (bot.inventory?.items?.() || []).find(i => /_boat$|_raft$|^boat$/i.test(i.name || ''))
+    if (!boatItem) return { ok: false, error: 'No boat item in inventory. Craft one first (e.g. oak_boat).' }
+
+    let refBlock = null
+    const waterIds = ['water', 'flowing_water'].map(n => bot.registry?.blocksByName?.[n]?.id).filter(Boolean)
+    if (waterIds.length && typeof bot.findBlocks === 'function') {
+      const waters = bot.findBlocks({ matching: waterIds, maxDistance: 10, count: 6 })
+      for (const wp of waters) {
+        const above = bot.blockAt?.(wp.offset(0, 1, 0))
+        if (!above || above.name === 'air') {
+          refBlock = bot.blockAt(wp)
+          break
+        }
+      }
+    }
+    if (!refBlock && typeof bot.blockAt === 'function') {
+      const yaw = bot.entity.yaw ?? 0
+      const ahead = bot.entity.position.offset(-Math.sin(yaw) * 2, 0, -Math.cos(yaw) * 2).floored()
+      for (const dy of [0, -1, 1]) {
+        const cand = bot.blockAt(ahead.offset(0, dy, 0))
+        const above = bot.blockAt(ahead.offset(0, dy + 1, 0))
+        if (cand && cand.name !== 'air' && (!above || above.name === 'air')) {
+          refBlock = cand
+          break
+        }
+      }
+    }
+    if (!refBlock) return { ok: false, error: 'Could not find clear water or flat ground nearby to place a boat.' }
+
+    placedAt = refBlock.position
+    if (refBlock.position.distanceTo(bot.entity.position) > 4) {
+      await walkToPosition(agent, refBlock.position, { range: 2.5, goal: 'near', timeout: 15000, signal, allowDigFallback: false }).catch(() => {})
+    }
+    await bot.equip?.(boatItem, 'hand').catch(() => {})
+    const up = new Vec3(0, 1, 0)
+    if (typeof bot.placeEntity === 'function') {
+      placedBoat = await bot.placeEntity(refBlock, up)
+    } else if (typeof bot.activateBlock === 'function') {
+      await bot.activateBlock(refBlock, up)
+    }
+    if (act === 'place') return { ok: true, status: 'placed', item: boatItem.name }
+    await sleep(300, signal)
+  }
+
+  if (act === 'board' || act === 'mount' || act === 'place_and_board') {
+    if (bot.vehicle) return { ok: true, status: 'already_in_boat', vehicle: bot.vehicle.name || 'boat' }
+    const nearPos = placedAt || (username ? findPlayer(bot, username)?.entity?.position : null)
+    const boat = (placedBoat && isBoatEntity(placedBoat))
+      ? placedBoat
+      : findNearestBoat(bot, { maxDistance: 24, nearPos })
+    if (!boat) return { ok: false, error: 'No boat found within 24 blocks.' }
+
+    if (boat.position.distanceTo(bot.entity.position) > 3.2) {
+      await walkToPosition(agent, { x: boat.position.x, y: boat.position.y, z: boat.position.z }, {
+        range: 2,
+        goal: 'near',
+        timeout: 25000,
+        signal,
+        allowDigFallback: false
+      }).catch(() => {})
+    }
+    await bot.lookAt?.(boat.position.offset(0, 0.3, 0), true).catch(() => {})
+    try { bot.mount?.(boat) } catch {}
+    for (let i = 0; i < 25 && !bot.vehicle && !signal?.aborted; i++) {
+      if (i === 9) {
+        try { bot.mount?.(boat) } catch {}
+      }
+      await sleep(100, signal)
+    }
+    if (!bot.vehicle) {
+      return { ok: false, error: 'Could not board the boat (it may be full or out of reach).' }
+    }
+    return { ok: true, status: 'boarded', vehicle: bot.vehicle.name || 'boat' }
+  }
+
+  if (act === 'row' || act === 'steer') {
+    if (!bot.vehicle) {
+      const boarded = await boatAction(agent, { action: 'board', username, signal })
+      if (!boarded.ok) return boarded
+    }
+    const resolveTarget = () => {
+      if (x !== undefined && z !== undefined) return new Vec3(x, y ?? bot.entity.position.y, z)
+      return username ? findPlayer(bot, username)?.entity?.position || null : null
+    }
+    if (!resolveTarget()) return { ok: false, error: 'Specify destination x,z or player username to row toward.' }
+
+    const deadline = Date.now() + 60000
+    let lastDist = Infinity
+    let bestDist = Infinity
+    let lastProgressAt = Date.now()
+    let stuck = false
+    try {
+      while (!signal?.aborted && bot.vehicle && Date.now() < deadline) {
+        const target = resolveTarget()
+        if (!target) break
+        const pos = bot.vehicle.position || bot.entity.position
+        lastDist = Math.hypot(target.x - pos.x, target.z - pos.z)
+        if (lastDist <= 4) break
+        if (lastDist < bestDist - 0.35) {
+          bestDist = lastDist
+          lastProgressAt = Date.now()
+        } else if (Date.now() - lastProgressAt >= 5000) {
+          stuck = true
+          break
+        }
+        const desiredYaw = Math.atan2(-(target.x - pos.x), -(target.z - pos.z))
+        const currentYaw = bot.vehicle.yaw ?? bot.entity.yaw ?? 0
+        const diff = wrapAngleRad(desiredYaw - currentYaw)
+        const left = diff > 0.25 ? 1 : (diff < -0.25 ? -1 : 0)
+        const forward = Math.abs(diff) < 1.2 ? 1 : 0
+        bot.moveVehicle?.(left, forward)
+        await sleep(100, signal)
+      }
+    } finally {
+      try { bot.moveVehicle?.(0, 0) } catch {}
+    }
+    return { ok: true, status: 'rowed', arrived: lastDist <= 4, ...(stuck ? { stuck: true } : {}) }
+  }
+
+  return { ok: false, error: `Unsupported boat action "${action}". Use board, dismount, place, place_and_board, or row.` }
+}
+
+module.exports = {
+  findThreatNearEscort,
+  claimNearbyBed,
+  walkToPosition,
+  followPlayer,
+  guardArea,
+  surfaceIfNeededFor,
+  goToPlayer,
+  isBoatEntity,
+  findNearestBoat,
+  boatAction
+}

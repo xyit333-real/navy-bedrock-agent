@@ -173,7 +173,7 @@ class Agent extends EventEmitter {
    */
   constructor (opts = {}) {
     super()
-    this.opts = { username: 'Agent', safety: true, autoEat: true, keepFed: true, recoverItems: true, rest: true, shelter: false, maxEvents: 5000, ...opts }
+    this.opts = { username: 'Agent', safety: true, autoEat: true, keepFed: true, recoverItems: true, rest: true, shelter: false, maxEvents: 5000, maxTasks: 500, maxDeaths: 200, maxTraps: 200, ...opts }
     this.bot = opts.bot ?? null
     this.skills = opts.skills ?? defaultSkills
     this.events = []
@@ -184,9 +184,26 @@ class Agent extends EventEmitter {
     this.state = { protectedZones: [], lastDeath: null, traps: [], home: null }
     this._lastWork = 0
     this._mined = new Map() // position → time of its 'mine' event
+    this._activeTaskCount = 0
+    this._botListeners = []
+    this._onSafetyIntervention = null
     this.startedAt = null
     this.safety = null
     this._log = this.opts.log ?? (() => {})
+  }
+
+  get isRunning () {
+    return this._activeTaskCount > 0 || Boolean(this._abortTask)
+  }
+
+  get isRecovering () {
+    return Boolean(this._recovering)
+  }
+
+  cancelTask (reason = 'cancelled') {
+    try {
+      this._abortTask?.(reason instanceof Error ? reason : new AbortError(String(reason)))
+    } catch {}
   }
 
   /** create (if needed) the bot, wait for the spawn, load plugins, start the safety behaviours */
@@ -198,6 +215,7 @@ class Agent extends EventEmitter {
 
   async start () {
     this.startedAt = Date.now()
+    this._botListeners = []
     if (!this.bot) {
       const bedboo = require('bedboo')
       this.bot = bedboo.createBot({ host: this.opts.host, port: this.opts.port, username: this.opts.username, ...this.opts.botOptions })
@@ -219,9 +237,14 @@ class Agent extends EventEmitter {
     await loadPlugins(bot, { autoEat: this.opts.autoEat })
     // the inventory is already empty when 'death' fires: keep the last one seen alive
     this._lastInventory = inventory.counts(bot)
+    const onBot = (event, fn, prepend = false) => {
+      if (prepend && typeof bot.prependListener === 'function') bot.prependListener(event, fn)
+      else bot.on?.(event, fn)
+      this._botListeners.push([event, fn])
+    }
     // damage trace for the report: what hurt the bot and where (death causes are otherwise invisible)
     let lastHealth = bot.health
-    bot.on('health', () => {
+    onBot('health', () => {
       if (bot.health > 0) this._lastInventory = inventory.counts(bot)
       if (bot.health < lastHealth && bot.entity) {
         const p = bot.entity.position
@@ -239,18 +262,18 @@ class Agent extends EventEmitter {
       }
       lastHealth = bot.health
     })
-    bot.on('messagestr', (msg, position) => {
+    onBot('messagestr', (msg, position) => {
       if (bot.username && msg.includes(bot.username) && /death|died|slain|killed|drown|burn|fell|suffocat|lava|blew|shot/i.test(msg)) this.event('death-message', { msg })
     })
     this._invTimer = setInterval(() => { if (bot.health > 0 && bot.entity) this._lastInventory = inventory.counts(bot) }, 2000)
-    bot.on('death', () => this.onDeath())
+    onBot('death', () => this.onDeath())
     // an ore the bot dug — whoever dug it (the pathfinder on its way, a shaft): it was mined (the milestones count
     // these events; a pickaxe swing that the pathfinder makes does not go through dig.mineAt)
     // (the block the bot is digging — or stopped digging a moment before the server's break arrived —, not one blown
     // up next to it; first among the listeners: mineflayer-pathfinder's stops — completes — the dig on this very
     // update, which clears targetDigBlock)
-    bot.on('diggingAborted', (block) => { if (block?.position) this._abortedDig = { pos: block.position.clone(), at: Date.now() } })
-    bot.prependListener('blockUpdate', (oldBlock, newBlock) => {
+    onBot('diggingAborted', (block) => { if (block?.position) this._abortedDig = { pos: block.position.clone(), at: Date.now() } })
+    onBot('blockUpdate', (oldBlock, newBlock) => {
       try {
         if (!oldBlock || !newBlock || !/_ore$/.test(oldBlock.name) || /_ore$/.test(newBlock.name)) return
         const p = oldBlock.position
@@ -258,12 +281,13 @@ class Agent extends EventEmitter {
         const dug = bot.targetDigBlock?.position?.equals?.(p) || (aborted && Date.now() - aborted.at < 2000 && aborted.pos.equals(p))
         if (dug) this.event('mine', { block: oldBlock.name, at: { x: p.x, y: p.y, z: p.z }, by: 'dig' })
       } catch {} // never in the way of the world's other listeners (the dig's completion)
-    })
-    bot.on('kicked', (reason) => this.event('kicked', { reason: typeof reason === 'string' ? reason : JSON.stringify(reason) }))
-    bot.on('end', (reason) => this.event('end', { reason: String(reason) }))
+    }, true)
+    onBot('kicked', (reason) => this.event('kicked', { reason: typeof reason === 'string' ? reason : JSON.stringify(reason) }))
+    onBot('end', (reason) => this.event('end', { reason: String(reason) }))
     if (this.opts.safety) {
       this.safety = new Safety(bot, { ...(typeof this.opts.safety === 'object' ? this.opts.safety : {}), log: (msg) => this.event('log', { msg }) })
-      this.safety.on('intervention', (r) => this.event('safety', r))
+      this._onSafetyIntervention = (r) => this.event('safety', r)
+      this.safety.on('intervention', this._onSafetyIntervention)
       this.safety.start()
     }
     this.event('start', { username: bot.username, position: posOf(bot), gameMode: bot.game?.gameMode, inventory: inventory.counts(bot) })
@@ -296,6 +320,9 @@ class Agent extends EventEmitter {
     try { feet = bot.blockAt(bot.entity.position.floored())?.name ?? null } catch {}
     const death = { at: posOf(bot), feet, dimension: bot.game?.dimension, t: Date.now() - (this.startedAt ?? Date.now()), inventory: this._lastInventory ?? {} }
     this.deaths.push(death)
+    if (this.deaths.length > this.opts.maxDeaths) {
+      this.deaths.splice(0, this.deaths.length - this.opts.maxDeaths)
+    }
     this.state.lastDeath = death
     this.event('death', death)
     this._abortTask?.(new SkillError('the bot died', { code: 'DIED' }))
@@ -305,60 +332,72 @@ class Agent extends EventEmitter {
    * Run one skill as a task: timeout, death → recover + retry (`retries`), events, report entry.
    * @param {string} skill
    * @param {object} [args]
-   * @param {{ timeout?: number, retries?: number, name?: string }} [opts]
+   * @param {{ timeout?: number, retries?: number, name?: string, signal?: AbortSignal }} [opts]
    */
-  async run (skill, args = {}, { timeout = DEFAULT_STEP_TIMEOUT, retries = 1, name, stuckMs = STUCK_MS[skill] ?? 0, stuckRetries = 2 } = {}) {
+  async run (skill, args = {}, { timeout = DEFAULT_STEP_TIMEOUT, retries = 1, name, stuckMs = STUCK_MS[skill] ?? 0, stuckRetries = 2, signal } = {}) {
     const task = { name: name ?? skill, skill, args: jsonSafe(args), attempts: 0, ok: false, startedAt: new Date().toISOString() }
     this.tasks.push(task)
+    if (this.tasks.length > this.opts.maxTasks) {
+      this.tasks.splice(0, this.tasks.length - this.opts.maxTasks)
+    }
     const started = Date.now()
     let deaths = 0
     let stucks = 0
     this.event('task-start', { task: task.name, skill, args: task.args })
-    for (;;) {
-      task.attempts++
-      const controller = new AbortController()
-      this._abortTask = (reason) => controller.abort(reason)
-      const watchdog = stuckMs > 0 ? this.watchdog(controller, stuckMs) : null
-      try {
-        const left = Math.max(1000, timeout - (Date.now() - started))
-        // runSkill handles the abort (death, stuck) and its own timeout, and lets the skill wind down; this is the
-        // last guard
-        const result = await withTimeout(runSkill(this.bot, skill, args, { skills: this.skills, timeout: left, signal: controller.signal }), left + WIND_DOWN_MS + 5000, {
-          message: `task ${task.name} timed out`
-        })
-        task.ok = true
-        task.result = jsonSafe(result)
-        break
-      } catch (err) {
-        const reason = controller.signal.aborted ? controller.signal.reason : null
-        const died = reason?.code === 'DIED'
-        const stuck = reason?.code === 'STUCK'
-        const error = died || stuck ? reason : err
-        task.errors = (task.errors ?? []).concat({ code: error.code ?? error.name, message: error.message })
-        this.event('task-error', { task: task.name, attempt: task.attempts, code: error.code ?? error.name, error: error.message })
-        if (died) {
-          deaths++
-          await this.recover().catch((e) => this.event('log', { msg: `recover: ${e.message}` }))
-        }
-        if (stuck) {
-          stucks++
-          const how = await this.unstuck().catch((e) => this.event('log', { msg: `unstuck: ${e.message}` }))
-          if (how === 'died') {
-            deaths++
-            task.errors.push({ code: 'DIED', message: 'the bot died escaping' })
-          }
-        }
-        const again = (died && deaths <= retries) || (stuck && stucks <= stuckRetries)
-        if (!again || Date.now() - started > timeout) {
-          task.error = { code: error.code ?? error.name, message: error.message }
+    this._activeTaskCount++
+    try {
+      for (;;) {
+        task.attempts++
+        const controller = new AbortController()
+        const onExternalAbort = () => controller.abort(signal.reason)
+        if (signal?.aborted) onExternalAbort()
+        else signal?.addEventListener('abort', onExternalAbort, { once: true })
+        this._abortTask = (reason) => controller.abort(reason)
+        const watchdog = stuckMs > 0 ? this.watchdog(controller, stuckMs) : null
+        try {
+          const left = Math.max(1000, timeout - (Date.now() - started))
+          // runSkill handles the abort (death, stuck) and its own timeout, and lets the skill wind down; this is the
+          // last guard
+          const result = await withTimeout(runSkill(this.bot, skill, args, { skills: this.skills, timeout: left, signal: controller.signal }), left + WIND_DOWN_MS + 5000, {
+            message: `task ${task.name} timed out`
+          })
+          task.ok = true
+          task.result = jsonSafe(result)
           break
+        } catch (err) {
+          const reason = controller.signal.aborted ? controller.signal.reason : null
+          const died = reason?.code === 'DIED'
+          const stuck = reason?.code === 'STUCK'
+          const error = died || stuck ? reason : err
+          task.errors = (task.errors ?? []).concat({ code: error.code ?? error.name, message: error.message })
+          this.event('task-error', { task: task.name, attempt: task.attempts, code: error.code ?? error.name, error: error.message })
+          if (died) {
+            deaths++
+            await this.recover().catch((e) => this.event('log', { msg: `recover: ${e.message}` }))
+          }
+          if (stuck) {
+            stucks++
+            const how = await this.unstuck().catch((e) => this.event('log', { msg: `unstuck: ${e.message}` }))
+            if (how === 'died') {
+              deaths++
+              task.errors.push({ code: 'DIED', message: 'the bot died escaping' })
+            }
+          }
+          const again = !signal?.aborted && ((died && deaths <= retries) || (stuck && stucks <= stuckRetries))
+          if (!again || Date.now() - started > timeout) {
+            task.error = { code: error.code ?? error.name, message: error.message }
+            break
+          }
+        } finally {
+          signal?.removeEventListener('abort', onExternalAbort)
+          if (watchdog) clearInterval(watchdog)
+          this._abortTask = null
+          try { this.bot.pathfinder?.setGoal(null) } catch {}
+          try { this.bot.clearControlStates() } catch {}
         }
-      } finally {
-        if (watchdog) clearInterval(watchdog)
-        this._abortTask = null
-        try { this.bot.pathfinder?.setGoal(null) } catch {}
-        try { this.bot.clearControlStates() } catch {}
       }
+    } finally {
+      this._activeTaskCount--
     }
     task.ms = Date.now() - started
     this.event('task-end', { task: task.name, ok: task.ok, ms: task.ms, ...(task.ok ? {} : { error: task.error?.message }) })
@@ -395,7 +434,11 @@ class Agent extends EventEmitter {
       if (extent > STUCK_EXTENT) return
       const at = samples[0].p.floored()
       this.event('stuck', { at: posOf(bot), ms: stuckMs })
+      this.state.traps = (this.state.traps || []).filter(t => t.until > now)
       this.state.traps.push({ x: at.x, y: at.y, z: at.z, until: now + 10 * 60 * 1000 })
+      if (this.state.traps.length > this.opts.maxTraps) {
+        this.state.traps.splice(0, this.state.traps.length - this.opts.maxTraps)
+      }
       controller.abort(new SkillError(`stuck at ${at} for ${Math.round(stuckMs / 1000)} s`, { code: 'STUCK' }))
     }, this.opts.watchdogInterval ?? 5000)
   }
@@ -516,7 +559,7 @@ class Agent extends EventEmitter {
       const timer = setTimeout(() => controller.abort(new Error('recover timeout')), 150000)
       // a fight on the way (a skeleton at the shaft, "Digging aborted") is no reason to leave the drops: again (≤ 4)
       for (let attempt = 0; attempt < 4 && !controller.signal.aborted; attempt++) {
-        const interventions = this.safety?.interventions.length ?? 0
+        const interventions = this.safety?.interventionCount ?? this.safety?.interventions.length ?? 0
         try {
           if (deep && bot.entity.position.y - at.y > 12) await require('./dig').shaftTo(bot, at.floored(), { signal: controller.signal })
           await navigate.goto(bot, new goals.GoalNear(at.x, at.y, at.z, 2), { signal: controller.signal, timeout: 110000 })
@@ -525,7 +568,7 @@ class Agent extends EventEmitter {
         } catch (err) {
           if (isAbort(err)) break
           this.event('log', { msg: `recover: ${err.message}` })
-          const fought = (this.safety?.interventions.length ?? 0) > interventions || this.safety?.busy
+          const fought = (this.safety?.interventionCount ?? this.safety?.interventions.length ?? 0) > interventions || this.safety?.busy
           if (!fought) break
           await this.safety?.idle(controller.signal).catch(() => {})
         }
@@ -652,7 +695,17 @@ class Agent extends EventEmitter {
 
   async stop (reason = 'agent stopped') {
     this.safety?.stop()
+    if (this.safety && this._onSafetyIntervention) {
+      this.safety.removeListener('intervention', this._onSafetyIntervention)
+      this._onSafetyIntervention = null
+    }
     clearInterval(this._invTimer)
+    this._invTimer = null
+    for (const [event, fn] of this._botListeners) {
+      this.bot?.removeListener?.(event, fn)
+    }
+    this._botListeners = []
+    this._mined.clear()
     try { this.bot?.pathfinder?.setGoal(null) } catch {}
     if (this.bot && this.bot._client) {
       await new Promise((resolve) => {

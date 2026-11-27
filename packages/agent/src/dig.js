@@ -12,7 +12,7 @@
  */
 const { Vec3 } = require('vec3')
 const { SkillError, checkAbort, isAbort } = require('./errors')
-const { log, progress, sleep, waitTicks, agentOf } = require('./skill')
+const { log, progress, sleep, waitTicks, agentOf, getAutoLight } = require('./skill')
 const world = require('./world')
 const inventory = require('./inventory')
 const data = require('./data')
@@ -232,8 +232,9 @@ async function collectBlocks (bot, { item = null, count = 1, blocks, maxDistance
         dug++
         failures = 0
         interruptions = 0
-        if (typeof bot._autoLight === 'function') {
-          await bot._autoLight(signal).catch(() => {})
+        const autoLight = getAutoLight(bot)
+        if (autoLight) {
+          await autoLight(signal).catch(() => {})
         }
         if (item && inventory.count(bot, item) <= had && sureDrop(bot, name, item)) {
           // dug, nothing picked up: three in a row → this spot loses its drops (water under the ore, a ledge):
@@ -849,8 +850,9 @@ async function staircaseTo (bot, targetY, { signal, toward, maxSteps = 160, spir
       lastDir = new Vec3(Math.sign(moved.x), 0, Math.sign(moved.z))
       legSteps++
     }
-    if (typeof bot._autoLight === 'function') {
-      await bot._autoLight(signal).catch(() => {})
+    const autoLight = getAutoLight(bot)
+    if (autoLight) {
+      await autoLight(signal).catch(() => {})
     }
   }
 }

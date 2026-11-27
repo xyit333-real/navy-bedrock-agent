@@ -8,6 +8,10 @@ const DEFAULT_MODELS = {
   anthropic: 'claude-sonnet-4-20250514'
 }
 
+const VALID_AUTH_MODES = new Set(['microsoft', 'offline'])
+const VALID_TRANSPORTS = new Set(['raknet', 'bedd', 'nethernet'])
+const VALID_THINKING_LEVELS = new Set(['minimal', 'low', 'medium', 'high', 'none', 'off'])
+
 /**
  * Minimal .env loader (does not overwrite variables already set in process.env).
  * @param {string} [filePath]
@@ -55,9 +59,43 @@ function loadConfig (env = process.env) {
     throw new Error(`Unsupported LLM_PROVIDER '${provider}'. Expected one of: gemini, openai, anthropic`)
   }
   const auth = String(env.AUTH_MODE || 'microsoft').trim().toLowerCase()
+  if (!VALID_AUTH_MODES.has(auth)) {
+    throw new Error(`Unsupported AUTH_MODE '${auth}'. Expected one of: microsoft, offline`)
+  }
   const transport = env.TRANSPORT ? String(env.TRANSPORT).trim().toLowerCase() : undefined
+  if (transport !== undefined && !VALID_TRANSPORTS.has(transport)) {
+    throw new Error(`Unsupported TRANSPORT '${transport}'. Expected one of: raknet, bedd, nethernet`)
+  }
   const host = env.HOST ? String(env.HOST).trim() : undefined
-  const port = parseNum(env.PORT, 19132)
+
+  let port = 19132
+  if (env.PORT !== undefined && String(env.PORT).trim() !== '') {
+    const parsedPort = Number(String(env.PORT).trim())
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      throw new Error(`Invalid PORT '${env.PORT}'. Expected an integer between 1 and 65535`)
+    }
+    port = parsedPort
+  }
+
+  let realmId
+  if (env.REALM_ID !== undefined && String(env.REALM_ID).trim() !== '') {
+    const parsedRealmId = Number(String(env.REALM_ID).trim())
+    if (!Number.isInteger(parsedRealmId) || parsedRealmId <= 0) {
+      throw new Error(`Invalid REALM_ID '${env.REALM_ID}'. Expected a positive integer`)
+    }
+    realmId = parsedRealmId
+  }
+
+  const beddUrl = env.BEDD_URL ? String(env.BEDD_URL).trim() : undefined
+  const beddToken = env.BEDD_TOKEN ? String(env.BEDD_TOKEN).trim() : undefined
+  if (Boolean(beddUrl) !== Boolean(beddToken)) {
+    throw new Error('BEDD_URL and BEDD_TOKEN must both be set together when specifying an explicit BeDD endpoint')
+  }
+
+  const thinkingLevel = String(env.GEMINI_THINKING_LEVEL || 'low').trim().toLowerCase()
+  if (!VALID_THINKING_LEVELS.has(thinkingLevel)) {
+    throw new Error(`Unsupported GEMINI_THINKING_LEVEL '${thinkingLevel}'. Expected one of: minimal, low, medium, high, none, off`)
+  }
 
   return {
     auth,
@@ -67,16 +105,16 @@ function loadConfig (env = process.env) {
     username: String(env.BOT_USERNAME || 'BedbooAI').trim(),
     version: String(env.BEDROCK_VERSION || '1.26.60').trim(),
     profilesFolder: path.resolve(__dirname, '..', env.PROFILES_FOLDER || '.auth-cache'),
-    realmId: env.REALM_ID ? Number(env.REALM_ID) : undefined,
+    realmId,
     realmInvite: env.REALM_INVITE ? String(env.REALM_INVITE).trim() : undefined,
     realmName: env.REALM_NAME ? String(env.REALM_NAME).trim() : undefined,
-    beddUrl: env.BEDD_URL ? String(env.BEDD_URL).trim() : undefined,
-    beddToken: env.BEDD_TOKEN ? String(env.BEDD_TOKEN).trim() : undefined,
+    beddUrl,
+    beddToken,
     llm: {
       provider,
       apiKey: env.LLM_API_KEY ? String(env.LLM_API_KEY).trim() : '',
       model: env.LLM_MODEL ? String(env.LLM_MODEL).trim() : DEFAULT_MODELS[provider],
-      thinkingLevel: String(env.GEMINI_THINKING_LEVEL || 'low').trim().toLowerCase()
+      thinkingLevel
     },
     botTrigger: env.BOT_TRIGGER ? String(env.BOT_TRIGGER).trim() : '',
     botAliases: parseList(env.BOT_ALIASES),

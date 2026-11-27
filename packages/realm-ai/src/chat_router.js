@@ -1,0 +1,266 @@
+'use strict'
+const { resolveOreStripSpec } = require('./skills')
+const { extractCoordsFromText } = require('./locator')
+
+/**
+ * Build case-insensitive address names for the bot (full username, first camelCase/token part >= 3 chars, aliases, defaults).
+ */
+function buildAddressNames ({ botUsername, aliases = [] } = {}) {
+  const set = new Set()
+  if (botUsername) {
+    const parts = String(botUsername)
+      .replace(/([a-z])([A-Z])/g, '$1 $2')
+      .split(/[\s_-]+/)
+      .filter(p => p.length >= 3)
+    if (parts.length > 1) set.add(parts[0])
+    set.add(botUsername)
+  }
+  for (const a of aliases) {
+    if (a && String(a).trim()) set.add(String(a).trim())
+  }
+  set.add('bot')
+  set.add('agent')
+  set.add('ai')
+  return [...set].map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+}
+
+/**
+ * Determine if a chat message is addressed to the bot.
+ */
+function shouldRespondToChat ({ username, message, botUsername, trigger = '', aliases = [], respondToAll = false, owners = [] }) {
+  if (!username || !message) return false
+  if (botUsername && username.toLowerCase() === botUsername.toLowerCase()) return false
+  if (owners.length && !owners.some(o => o.toLowerCase() === username.toLowerCase())) return false
+  const text = String(message).trim()
+  if (!text) return false
+  if (respondToAll) return true
+  if (trigger) return text.toLowerCase().startsWith(trigger.toLowerCase())
+  const names = buildAddressNames({ botUsername, aliases })
+  const pattern = new RegExp(`(^|\\s|@)(${names.join('|')})([.,:!?\\s]|$)`, 'i')
+  return pattern.test(text)
+}
+
+/**
+ * Strip optional trigger prefix or bot name address for cleaner parsing.
+ */
+function cleanCommandText (message, { botUsername, trigger = '', aliases = [] } = {}) {
+  let text = String(message || '').trim()
+  if (trigger && text.toLowerCase().startsWith(trigger.toLowerCase())) {
+    text = text.slice(trigger.length).trim()
+  }
+  const names = buildAddressNames({ botUsername, aliases })
+  const leading = new RegExp(`^@?(?:${names.join('|')})[.,:\\s-]+`, 'i')
+  return text.replace(leading, '').trim() || text
+}
+
+const SOCIAL_ACK_RE = /\b(?:thanks?|thx|thnks|ty|thank you|good job|nice job|well done|good bot|appreciate it|glad to hear(?: it| that)?|good to hear|sounds good|awesome|nice|cool|got it|alright|ok|okay)\b/i
+const SOCIAL_ACTION_VERB_RE = /\b(?:follow|come|go|mine|dig|gather|chop|farm|plant|harvest|till|drop|give|toss|bring|fetch|grab|take|deliver|sort|organize|tidy|dump|empty|clear|flatten|tunnel|terraform|breed|feed|shear|milk|torch|light|place|put|stay|return|continue|keep|now|wood|logs|items|chests?|boat|board|dismount|row|guard|protect|build|sleep|craft|smelt|fish|hunt|explore|stop|halt|wait|pause|resume|remember|report|what|where|how|why|who|when|check|open|close|help|can you|could you|please\s+(?:go|come|follow|mine|drop|give|get|do|make))\b/i
+
+/**
+ * Reply to pure social gratitude/praise/acks without aborting the active task or spending an LLM call.
+ */
+function checkSocialAck (commandText, { username = 'player' } = {}) {
+  const clean = String(commandText || '').trim()
+  if (!clean || clean.length > 40 || /\?/.test(clean) || /,\s*\S+\s+\S+\s+\S+/.test(clean)) return null
+  if (!SOCIAL_ACK_RE.test(clean) || SOCIAL_ACTION_VERB_RE.test(clean)) return null
+  if (/\b(?:good job|nice job|well done|good bot)\b/i.test(clean)) {
+    return { reply: `Acknowledged, ${username}. Operating within nominal parameters.` }
+  }
+  if (/\b(?:thanks?|thx|thnks|ty|thank you|appreciate it)\b/i.test(clean)) {
+    return { reply: `You are welcome, ${username}. Continuing current operations.` }
+  }
+  return { reply: `Acknowledged, ${username}. Continuing current operations.` }
+}
+
+const STATUS_COORD_RE = /\b(?:what(?:'s| is| are)?\s+(?:your\s+)?(?:current\s+)?(?:coords?|coordinates?|position|location)|where\s+are\s+you)\b/i
+const STATUS_PROGRESS_RE = /\b(?:making\s+progress|are\s+you\s+(?:on\s+your\s+way|heading|coming|close|nearly\s+here)|what\s+are\s+you\s+doing|how\s+far\s+(?:away\s+)?are\s+you)\b/i
+const STATUS_ACTION_RE = /\b(?:come|head|go|follow|mine|dig|gather|chop|farm|plant|harvest|drop|give|toss|bring|fetch|sort|organize|tidy|dump|empty|clear|flatten|tunnel|breed|feed|shear|milk|torch|light|place|put|stay|stop|halt|wait|pause|resume|build|sleep|craft|smelt|fish|hunt|explore|guard|protect|boat|board|dismount|remember)\b/i
+
+/**
+ * Answer pure read-only coordinate/progress questions immediately without aborting an active walk or task.
+ */
+function checkStatusQuery (commandText, { bot, activeTask = null } = {}) {
+  const clean = String(commandText || '').trim()
+  if (!clean || clean.length > 90 || STATUS_ACTION_RE.test(clean)) return null
+  if (!STATUS_COORD_RE.test(clean) && !STATUS_PROGRESS_RE.test(clean)) return null
+  const p = bot?.entity?.position
+  const coords = p ? `(${Math.round(p.x)}, ${Math.round(p.y)}, ${Math.round(p.z)})` : 'unknown coordinates'
+  const taskPart = activeTask ? ` Task: ${String(activeTask).slice(0, 40)}.` : ''
+  const hp = bot?.health !== undefined ? ` HP ${Math.round(bot.health)}/20.` : ''
+  return { reply: `Affirmative. Current position: ${coords}.${taskPart}${hp}`.slice(0, 120) }
+}
+
+/**
+ * Turn raw HTTP/timeout errors into concise, readable in-game chat lines.
+ */
+function formatCommandError (err) {
+  const msg = String(err?.message || err || 'unknown error')
+  if (/LLM HTTP 503/i.test(msg)) return 'My cognitive relay is temporarily overloaded (HTTP 503). Please repeat shortly.'
+  if (/LLM HTTP 429/i.test(msg)) return 'My cognitive relay hit a rate limit (HTTP 429). Please wait a moment.'
+  if (/TimeoutError|timed out/i.test(msg)) return 'My cognitive relay timed out. Please try again.'
+  return `Couldn't finish that: ${msg.replace(/\s+/g, ' ').trim().slice(0, 90)}`
+}
+
+function summarizeFallbackResult (name, res) {
+  if (res?.ok === false) {
+    return `Unable to complete ${name.replace(/_/g, ' ')}: ${String(res.error || 'failed').slice(0, 90)}`
+  }
+  if (name === 'storage_manage') {
+    if (res?.status === 'unloaded') return `Deposited ${res.moved} items across ${res.chestsUsed} storage chests.`
+    if (res?.itemsMoved !== undefined) return `Sorted ${res.chestsScanned} chests; moved ${res.itemsMoved} items.`
+    if (res?.moved !== undefined) return `Filed ${res.moved} items from dump chest.`
+    if (res?.chestsScanned !== undefined) return `Scanned ${res.chestsScanned} chests.`
+  }
+  return `Task complete: ${name.replace(/_/g, ' ')}.`
+}
+
+/**
+ * Deterministic fallback command parser when no LLM API key is configured or if the LLM request fails.
+ */
+function parseFallbackCommand (text, sender, bot) {
+  const lower = text.toLowerCase()
+  if (/\b(?:get out|exit|leave|dismount)\b.*\bboat\b|\bdismount\b/.test(lower)) return { name: 'use_boat', args: { action: 'dismount' } }
+  if (/\b(?:get in|board|enter|mount|hop in|ride)\b.*\bboat\b/.test(lower)) return { name: 'use_boat', args: { action: 'board', username: sender } }
+  if (/\b(?:place|put down)\b.*\bboat\b/.test(lower)) return { name: 'use_boat', args: { action: 'place_and_board', username: sender } }
+  if (/\b(?:place|put)\b.*\btorch|\blight up\b|\billuminate\b/.test(lower)) return { name: 'place_torches', args: { count: 6 } }
+  if (/\b(stop|halt|cancel|stay|wait|be still|hold on|pause)\b/.test(lower)) return { name: 'stop_current_task', args: {} }
+  if (/\b(resume|continue|keep going|carry on)\b/.test(lower)) return { name: 'resume_autonomous', args: {} }
+  if (/\b(r u there|are you there|you there|speak to me|talk to me|hello|hi|hey)\b/.test(lower)) {
+    const pos = bot?.entity?.position
+    const coords = pos ? `(${Math.round(pos.x)}, ${Math.round(pos.y)}, ${Math.round(pos.z)})` : 'unknown coordinates'
+    return { name: 'say', args: { message: `Affirmative, ${sender}. Present at ${coords}. All circuits nominal.` } }
+  }
+  if (/\b(?:deposit|store|put|unload)\b.*\b(?:chest\s+room|storage(?:\s+room)?)\b/.test(lower)) {
+    return { name: 'storage_manage', args: { action: 'unload' } }
+  }
+  if (/\b(?:sort|organize|tidy)\b.*\b(?:chests?|storage|room|items?|barrels?)\b/.test(lower)) {
+    return { name: 'storage_manage', args: { action: 'sort' } }
+  }
+  if (/\b(?:empty|file|clear|unload)\b.*\b(?:dump|inbox|dropoff|drop off|copper)\b/.test(lower)) {
+    return { name: 'storage_manage', args: { action: 'file_dump' } }
+  }
+  if (/\b(?:scan|index|map)\b.*\b(?:chests?|storage|room)\b/.test(lower)) {
+    return { name: 'storage_manage', args: { action: 'scan' } }
+  }
+  if (/\b(?:set|make|mark|designate)\b.*\b(?:dump|inbox)\b/.test(lower)) {
+    return { name: 'storage_manage', args: { action: 'set_dump' } }
+  }
+  const whereMatch = lower.match(/\bwhere\s+(?:is|are)(?:\s+(?:my|the|all|our))?\s+([a-z0-9_ ]+)\??$/)
+  if (whereMatch) {
+    return { name: 'storage_manage', args: { action: 'find', item: whereMatch[1].trim().replace(/\s+/g, '_') } }
+  }
+  if (/\b(?:set|make|mark|remember|designate)\b.*\bmine\s*(?:entrance|shaft|portal|spot|opening)\b|\bmine\s+entrance\s+(?:is\s+)?(?:at|here)\b/.test(lower)) {
+    const c = extractCoordsFromText(text)
+    return {
+      name: 'manage_zones',
+      args: c ? { action: 'set_mine_entrance', x: c.x, y: c.y, z: c.z } : { action: 'set_mine_entrance' }
+    }
+  }
+  if (/\b(?:clear|remove|delete|unset)\b.*\bmine\s*(?:entrance|shaft)\b/.test(lower)) {
+    return { name: 'manage_zones', args: { action: 'clear_mine_entrance' } }
+  }
+  if (/\b(?:list|what|which|show)\b.*\b(?:protected\s+zones?|no[\s-]?dig\s+zones?|zones?)\b/.test(lower)) {
+    return { name: 'manage_zones', args: { action: 'list' } }
+  }
+  if (/\b(?:remove|delete|clear|unprotect)\b.*\b(?:protected\s+zone|no[\s-]?dig(?:\s+zone)?|zone)\b/.test(lower)) {
+    const nm = lower
+      .replace(/^.*\b(?:remove|delete|clear|unprotect)\b\s*(?:the\s+)?/, '')
+      .replace(/\b(?:protected\s+zone|no[\s-]?dig(?:\s+zone)?|zone|area)\b/g, '')
+      .trim() || 'base'
+    return { name: 'manage_zones', args: { action: 'remove_zone', name: nm } }
+  }
+  const isNoDigZoneCmd = /\bno[\s-]?dig\b|\bprotected?\s+zone\b|\bdon'?t\s+(?:dig|break|mine)\b|\bdo\s+not\s+(?:dig|break|mine)\b|\bprotect\b.*\b(?:from\s+(?:digging|mining|breaking)|within\s+\d+|\d+\s*(?:blocks?|m\b)|radius|lava\s*farm|path|paths|base|home|town|village)\b/.test(lower)
+  if (isNoDigZoneCmd) {
+    const radMatch = lower.match(/(?:within|radius(?:\s+of)?|around)?\s*(\d{1,3})\s*(?:blocks?|meters?|m\b)/) || lower.match(/\bradius\s*(?:of|:|=)?\s*(\d{1,3})\b/)
+    const radius = radMatch ? Math.max(4, Math.min(128, Number(radMatch[1]))) : 24
+    const nameMatch = lower.match(/\b(?:named?|as|for|our|the)\s+(?:the\s+|our\s+|my\s+|a\s+|an\s+)?([a-z0-9_ ]{2,25}?)(?=\s+(?:within|from|with|here|at|no[\s-]?dig|radius|\d)|$)/)
+    const zoneName = (nameMatch?.[1] || (/\blava\s*farm\b/.test(lower) ? 'lava_farm' : 'base'))
+      .replace(/^(?:the|our|my|a|an)\s+/, '')
+      .replace(/\b(?:protected|no[\s-]?dig|zone|area)\b/g, '')
+      .trim()
+      .replace(/\s+/g, '_') || 'base'
+    const c = extractCoordsFromText(text)
+    return {
+      name: 'manage_zones',
+      args: {
+        action: 'add_zone',
+        name: zoneName,
+        radius,
+        ...(c ? { x: c.x, y: c.y, z: c.z } : {})
+      }
+    }
+  }
+  if (/\bfollow\b/.test(lower)) return { name: 'follow_player', args: { username: sender, range: 3 } }
+  if (/\bguard\b|\bprotect\b|\bdefend\b/.test(lower)) return { name: 'guard', args: { username: sender, radius: 14 } }
+  const coordGoal = extractCoordsFromText(text)
+  if (coordGoal && /\b(?:go|head|walk|travel|come|move|navigate)\b/.test(lower)) {
+    return { name: 'go_to_position', args: { x: coordGoal.x, y: coordGoal.y, z: coordGoal.z } }
+  }
+  if (/\b(?:come(?:\s+(?:here|to me|to my\b))?|head\s+(?:here|to me)|get\s+(?:over\s+)?here|over\s+here)\b/.test(lower)) return { name: 'go_to_player', args: { username: sender, range: 2 } }
+  if (/\bsleep\b|\bbed\b/.test(lower)) return { name: 'sleep_or_shelter', args: { shelter: true } }
+  if (/\b(chests?|barrels?|containers?)\b/.test(lower)) {
+    const action = /\b(deposit|store|put|dump)\b/.test(lower) ? 'deposit'
+      : /\b(check|inspect|what'?s in|look)\b/.test(lower) ? 'inspect'
+      : 'withdraw'
+    const item = action === 'deposit'
+      ? 'surplus'
+      : /\b(?:basic|basics|essential|essentials|need|needed|kit|gear|tools|supplies)\b/.test(lower) ? 'essentials'
+      : /\b(?:food|rations|meal|meals|eat|cook)\b/.test(lower) ? 'food' : 'all'
+    return { name: 'chest_interact', args: { action, item } }
+  }
+  if (/\bfood\b|\bhunt\b|\beat\b/.test(lower)) return { name: 'get_food', args: { min: 12 } }
+  if (/\bfish\b/.test(lower)) return { name: 'fish', args: { count: 2 } }
+  if (/\bsurface\b|\b(?:go|come|head|climb)\s+up\b/.test(lower)) return { name: 'surface', args: {} }
+  if (/\bexplore\b|\broam\b/.test(lower)) return { name: 'explore', args: { maxDistance: 96 } }
+  if (/\bbuild\b.*\bhouse\b/.test(lower)) return { name: 'build_structure', args: { blueprint: 'house5x5' } }
+  if (/\bcompost\b|\bcomposter\b/.test(lower)) return { name: 'compost_items', args: { item: 'leaf_litter', count: 16 } }
+  const farmMatch = lower.match(/\b(?:farm|harvest|reap|plant|till)\s+(?:the\s+)?(wheat|carrots?|potatoes?|beetroots?|crops?|seeds?)\b/)
+  if (farmMatch) {
+    const rawCrop = farmMatch[1]
+    const crop = rawCrop.startsWith('crop') || rawCrop.startsWith('seed') ? 'any' : rawCrop
+    const mode = /\bplant\b/.test(lower) && !/\bharvest|farm|reap\b/.test(lower) ? 'plant' : 'both'
+    const till = /\btill|hoe|farmland\b/.test(lower)
+    return { name: 'farm_crops', args: { crop, count: 16, replant: true, mode, till } }
+  }
+  const breedMatch = lower.match(/\b(?:breed|feed)\b(?:\s+\w+)*?\s+(cows?|sheep|pigs?|chickens?|rabbits?|goats?|horses?|mooshrooms?|animals?)\b/)
+  if (breedMatch) return { name: 'tend_animals', args: { action: 'breed', animal: breedMatch[1] === 'animals' ? 'any' : breedMatch[1] } }
+  if (/\bshear\b/.test(lower)) return { name: 'tend_animals', args: { action: 'shear', animal: 'sheep' } }
+  if (/\bmilk\b/.test(lower)) {
+    const target = /\bgoat\b/.test(lower) ? 'goat' : /\bmooshroom\b/.test(lower) ? 'mooshroom' : 'cow'
+    return { name: 'tend_animals', args: { action: 'milk', animal: target } }
+  }
+  if (/\bdig\b.*\btunnel\b|\btunnel\b/.test(lower)) return { name: 'terraform_area', args: { mode: 'tunnel', width: 2, height: 3, length: 8 } }
+  if (/\b(?:flatten|terraform|level)\b/.test(lower)) return { name: 'terraform_area', args: { mode: 'flatten', width: 5, length: 5, height: 3 } }
+  if (/\b(?:clear|excavate)\b.*\b(?:area|room|space|hill|ground|pad|land)\b/.test(lower)) return { name: 'terraform_area', args: { mode: 'clear', width: 5, length: 5, height: 3 } }
+  const stripMatch = lower.match(/\b(?:strip\s*mine|branch\s*mine)\s+(?:(\d+)\s+)?([a-z0-9_ ]+)/)
+  if (stripMatch) {
+    const count = stripMatch[1] ? Number(stripMatch[1]) : 8
+    const rawOre = stripMatch[2].trim().replace(/\s+/g, '_')
+    const spec = resolveOreStripSpec(rawOre)
+    if (spec) return { name: 'strip_mine', args: { ore: spec.key, count } }
+  }
+  const mineMatch = lower.match(/\b(?:mine|dig|get|gather|collect|obtain)\s+(?:(\d+)\s+)?([a-z0-9_ ]+)/)
+  if (mineMatch) {
+    const count = mineMatch[1] ? Number(mineMatch[1]) : 4
+    const rawItem = mineMatch[2].trim().replace(/\s+/g, '_')
+    const item = rawItem === 'wood' || rawItem === 'logs' || rawItem === 'trees' ? 'log'
+      : rawItem === 'iron' ? 'raw_iron'
+      : rawItem === 'stone' ? 'cobblestone'
+      : rawItem === 'diamonds' ? 'diamond'
+      : rawItem
+    if (item === 'log') return { name: 'gather_blocks', args: { item: 'log', count } }
+    return { name: 'obtain_item', args: { item, count } }
+  }
+  return null
+}
+
+module.exports = {
+  buildAddressNames,
+  shouldRespondToChat,
+  cleanCommandText,
+  checkSocialAck,
+  checkStatusQuery,
+  formatCommandError,
+  summarizeFallbackResult,
+  parseFallbackCommand
+}

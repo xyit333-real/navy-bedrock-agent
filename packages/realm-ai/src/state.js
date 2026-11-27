@@ -3,7 +3,8 @@ const inventory = require('@bedboo/agent/src/inventory')
 const { isNight } = require('@bedboo/agent/src/skills/rest')
 const survive = require('@bedboo/agent/src/skills/survive')
 const { classifyPhobia, isPrime } = require('./quirks')
-const { isVeryDark } = require('./skills')
+const { isVeryDark } = require('./skills/lighting')
+const { SORTABLE_CONTAINERS } = require('./storage')
 
 const STATION_BLOCKS = ['crafting_table', 'furnace', 'lit_furnace', 'bed', 'composter', 'smoker', 'blast_furnace', 'anvil', 'enchanting_table']
 
@@ -75,11 +76,7 @@ function buildWorldState (agent, ctx = {}) {
   const stationIds = STATION_BLOCKS
     .map(name => bot.registry.blocksByName?.[name]?.id)
     .filter(Boolean)
-  const containerIds = [
-    'chest', 'trapped_chest', 'barrel',
-    'copper_chest', 'exposed_copper_chest', 'weathered_copper_chest', 'oxidized_copper_chest',
-    'waxed_copper_chest', 'waxed_exposed_copper_chest', 'waxed_weathered_copper_chest', 'waxed_oxidized_copper_chest'
-  ]
+  const containerIds = SORTABLE_CONTAINERS
     .map(name => bot.registry.blocksByName?.[name]?.id)
     .filter(Boolean)
   if (containerIds.length && typeof bot.findBlocks === 'function') {

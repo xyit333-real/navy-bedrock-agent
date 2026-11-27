@@ -1,0 +1,673 @@
+'use strict'
+const inventory = require('@bedboo/agent/src/inventory')
+const dig = require('@bedboo/agent/src/dig')
+const restSkill = require('@bedboo/agent/src/skills/rest')
+const { isNight } = restSkill
+const { extractCoordsFromText } = require('./locator')
+const { hasCarriedBed } = require('./skills/common')
+const { countOrderItem, resolveBedCraftItem } = require('./survival_planner')
+const {
+  claimNearbyBed,
+  runAgentSkill,
+  walkToPosition,
+  followPlayer,
+  guardArea,
+  goToPlayer,
+  dropItems,
+  farmCrops,
+  compostItems,
+  containerAction,
+  boatAction,
+  placeTorches,
+  ensureTaskSupplies,
+  terraformArea,
+  tendAnimals,
+  resolveOreStripSpec,
+  stripMine
+} = require('./skills')
+const {
+  discoverStorageContainers,
+  scanStorageRoom,
+  sortStorageRoom,
+  fileDumpChest,
+  findInStorage,
+  fetchFromStorage,
+  setDumpChest,
+  setChestCategory,
+  labelStorageSigns,
+  unloadToStorageRoom
+} = require('./storage')
+
+/**
+ * Dispatch a tool invocation from the LLM or deterministic fallback parser against the RealmBrain instance.
+ */
+async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
+  const agent = brain.agent
+  const bot = agent.bot
+  switch (name) {
+    case 'say':
+      brain.saySafe(args.message)
+      return { ok: true, said: args.message }
+    case 'stop_current_task':
+      if (typeof agent.cancelTask === 'function') {
+        try { agent.cancelTask('stopped by command') } catch {}
+      } else {
+        try { agent._abortTask?.(new Error('stopped by command')) } catch {}
+      }
+      try { bot?.pathfinder?.setGoal(null) } catch {}
+      try { bot?.clearControlStates() } catch {}
+      brain.mode = 'idle'
+      brain.activeTaskLabel = null
+      brain.activeOrder = null
+      brain.resumableTask = null
+      brain.standingEscort = null
+      brain._holdPosition = true
+      brain._idlePausedUntil = Date.now() + 120000
+      return { ok: true, status: 'stopped', holdPosition: true, pausedAutonomousSeconds: 120 }
+    case 'strip_mine':
+      return stripMine(agent, {
+        ore: args.ore,
+        count: args.count ?? 8,
+        maxLength: args.maxLength ?? 48,
+        direction: args.direction ?? 'forward',
+        targetY: args.targetY,
+        mineEntrance: brain.soak ? null : brain.memory?.getMineEntrance?.(),
+        signal
+      })
+    case 'work_order': {
+      const act = String(args.action || 'status').trim().toLowerCase()
+      if (act === 'cancel' || act === 'stop') {
+        brain.activeOrder = null
+        return { ok: true, status: 'cancelled' }
+      }
+      if (act === 'status') {
+        if (!brain.activeOrder) return { ok: true, activeOrder: null }
+        const carried = countOrderItem(bot, brain.activeOrder.item)
+        const progress = brain.activeOrder.totalDeposited + carried
+        return {
+          ok: true,
+          activeOrder: brain.activeOrder,
+          progress,
+          remaining: Math.max(0, brain.activeOrder.targetCount - progress)
+        }
+      }
+      if (act === 'start') {
+        const spec = resolveOreStripSpec(args.item)
+        const rawItem = String(args.item || 'iron').trim().toLowerCase().replace(/\s+/g, '_')
+        const item = spec ? spec.item : (['wood', 'logs', 'trees'].includes(rawItem) ? 'log' : rawItem)
+        const targetCount = Math.max(1, Math.min(512, Math.round(Number(args.targetCount) || 64)))
+        const depositSurplus = args.depositSurplus !== false
+        let depositChest = null
+        if (depositSurplus) {
+          const homeChest = brain.getHomeChest()
+          const nearby = discoverStorageContainers(bot, { radius: 16 })
+          if (homeChest) {
+            depositChest = { x: homeChest.x, y: homeChest.y, z: homeChest.z }
+          } else if (nearby.length) {
+            depositChest = { x: nearby[0].pos.x, y: nearby[0].pos.y, z: nearby[0].pos.z }
+          } else if (brain.memory?.getStorage?.()?.roomCenter) {
+            const rc = brain.memory.getStorage().roomCenter
+            depositChest = { x: Math.round(rc.x), y: Math.round(rc.y), z: Math.round(rc.z) }
+          }
+        }
+        brain.activeOrder = {
+          item,
+          ore: spec ? spec.key : null,
+          mode: spec ? 'strip_mine' : 'gather_blocks',
+          targetCount,
+          depositSurplus,
+          depositChest,
+          owner: sender || null,
+          totalDeposited: 0,
+          startedAt: Date.now()
+        }
+        brain._idlePausedUntil = 0
+        return { ok: true, status: 'started', order: brain.activeOrder }
+      }
+      return { ok: false, error: `Unknown work_order action "${args.action}". Use start, status, or cancel.` }
+    }
+    case 'obtain_item': {
+      const req = String(args.item || '').trim().toLowerCase()
+      if (['log', 'logs', 'wood'].includes(req)) {
+        return brain.executeTool('gather_blocks', { item: 'log', count: args.count ?? 6 }, { sender, signal })
+      }
+      if (req === 'torch' && (inventory.count(bot, 'coal') > 0 || inventory.count(bot, 'charcoal') > 0)) {
+        const wantTorches = Math.max(4, args.count ?? 8)
+        const needCrafts = Math.ceil(wantTorches / 4)
+        if (inventory.count(bot, 'stick') < needCrafts) {
+          await runAgentSkill(agent, 'obtain', { item: 'stick', count: needCrafts }, { signal, timeout: 60000 }).catch(() => {})
+        }
+        const availCoal = inventory.count(bot, 'coal') + inventory.count(bot, 'charcoal')
+        const craftable = Math.min(wantTorches, Math.min(availCoal, inventory.count(bot, 'stick')) * 4)
+        if (craftable >= 4) {
+          return runAgentSkill(agent, 'craft', { item: 'torch', count: craftable }, { signal, timeout: 60000 })
+        }
+      }
+      return runAgentSkill(agent, 'obtain', { item: args.item, count: args.count ?? 1 }, { signal, timeout: 300000 })
+    }
+    case 'mine_blocks': {
+      await ensureTaskSupplies(agent, {
+        needTools: ['pickaxe'],
+        memory: brain.memory,
+        homeChest: brain.getHomeChest(),
+        signal
+      }).catch(() => {})
+      const entrance = !brain.soak ? brain.memory?.getMineEntrance?.() : null
+      const curDim = bot?.game?.dimension || 'overworld'
+      const here = bot?.entity?.position
+      if (
+        entrance &&
+        here &&
+        (entrance.dimension || 'overworld') === curDim &&
+        !['cobblestone', 'stone', 'andesite', 'diorite', 'granite'].includes(String(args.item || '').toLowerCase()) &&
+        Math.hypot(entrance.x - here.x, entrance.z - here.z) > 12 &&
+        here.y > 48
+      ) {
+        await walkToPosition(agent, entrance, { range: 3, timeout: 90000, signal, allowDigFallback: false }).catch((err) => {
+          if (signal?.aborted || /aborted|preempted/i.test(err?.message || '')) throw err
+        })
+      }
+      return runAgentSkill(agent, 'mine', { item: args.item, count: args.count ?? 4 }, { signal, timeout: 240000 })
+    }
+    case 'gather_blocks': {
+      const gatherTarget = String(args.item || '').toLowerCase()
+      if (gatherTarget === 'log') {
+        await ensureTaskSupplies(agent, {
+          needTools: ['axe'],
+          memory: brain.memory,
+          homeChest: brain.getHomeChest(),
+          signal
+        }).catch(() => {})
+      } else if (['dirt', 'sand', 'gravel', 'clay', 'mud', 'snow'].includes(gatherTarget)) {
+        await ensureTaskSupplies(agent, {
+          needTools: ['shovel'],
+          memory: brain.memory,
+          homeChest: brain.getHomeChest(),
+          signal
+        }).catch(() => {})
+      }
+      try {
+        return await runAgentSkill(agent, 'gather', { item: args.item, count: args.count ?? 6 }, { signal, timeout: 180000 })
+      } catch (err) {
+        if (err?.code === 'NO_PLAN' && args.item && bot.registry.blocksByName?.[args.item]) {
+          return runAgentSkill(agent, 'gather', { blocks: [args.item], count: args.count ?? 6 }, { signal, timeout: 180000 })
+        }
+        throw err
+      }
+    }
+    case 'craft_item':
+      return runAgentSkill(agent, 'craft', { item: args.item, count: args.count ?? 1 }, { signal, timeout: 90000 })
+    case 'smelt_item':
+      return runAgentSkill(agent, 'smelt', { item: args.item, count: args.count ?? 1 }, { signal, timeout: 180000 })
+    case 'build_structure':
+      return runAgentSkill(agent, 'build', { blueprint: args.blueprint || 'house5x5' }, { signal, timeout: 360000 })
+    case 'go_to_player': {
+      const res = await goToPlayer(agent, { username: args.username || sender, range: args.range ?? 2, signal })
+      if (sender && res?.ok !== false && bot?.entity?.position) brain.soak?.setAnchor(bot.entity.position, 'go_to_player')
+      return res
+    }
+    case 'go_to_position': {
+      const dist = bot?.entity?.position ? Math.hypot((args.x ?? 0) - bot.entity.position.x, (args.z ?? 0) - bot.entity.position.z) : 0
+      const navTimeout = Math.min(480000, Math.max(120000, Math.round(dist * 550)))
+      const res = await walkToPosition(agent, { x: args.x, y: args.y, z: args.z }, { range: args.range ?? 2, goal: 'near', timeout: navTimeout, signal })
+      if (sender && res?.ok !== false && bot?.entity?.position) brain.soak?.setAnchor(bot.entity.position, 'go_to_position')
+      return res
+    }
+    case 'get_food': {
+      const { stayNearPlayers, maxWanderRadius } = brain.getProximitySettings()
+      const nearest = brain.findNearestPlayer()
+      const boundedDist = brain.soak
+        ? Math.max(24, brain.soak.radius - 6)
+        : (!sender && stayNearPlayers && nearest ? maxWanderRadius : 160)
+      const boundedRadius = Math.min(64, boundedDist)
+      return runAgentSkill(
+        agent,
+        'food',
+        { min: args.min ?? 12, stock: true, radius: boundedRadius, exploreDistance: boundedDist },
+        { signal, timeout: 150000 }
+      )
+    }
+    case 'hunt_mobs':
+      return runAgentSkill(agent, 'hunt', { item: args.item, count: args.count ?? 3 }, { signal, timeout: 150000 })
+    case 'fish':
+      return runAgentSkill(agent, 'fish', { count: args.count ?? 2, obtainRod: true }, { signal, timeout: 150000 })
+    case 'explore': {
+      const { stayNearPlayers, maxWanderRadius } = brain.getProximitySettings()
+      const nearest = brain.findNearestPlayer()
+      const maxDist = stayNearPlayers && nearest
+        ? Math.min(args.maxDistance ?? 48, maxWanderRadius)
+        : (args.maxDistance ?? 96)
+      return runAgentSkill(agent, 'explore', { maxDistance: maxDist }, { signal, timeout: 120000 })
+    }
+    case 'sleep_or_shelter': {
+      if (args.claimSpawn) {
+        const claimRes = await claimNearbyBed(agent, {
+          ...(args.bedPos || {}),
+          radius: 16,
+          memory: brain.memory,
+          stayAsleepAtNight: isNight(bot),
+          signal
+        })
+        if (claimRes?.spawnSet && claimRes.position) {
+          brain._claimedBedKey = `${claimRes.position.x},${claimRes.position.y},${claimRes.position.z}`
+        }
+        return claimRes
+      }
+      if (args.bedPos && !hasCarriedBed(bot) && !restSkill.bedNear(bot, 32)) {
+        await walkToPosition(agent, args.bedPos, {
+          range: 4,
+          timeout: 45000,
+          signal,
+          allowDigFallback: !dig.nearStructure(bot)
+        }).catch(() => {})
+        if (!restSkill.bedNear(bot, 14)) {
+          brain.memory?.setLastBed?.(null)
+        }
+      }
+      const restRes = await runAgentSkill(agent, 'rest', { shelter: args.shelter ?? true }, { signal, timeout: 90000 })
+      if (restRes?.rested !== 'slept' && restRes?.rested !== 'sheltered') {
+        brain._sleepCooldownUntil = Date.now() + 90000
+      }
+      return restRes
+    }
+    case 'craft_opportunistic_bed': {
+      const woolItem = `${args.woolColor || 'white'}_wool`
+      const needSheep = Math.max(0, 3 - inventory.count(bot, woolItem))
+      if (needSheep > 0) {
+        await runAgentSkill(agent, 'hunt', {
+          mobs: ['sheep'],
+          item: woolItem,
+          count: needSheep,
+          radius: 24,
+          explore: false,
+          timeout: 35000
+        }, { signal, timeout: 40000 })
+      }
+      const bedItem = args.bedItem || resolveBedCraftItem(bot, args.woolColor || 'white')
+      const crafted = await runAgentSkill(agent, 'obtain', { item: bedItem, count: 1 }, { signal, timeout: 60000 })
+      if (args.sleepAfter && isNight(bot) && hasCarriedBed(bot)) {
+        return runAgentSkill(agent, 'rest', { shelter: false }, { signal, timeout: 90000 })
+      }
+      return crafted
+    }
+    case 'surface':
+      return runAgentSkill(agent, 'surface', {}, { signal, timeout: 120000 })
+    case 'drop_items':
+      return brain.withSuppressedToolBreak(() => dropItems(agent, {
+        item: args.item,
+        items: args.items,
+        count: args.count ?? (Array.isArray(args.items) ? 0 : 1),
+        toPlayer: args.toPlayer || sender,
+        signal
+      }))
+    case 'farm_crops':
+      if (args.till) {
+        await ensureTaskSupplies(agent, {
+          needTools: ['hoe'],
+          memory: brain.memory,
+          homeChest: brain.getHomeChest(),
+          signal
+        }).catch(() => {})
+      }
+      return farmCrops(agent, {
+        crop: args.crop ?? 'any',
+        mode: args.mode ?? 'both',
+        till: Boolean(args.till),
+        count: args.count ?? 16,
+        replant: args.replant ?? true,
+        signal
+      })
+    case 'compost_items':
+      return compostItems(agent, {
+        item: args.item ?? 'leaf_litter',
+        count: args.count ?? 16,
+        signal
+      })
+    case 'chest_interact': {
+      return brain.withSuppressedToolBreak(async () => {
+        let tx = args.x
+        let ty = args.y
+        let tz = args.z
+        if (!Number.isFinite(tx) && bot?.entity?.position) {
+          const nearby = discoverStorageContainers(bot, { radius: 12 })
+          const homeChest = brain.getHomeChest()
+          if (homeChest && (!nearby.length || args.item === 'essentials' || args.item === 'food' || args.item === 'surplus')) {
+            tx = homeChest.x
+            ty = homeChest.y
+            tz = homeChest.z
+          }
+        }
+        const res = await containerAction(agent, {
+          action: args.action ?? 'inspect',
+          item: args.item ?? 'all',
+          count: args.count,
+          x: tx,
+          y: ty,
+          z: tz,
+          signal
+        })
+        if (sender && res?.ok !== false && bot?.entity?.position) brain.soak?.setAnchor(bot.entity.position, 'chest_interact')
+        return res
+      })
+    }
+    case 'use_boat': {
+      const res = await boatAction(agent, {
+        action: args.action ?? 'board',
+        username: args.username || sender,
+        x: args.x,
+        y: args.y,
+        z: args.z,
+        signal
+      })
+      if (res?.ok && (res.status === 'boarded' || res.status === 'already_in_boat')) {
+        brain._wasInVehicle = true
+        brain.standingEscort = null
+        brain._idlePausedUntil = Date.now() + 300000
+      } else if (res?.ok && res.status === 'dismounted') {
+        brain._wasInVehicle = false
+        brain.health.lastPhysicsTickAt = Date.now()
+      }
+      return res
+    }
+    case 'place_torches':
+      return placeTorches(agent, {
+        count: args.count,
+        spacing: args.spacing,
+        radius: args.radius,
+        signal
+      })
+    case 'terraform_area': {
+      const tfMode = String(args.mode || 'flatten').trim().toLowerCase()
+      const needTools = tfMode === 'fill'
+        ? []
+        : tfMode === 'tunnel'
+          ? ['pickaxe', 'shovel']
+          : ['pickaxe', 'shovel', 'axe']
+      const needScaffold = (
+        tfMode === 'fill' ||
+        tfMode === 'flatten' ||
+        tfMode === 'level' ||
+        ((tfMode === 'clear' || tfMode === 'excavate') && Number(args.height) >= 4)
+      ) ? 16 : 0
+      await ensureTaskSupplies(agent, {
+        needTools,
+        needScaffold,
+        memory: brain.memory,
+        homeChest: brain.getHomeChest(),
+        signal
+      }).catch(() => {})
+      return terraformArea(agent, {
+        mode: args.mode,
+        width: args.width,
+        length: args.length,
+        height: args.height,
+        direction: args.direction,
+        x: args.x,
+        y: args.y,
+        z: args.z,
+        block: args.block,
+        sender,
+        signal
+      })
+    }
+    case 'tend_animals':
+      return tendAnimals(agent, {
+        action: args.action,
+        animal: args.animal,
+        count: args.count,
+        radius: args.radius,
+        signal
+      })
+    case 'storage_manage': {
+      const act = String(args.action || 'scan').trim().toLowerCase()
+      return brain.withSuppressedToolBreak(async () => {
+        if (['unload', 'deposit', 'sort', 'file_dump', 'scan', 'set_dump', 'set_category', 'label_signs'].includes(act) && !Number.isFinite(args.x)) {
+          const searchRadius = args.radius ?? 14
+          let nearby = discoverStorageContainers(bot, { radius: searchRadius })
+          if (!nearby.length && ['unload', 'deposit', 'sort', 'file_dump', 'scan'].includes(act)) {
+            const roomCenter = brain.memory.getStorage?.()?.roomCenter
+            if (roomCenter) {
+              await walkToPosition(agent, roomCenter, { range: 2, timeout: 90000, signal }).catch(() => null)
+              nearby = discoverStorageContainers(bot, { radius: searchRadius })
+            }
+          }
+          if (!nearby.length && sender) {
+            await goToPlayer(agent, { username: sender, range: 2, signal }).catch(() => null)
+          }
+        }
+        let res
+        if (act === 'unload' || act === 'deposit') {
+          res = await unloadToStorageRoom(agent, {
+            memory: brain.memory,
+            radius: args.radius ?? 14,
+            signal
+          })
+        } else if (act === 'sort') {
+          res = await sortStorageRoom(agent, {
+            memory: brain.memory,
+            radius: args.radius ?? 12,
+            labelSigns: args.labelSigns === true,
+            overwriteSigns: args.overwriteSigns === true,
+            signal
+          })
+        } else if (act === 'file_dump') {
+          res = await fileDumpChest(agent, {
+            memory: brain.memory,
+            x: args.x,
+            y: args.y,
+            z: args.z,
+            radius: args.radius ?? 14,
+            signal
+          })
+        } else if (act === 'scan') {
+          res = await scanStorageRoom(agent, {
+            memory: brain.memory,
+            radius: args.radius ?? 12,
+            signal
+          })
+        } else if (act === 'find') {
+          res = findInStorage(brain.memory, { item: args.item, category: args.category })
+        } else if (act === 'fetch') {
+          const fetched = await fetchFromStorage(agent, {
+            memory: brain.memory,
+            item: args.item,
+            count: args.count ?? 1,
+            radius: args.radius ?? 14,
+            signal
+          })
+          if (fetched.ok && args.deliverTo) {
+            const dropRes = await dropItems(agent, {
+              item: fetched.item,
+              count: fetched.fetched,
+              toPlayer: args.deliverTo,
+              signal
+            })
+            res = { ...fetched, delivered: dropRes.ok, delivery: dropRes }
+          } else {
+            res = fetched
+          }
+        } else if (act === 'set_dump') {
+          res = setDumpChest(agent, { memory: brain.memory, x: args.x, y: args.y, z: args.z, radius: args.radius ?? 12 })
+        } else if (act === 'set_category') {
+          res = setChestCategory(agent, {
+            memory: brain.memory,
+            category: args.category,
+            item: args.item,
+            x: args.x,
+            y: args.y,
+            z: args.z,
+            radius: args.radius ?? 12
+          })
+        } else if (act === 'label_signs') {
+          res = await labelStorageSigns(agent, {
+            memory: brain.memory,
+            radius: args.radius ?? 12,
+            overwriteSigns: args.overwriteSigns === true,
+            signal
+          })
+        } else {
+          res = { ok: false, error: `Unknown storage_manage action "${args.action}".` }
+        }
+        if (sender && res?.ok !== false && ['sort', 'file_dump', 'scan'].includes(act) && bot?.entity?.position) {
+          brain.soak?.setAnchor(bot.entity.position, `storage:${act}`)
+        }
+        return res
+      })
+    }
+    case 'remember': {
+      if (args.kind === 'nickname') {
+        brain.memory.setNickname(args.key, args.value)
+      } else if (args.kind === 'rule') {
+        brain.memory.setRule(args.key, args.value)
+      } else {
+        brain.memory.setNote(args.key, args.value)
+      }
+      let spawnClaim = null
+      let mineEntrance = null
+      const combined = `${args.key || ''} ${args.value || ''}`
+      const isBedNote = args.kind !== 'nickname' && args.kind !== 'rule' && (
+        /\b(?:bed|spawn)\b/i.test(combined) ||
+        (/\bhome\b/i.test(String(args.key || '')) && Boolean(restSkill.bedNear(bot, 14)))
+      )
+      if (isBedNote) {
+        const coords = extractCoordsFromText(String(args.value || ''))
+        spawnClaim = await claimNearbyBed(agent, {
+          ...(coords || {}),
+          radius: 16,
+          memory: brain.memory,
+          stayAsleepAtNight: false,
+          signal
+        }).catch(() => null)
+        if (spawnClaim?.spawnSet && spawnClaim.position) {
+          brain._claimedBedKey = `${spawnClaim.position.x},${spawnClaim.position.y},${spawnClaim.position.z}`
+        }
+      }
+      if (args.kind !== 'nickname' && args.kind !== 'rule' && /mine[_\s-]*entrance/i.test(combined)) {
+        const coords = extractCoordsFromText(String(args.value || ''))
+        const fallbackPos = (sender && brain.findNearestPlayer?.()?.entity?.position) || bot?.entity?.position
+        const p = coords || fallbackPos
+        if (p) {
+          mineEntrance = brain.memory.setMineEntrance({
+            x: p.x,
+            y: p.y ?? 64,
+            z: p.z,
+            dimension: bot?.game?.dimension || 'overworld'
+          })
+        }
+      }
+      return {
+        ok: true,
+        remembered: { kind: args.kind, key: args.key, value: args.value },
+        ...(spawnClaim ? { spawnClaim } : {}),
+        ...(mineEntrance ? { mineEntrance } : {})
+      }
+    }
+    case 'manage_zones': {
+      const act = String(args.action || 'list').trim().toLowerCase()
+      const curDim = bot?.game?.dimension || 'overworld'
+      const resolveRefPos = () => {
+        if (Number.isFinite(args.x) && Number.isFinite(args.z)) {
+          return { x: args.x, y: Number.isFinite(args.y) ? args.y : (bot?.entity?.position?.y ?? 64), z: args.z }
+        }
+        if (sender && bot?.entities) {
+          for (const e of Object.values(bot.entities)) {
+            if (e && e.type === 'player' && e.username?.toLowerCase() === sender.toLowerCase() && e.position) {
+              if (!bot.entity?.position || e.position.distanceTo(bot.entity.position) <= 32) {
+                return e.position
+              }
+            }
+          }
+        }
+        return bot?.entity?.position || null
+      }
+
+      if (act === 'set_mine_entrance' || act === 'set_entrance') {
+        const ref = resolveRefPos()
+        if (!ref) return { ok: false, error: 'Cannot determine coordinates for mine entrance.' }
+        const ent = brain.memory.setMineEntrance({ x: ref.x, y: ref.y, z: ref.z, dimension: curDim })
+        return { ok: Boolean(ent), action: 'set_mine_entrance', mineEntrance: ent }
+      }
+      if (act === 'clear_mine_entrance' || act === 'clear_entrance') {
+        brain.memory.setMineEntrance(null)
+        return { ok: true, action: 'clear_mine_entrance', mineEntrance: null }
+      }
+      if (act === 'add_zone' || act === 'add' || act === 'protect') {
+        if (Number.isFinite(args.x1) && Number.isFinite(args.z1) && Number.isFinite(args.x2) && Number.isFinite(args.z2)) {
+          const zone = brain.memory.addProtectedZone({
+            name: args.name || 'base',
+            min: { x: args.x1, y: args.y1, z: args.z1 },
+            max: { x: args.x2, y: args.y2, z: args.z2 },
+            dimension: curDim
+          })
+          brain.syncProtectedZonesToAgent()
+          return { ok: Boolean(zone), action: 'add_zone', zone }
+        }
+        const ref = resolveRefPos()
+        if (!ref) return { ok: false, error: 'Cannot determine center coordinates for protected zone.' }
+        const zone = brain.memory.addProtectedZone({
+          name: args.name || 'base',
+          center: { x: ref.x, y: ref.y, z: ref.z },
+          radius: args.radius ?? 24,
+          dimension: curDim
+        })
+        brain.syncProtectedZonesToAgent()
+        return { ok: Boolean(zone), action: 'add_zone', zone }
+      }
+      if (act === 'remove_zone' || act === 'remove' || act === 'delete') {
+        const res = brain.memory.removeProtectedZone(args.name || 'base')
+        brain.syncProtectedZonesToAgent()
+        return {
+          ok: res.removed,
+          action: 'remove_zone',
+          removed: res.zone,
+          ...(res.removed ? {} : { error: `No protected zone matching "${args.name || ''}" found.` })
+        }
+      }
+      if (act === 'list') {
+        return {
+          ok: true,
+          action: 'list',
+          mineEntrance: brain.memory.getMineEntrance(),
+          protectedZones: brain.memory.getProtectedZones()
+        }
+      }
+      return { ok: false, error: `Unknown manage_zones action "${args.action}".` }
+    }
+    case 'follow_player': {
+      brain.mode = 'follow'
+      const target = args.username || sender
+      brain.activeTaskLabel = `following ${target}`
+      if (sender && bot?.entity?.position) brain.soak?.setAnchor(bot.entity.position, 'follow_player')
+      const res = await followPlayer(agent, {
+        username: target,
+        range: args.range ?? 3,
+        protect: args.protect !== false,
+        autoSleep: brain.config.autoSleep !== false,
+        memory: brain.memory,
+        exitOnDisconnectMs: sender ? 0 : 45000,
+        onRequestFood: ({ username: targetName, food }) => {
+          const nicknames = brain.memory?.snapshot?.().nicknames || {}
+          const display = nicknames[targetName] || targetName
+          brain.saySafe(`${display}, my food reserves are depleted (hunger ${food}/20). Could you spare some rations?`)
+        },
+        onFoodReceived: ({ username: targetName }) => {
+          const nicknames = brain.memory?.snapshot?.().nicknames || {}
+          const display = nicknames[targetName] || targetName
+          brain.saySafe(`Rations received. Thank you, ${display}.`)
+        },
+        signal
+      })
+      if (sender && bot?.entity?.position) brain.soak?.setAnchor(bot.entity.position, 'follow_end')
+      return res
+    }
+    case 'guard': {
+      brain.mode = 'guard'
+      brain.activeTaskLabel = args.username ? `guarding ${args.username}` : 'guarding area'
+      return guardArea(agent, { username: args.username, radius: args.radius ?? 14, signal })
+    }
+    default:
+      return { ok: false, error: `Unknown tool ${name}` }
+  }
+}
+
+module.exports = { executeTool }
