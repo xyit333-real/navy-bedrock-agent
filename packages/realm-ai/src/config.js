@@ -132,6 +132,7 @@ function loadConfig (env = process.env) {
     stayNearPlayers: parseBool(env.STAY_NEAR_PLAYERS, true),
     maxWanderRadius: parseNum(env.MAX_WANDER_RADIUS, 48),
     announceErrors: parseBool(env.ANNOUNCE_ERRORS, true),
+    supplyAlertIntervalMs: Math.max(0, parseNum(env.SUPPLY_ALERT_INTERVAL_MS, 600000)),
     autoLight: parseBool(env.AUTO_LIGHT, true),
     autoSortDump: parseBool(env.AUTO_SORT_DUMP, true),
     autoSleep: parseBool(env.AUTO_SLEEP, true),

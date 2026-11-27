@@ -1,5 +1,6 @@
 'use strict'
 const { Vec3 } = require('vec3')
+const { getMissingSupplies } = require('./skills/common')
 const { goals } = require('mineflayer-pathfinder')
 const navigate = require('@bedboo/agent/src/skills/navigate')
 const combat = require('@bedboo/agent/src/skills/combat')
@@ -159,24 +160,49 @@ function isOpenDoorOrGate (block) {
  * Background quirk monitor: handles innate fear of cats/dogs, suspicious item warnings, and shutting doors/gates behind the bot.
  */
 class QuirkMonitor {
-  constructor ({ brain, fearRadius = 7.5, log = console.log } = {}) {
+  constructor ({ brain, fearRadius = 7.5, supplyAlertIntervalMs = 600000, log = console.log } = {}) {
     this.brain = brain
     this.fearRadius = fearRadius
+    this.supplyAlertIntervalMs = Math.max(0, Number(supplyAlertIntervalMs) || 0)
     this.log = log
     this._timer = null
+    this._startedAt = 0
     this._lastPhobiaChatAt = 0
     this._lastBaitChatAt = 0
     this._lastFleeAt = 0
     this._phobiaPausedUntil = 0
     this._lastTetherAt = 0
+    this._lastSupplyAlertAt = 0
     this._lastDoorScanKey = ''
     this._passedOpenDoors = new Map()
   }
 
   start () {
     if (this._timer) return
+    this._startedAt = Date.now()
     this._timer = setInterval(() => this.tick(), 700)
     this._timer.unref?.()
+  }
+
+  checkSupplyStatus (bot, now = Date.now()) {
+    if (this.brain.soak || !this.supplyAlertIntervalMs) return null
+    if (this._startedAt && now - this._startedAt < 90000) return null
+    if (this._lastSupplyAlertAt && now - this._lastSupplyAlertAt < this.supplyAlertIntervalMs) return null
+    const hasHumanOnline = Object.values(bot.players || {}).some(p => p?.username && p.username !== bot.username)
+    if (!hasHumanOnline) return null
+
+    const status = getMissingSupplies(bot, { minPickaxes: 1, minTorches: 8, minFood: 4, minWood: 4 })
+    if (!status.missingAny) return null
+
+    this._lastSupplyAlertAt = now
+    const joinList = (arr) => arr.length <= 2 ? arr.join(' and ') : `${arr.slice(0, -1).join(', ')}, and ${arr[arr.length - 1]}`
+    const parts = []
+    if (status.outOf.length) parts.push(`out of ${joinList(status.outOf)}`)
+    if (status.lowOn.length) parts.push(`low on ${joinList(status.lowOn)}`)
+    const message = `Supply check: I am ${parts.join(', and ')}.`
+    this.log(`[supplies] ${message}`)
+    this.brain.saySafe?.(message)
+    return message
   }
 
   stop () {
@@ -312,6 +338,9 @@ class QuirkMonitor {
       this._lastBaitChatAt = now
       this.brain.saySafe(baitMessage)
     }
+
+    // Periodic 10-minute supply check-in when out of or low on critical supplies
+    this.checkSupplyStatus(bot, now)
   }
 }
 

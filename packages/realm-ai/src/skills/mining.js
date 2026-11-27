@@ -636,6 +636,9 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
   const visitSupplyChest = async ({ deposit = true, restock = true } = {}) => {
     if (!validSupplyChest || signal?.aborted) return false
     const here = bot.entity?.position
+    if (here && Number.isFinite(validSupplyChest.y) && Math.abs(here.y - validSupplyChest.y) > 24) {
+      return false
+    }
     const dist = here ? Math.hypot(validSupplyChest.x - here.x, validSupplyChest.z - here.z) : 0
     if (dist > 4.5) {
       agent.event?.('log', { msg: `strip_mine: heading to Navy supply chest at (${Math.round(validSupplyChest.x)}, ${Math.round(validSupplyChest.y ?? here?.y ?? 0)}, ${Math.round(validSupplyChest.z)})` })
@@ -694,9 +697,9 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
   if (validSupplyChest && restockFromSupply) {
     const here = bot.entity.position
     const distSupply = Math.hypot(validSupplyChest.x - here.x, validSupplyChest.z - here.z)
-    const farFromMineArea = Math.abs(here.y - (validSupplyChest.y ?? here.y)) > 12 || distSupply > 96
+    const supplySameLevel = !Number.isFinite(validSupplyChest.y) || Math.abs(here.y - validSupplyChest.y) <= 20
     const needDep = shouldDepositMined()
-    if (farFromMineArea || needsSupplyRestock() || needDep) {
+    if (supplySameLevel && (distSupply > 96 || needsSupplyRestock() || needDep)) {
       await visitSupplyChest({ deposit: needDep, restock: true })
     }
   }
@@ -714,9 +717,11 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
   try {
     const supplyNearY = validSupplyChest && Math.abs(bot.entity.position.y - goalY) <= 12 &&
       Math.hypot(validSupplyChest.x - bot.entity.position.x, validSupplyChest.z - bot.entity.position.z) <= 96
+    const entranceSameLevel = !Number.isFinite(mineEntrance?.y) || Math.abs(bot.entity.position.y - mineEntrance.y) <= 24
     if (
       mineEntrance &&
       !supplyNearY &&
+      entranceSameLevel &&
       Number.isFinite(mineEntrance.x) &&
       Number.isFinite(mineEntrance.z) &&
       (mineEntrance.dimension || 'overworld') === curDim &&

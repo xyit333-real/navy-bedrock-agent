@@ -9,7 +9,7 @@ const {
   itemMatchesChestRule,
   formatCategoryLabel
 } = require('./item_catalog')
-const { sleep, SURPLUS_KEEP_RE } = require('./skills/common')
+const { sleep, SURPLUS_KEEP_RE, isLogItemName } = require('./skills/common')
 
 const COPPER_CHESTS = [
   'copper_chest', 'exposed_copper_chest', 'weathered_copper_chest', 'oxidized_copper_chest',
@@ -1638,8 +1638,9 @@ async function labelStorageSigns (agent, { memory, radius = 12, overwriteSigns =
 
 /**
  * Unload carried surplus resources directly from the bot's backpack into matching category chests in the storage room.
+ * Honors optional category (e.g. "wood") or item (e.g. "log") filters and keeps a small emergency reserve of planks/sticks.
  */
-async function unloadToStorageRoom (agent, { memory, radius = 14, signal } = {}) {
+async function unloadToStorageRoom (agent, { memory, radius = 14, category = null, item = null, signal } = {}) {
   const bot = agent.bot
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
 
@@ -1683,8 +1684,49 @@ async function unloadToStorageRoom (agent, { memory, radius = 14, signal } = {})
   const usableDests = destinations.length ? destinations : containers.filter(c => !c.live?.unreachable)
   const usableById = new Map(usableDests.map(c => [c.id, c]))
 
-  const carried = (bot.inventory?.items?.() || []).filter(it => it && !SURPLUS_KEEP_RE.test(it.name))
-  if (!carried.length) {
+  const wantCategory = category ? String(category).trim().toLowerCase() : null
+  const wantItem = item ? String(item).trim().toLowerCase().replace(/\s+/g, '_') : null
+  const explicitPlanks = Boolean(wantItem && (wantItem === 'planks' || wantItem.endsWith('_planks')))
+  const explicitSticks = Boolean(wantItem && (wantItem === 'stick' || wantItem === 'sticks'))
+
+  const matchesUnloadFilter = (it) => {
+    if (!it || !(it.count > 0)) return false
+    if (SURPLUS_KEEP_RE.test(it.name)) return false
+    if (wantItem) {
+      if (wantItem === 'log' || wantItem === 'logs') return isLogItemName(it.name)
+      if (wantItem === 'planks') return it.name.endsWith('_planks')
+      if (wantItem === 'sticks') return it.name === 'stick'
+      return it.name === wantItem || it.name.includes(wantItem)
+    }
+    if (wantCategory) {
+      return classifyItem(it.name, customCategories) === wantCategory
+    }
+    return true
+  }
+
+  const computeDepositPlan = () => {
+    const items = (bot.inventory?.items?.() || []).filter(matchesUnloadFilter)
+    let reservePlanksLeft = explicitPlanks ? 0 : 8
+    let reserveSticksLeft = explicitSticks ? 0 : 8
+    const plan = []
+    for (const it of items) {
+      let amount = it.count || 0
+      if (reservePlanksLeft > 0 && it.name.endsWith('_planks')) {
+        const keep = Math.min(amount, reservePlanksLeft)
+        reservePlanksLeft -= keep
+        amount -= keep
+      } else if (reserveSticksLeft > 0 && it.name === 'stick') {
+        const keep = Math.min(amount, reserveSticksLeft)
+        reserveSticksLeft -= keep
+        amount -= keep
+      }
+      if (amount > 0) plan.push({ item: it, amount })
+    }
+    return plan
+  }
+
+  const initialPlan = computeDepositPlan()
+  if (!initialPlan.length) {
     return { ok: true, status: 'nothing_to_unload', moved: 0, deposited: {}, chestsUsed: 0 }
   }
 
@@ -1694,22 +1736,22 @@ async function unloadToStorageRoom (agent, { memory, radius = 14, signal } = {})
   let moved = 0
 
   for (let pass = 0; pass < 3 && !signal?.aborted; pass++) {
-    const remaining = (bot.inventory?.items?.() || []).filter(it => it && !SURPLUS_KEEP_RE.test(it.name))
-    if (!remaining.length) break
+    const remainingPlan = computeDepositPlan()
+    if (!remainingPlan.length) break
     const byDest = new Map()
-    for (const stItem of remaining) {
-      const destIds = pickDestinationIds({ name: stItem.name }, usableDests, assignments, customCategories, fullSet)
+    for (const entry of remainingPlan) {
+      const destIds = pickDestinationIds({ name: entry.item.name }, usableDests, assignments, customCategories, fullSet)
       if (!destIds.length) continue
       const destId = destIds[0]
       if (!byDest.has(destId)) byDest.set(destId, [])
-      byDest.get(destId).push(stItem)
+      byDest.get(destId).push(entry)
     }
     if (!byDest.size) break
 
     let passMoved = 0
     for (const destId of orderDestIdsNearest([...byDest.keys()], usableById, bot.entity.position)) {
       if (signal?.aborted) break
-      const itemsForDest = byDest.get(destId)
+      const entriesForDest = byDest.get(destId)
       const dest = usableById.get(destId)
       if (!dest || dest.live?.unreachable) {
         fullSet.add(destId)
@@ -1717,14 +1759,15 @@ async function unloadToStorageRoom (agent, { memory, radius = 14, signal } = {})
       }
       await withContainer(agent, dest, async (win) => {
         let chestDeposited = 0
-        for (const it of itemsForDest) {
+        for (const { item: it, amount: plannedCount } of entriesForDest) {
           if (signal?.aborted) break
           const liveItem = (bot.inventory?.items?.() || []).find(cur =>
             cur && cur.name === it.name && cur.type === it.type &&
             (cur.metadata ?? 0) === (it.metadata ?? 0) && stableNbtKey(cur.nbt) === stableNbtKey(it.nbt)
           )
           if (!liveItem || !(liveItem.count > 0)) continue
-          const putCount = liveItem.count
+          const putCount = Math.min(liveItem.count, plannedCount)
+          if (putCount <= 0) continue
           const itemName = liveItem.name
           try {
             await win.deposit(liveItem.type, liveItem.metadata ?? null, putCount, liveItem.nbt)
@@ -1779,6 +1822,7 @@ module.exports = {
   getPairedChestBlock,
   readSignForPositions,
   discoverStorageContainers,
+  withContainer,
   createShuttleBag,
   assignChestRoles,
   scanStorageRoom,

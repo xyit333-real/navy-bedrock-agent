@@ -65,7 +65,19 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       brain._holdPosition = true
       brain._idlePausedUntil = Date.now() + 120000
       return { ok: true, status: 'stopped', holdPosition: true, pausedAutonomousSeconds: 120 }
-    case 'strip_mine':
+    case 'strip_mine': {
+      const supplyChest = brain.soak ? null : brain.getMineSupplyChest()
+      await ensureTaskSupplies(agent, {
+        needTools: ['pickaxe'],
+        minPickaxes: 2,
+        needTorches: 16,
+        needFood: 6,
+        needWood: 8,
+        memory: brain.memory,
+        homeChest: brain.getHomeChest(),
+        supplyChest,
+        signal
+      }).catch(() => null)
       return stripMine(agent, {
         ore: args.ore || 'any',
         count: args.count ?? 16,
@@ -73,11 +85,24 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         direction: args.direction ?? 'forward',
         targetY: args.targetY,
         mineEntrance: brain.soak ? null : brain.memory?.getMineEntrance?.(),
-        supplyChest: brain.soak ? null : brain.getMineSupplyChest(),
+        supplyChest,
         depositThreshold: args.depositThreshold ?? 16,
         signal
       })
-    case 'find_spawner':
+    }
+    case 'find_spawner': {
+      const supplyChest = brain.soak ? null : brain.getMineSupplyChest()
+      await ensureTaskSupplies(agent, {
+        needTools: ['pickaxe'],
+        minPickaxes: 2,
+        needTorches: 16,
+        needFood: 6,
+        needWood: 8,
+        memory: brain.memory,
+        homeChest: brain.getHomeChest(),
+        supplyChest,
+        signal
+      }).catch(() => null)
       return findSpawner(agent, {
         mobType: args.mobType || 'any',
         maxDistance: args.maxDistance ?? 56,
@@ -87,11 +112,12 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         reportTo: sender || null,
         returnToPlayer: args.returnToPlayer !== false,
         mineEntrance: brain.soak ? null : brain.memory?.getMineEntrance?.(),
-        supplyChest: brain.soak ? null : brain.getMineSupplyChest(),
+        supplyChest,
         memory: brain.memory,
         say: (msg) => brain.saySafe(msg),
         signal
       })
+    }
     case 'work_order': {
       const act = String(args.action || 'status').trim().toLowerCase()
       if (act === 'cancel' || act === 'stop') {
@@ -355,7 +381,23 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         const chestHint = String(args.chest || '').trim().toLowerCase()
         const supplyChest = brain.getMineSupplyChest()
         const homeChest = brain.getHomeChest()
-        if (!Number.isFinite(tx) && chestHint === 'supply' && supplyChest) {
+        if (!Number.isFinite(tx) && (chestHint === 'dump' || chestHint === 'copper')) {
+          const st = brain.memory?.getStorage?.() || {}
+          const dumpEntry = st.dumpChestId ? st.chests?.[st.dumpChestId] : null
+          if (dumpEntry?.at && Number.isFinite(dumpEntry.at.x)) {
+            tx = dumpEntry.at.x
+            ty = dumpEntry.at.y
+            tz = dumpEntry.at.z
+          } else if (bot?.entity?.position) {
+            const nearbyCopper = discoverStorageContainers(bot, { radius: 14 }).find(c => c.isCopper)
+            const cp = nearbyCopper?.primaryPos || nearbyCopper?.pos
+            if (cp) {
+              tx = cp.x
+              ty = cp.y
+              tz = cp.z
+            }
+          }
+        } else if (!Number.isFinite(tx) && chestHint === 'supply' && supplyChest) {
           tx = supplyChest.x
           ty = supplyChest.y
           tz = supplyChest.z
@@ -487,6 +529,8 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           res = await unloadToStorageRoom(agent, {
             memory: brain.memory,
             radius: args.radius ?? 14,
+            category: args.category || null,
+            item: args.item || null,
             signal
           })
         } else if (act === 'sort') {

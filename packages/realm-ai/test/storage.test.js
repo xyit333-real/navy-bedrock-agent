@@ -927,4 +927,48 @@ describe('@bedboo/realm-ai Hybrid Quartermaster storage', () => {
       fs.rmSync(memPath, { force: true })
     }
   })
+
+  it('honors category filter on unloadToStorageRoom and keeps an emergency plank/stick reserve', async () => {
+    const { unloadToStorageRoom } = require('../src/storage')
+    const navigate = require('@bedboo/agent/src/skills/navigate')
+    const origMovements = navigate.movements
+    navigate.movements = () => ({})
+    const memPath = path.join(os.tmpdir(), `realm-ai-unload-cat-${Date.now()}.json`)
+    try {
+      const mem = new MemoryStore(memPath)
+      const chestContents = {
+        '1,64,0': { capacity: 27, stacks: [] },
+        '-1,64,0': { capacity: 27, stacks: [] }
+      }
+      const harness = makeRoomHarness({
+        blocks: {
+          '1,64,0': { name: 'chest' },
+          '1,65,0': { name: 'oak_wall_sign', signText: 'Stone' },
+          '-1,64,0': { name: 'chest' },
+          '-1,65,0': { name: 'oak_wall_sign', signText: 'Wood' }
+        },
+        chestContents,
+        botInventory: [
+          { type: ITEM_IDS.oak_log, name: 'oak_log', metadata: 0, count: 32 },
+          { type: ITEM_IDS.spruce_planks, name: 'spruce_planks', metadata: 0, count: 12 },
+          { type: ITEM_IDS.cobblestone, name: 'cobblestone', metadata: 0, count: 48 }
+        ]
+      })
+
+      const res = await unloadToStorageRoom(harness.agent, { memory: mem, radius: 6, category: 'wood' })
+      assert.strictEqual(res.ok, true)
+      assert.strictEqual(res.deposited.oak_log, 32, 'should unload oak_log into Wood chest')
+      assert.strictEqual(res.deposited.spruce_planks, 4, 'should unload excess planks while keeping 8 emergency planks')
+      assert.strictEqual(res.deposited.cobblestone, undefined, 'must NOT unload cobblestone when category="wood"')
+      assert.strictEqual(chestContents['1,64,0'].stacks.length, 0, 'Stone chest must remain untouched on wood-only unload')
+      assert.ok(chestContents['-1,64,0'].stacks.some(s => s.name === 'oak_log' && s.count === 32))
+      const leftPlanks = harness.bot.inventory.items().find(i => i.name === 'spruce_planks')
+      assert.strictEqual(leftPlanks?.count, 8, 'must retain 8 emergency planks')
+      const leftCobble = harness.bot.inventory.items().find(i => i.name === 'cobblestone')
+      assert.strictEqual(leftCobble?.count, 48, 'cobblestone must stay in inventory')
+    } finally {
+      navigate.movements = origMovements
+      fs.rmSync(memPath, { force: true })
+    }
+  })
 })

@@ -42,6 +42,8 @@ module.exports = {
   isVeryDark: lighting.isVeryDark,
   maybeAutoPlaceTorch: lighting.maybeAutoPlaceTorch,
   placeTorches: lighting.placeTorches,
+  countSupplyItems: supplies.countSupplyItems,
+  getMissingSupplies: supplies.getMissingSupplies,
   ensureTaskSupplies: supplies.ensureTaskSupplies,
   terraformArea: mining.terraformArea,
   tendAnimals: farming.tendAnimals,

@@ -1549,4 +1549,139 @@ describe('@bedboo/realm-ai skills & containers', () => {
       survive.underOpenSky = origUnderOpenSky
     }
   })
+
+  it('checks live nearby chests, falls back to self-crafting when no chests exist, and runs 10-minute supply check-ins', async () => {
+    const { Vec3 } = require('vec3')
+    const { ensureTaskSupplies, getMissingSupplies } = require('../src/skills')
+    const { QuirkMonitor } = require('../src/quirks')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const origMovements = navigateMod.movements
+    const origGoto = navigateMod.goto
+    navigateMod.movements = () => ({})
+    navigateMod.goto = async () => ({ reached: true })
+
+    try {
+      // 1. Live unindexed nearby chest provides pickaxe, torches, food, and planks
+      const chestPos = new Vec3(1662, 74, 1785)
+      const chestStacks = [
+        { type: 257, name: 'iron_pickaxe', metadata: 0, count: 1 },
+        { type: 50, name: 'torch', metadata: 0, count: 24 },
+        { type: 364, name: 'cooked_beef', metadata: 0, count: 10 },
+        { type: 5, name: 'oak_planks', metadata: 0, count: 16 }
+      ]
+      const botInv = []
+      const liveBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(1660.5, 74, 1785.5) },
+        loadPlugin: () => {},
+        pathfinder: { setGoal: () => {}, setMovements: () => {} },
+        registry: { blocksByName: { chest: { id: 54 } } },
+        findBlocks: ({ matching }) => (Array.isArray(matching) && matching.includes(54) ? [chestPos] : []),
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if (f.equals(chestPos)) return { name: 'chest', position: f, boundingBox: 'block', getProperties: () => ({}) }
+          return { name: 'air', position: f, boundingBox: 'empty' }
+        },
+        inventory: { items: () => botInv, slots: [], emptySlotCount: () => 36 - botInv.length },
+        openContainer: async () => ({
+          slots: new Array(27).fill(null),
+          inventoryStart: 27,
+          containerItems: () => chestStacks.filter(s => s.count > 0),
+          withdraw: async (type, _meta, count) => {
+            const src = chestStacks.find(s => s.type === type && s.count > 0)
+            if (!src) throw new Error('missing')
+            const take = Math.min(count, src.count)
+            src.count -= take
+            const dst = botInv.find(i => i.type === type)
+            if (dst) dst.count += take
+            else botInv.push({ type: src.type, name: src.name, metadata: 0, count: take })
+          },
+          close: () => {}
+        })
+      }
+      const resChest = await ensureTaskSupplies({ bot: liveBot }, {
+        needTools: ['pickaxe'],
+        minPickaxes: 1,
+        needTorches: 16,
+        needFood: 6,
+        needWood: 8,
+        // Deep underground supply chest 133 blocks below must be ignored
+        supplyChest: { x: 1527, y: -59, z: 1779, dimension: 'overworld' }
+      })
+      assert.strictEqual(resChest.ok, true)
+      assert.ok(botInv.some(i => i.name === 'iron_pickaxe' && i.count === 1), 'should pull iron_pickaxe from live nearby chest')
+      assert.strictEqual(botInv.find(i => i.name === 'torch')?.count, 16)
+      assert.strictEqual(botInv.find(i => i.name === 'cooked_beef')?.count, 6)
+      assert.strictEqual(botInv.find(i => i.name === 'oak_planks')?.count, 8)
+      assert.strictEqual(resChest.readiness.missingAny, false)
+
+      // 2. When NO chests are nearby, falls back to self-crafting pickaxe & gathering logs/torches
+      const craftInv = [{ type: 263, name: 'coal', metadata: 0, count: 4 }]
+      const runCalls = []
+      const wildBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(200, 70, 200) },
+        registry: { blocksByName: { chest: { id: 54 } } },
+        findBlocks: () => [],
+        blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+        inventory: { items: () => craftInv, slots: [], emptySlotCount: () => 36 - craftInv.length }
+      }
+      const wildAgent = {
+        bot: wildBot,
+        run: async (skillName, args) => {
+          runCalls.push({ skillName, args })
+          if (skillName === 'obtain' && args.item === 'stone_pickaxe') {
+            craftInv.push({ type: 274, name: 'stone_pickaxe', metadata: 0, count: 1 })
+          } else if (skillName === 'gather' && args.item === 'log') {
+            craftInv.push({ type: 17, name: 'oak_log', metadata: 0, count: 2 })
+          } else if (skillName === 'obtain' && args.item === 'torch') {
+            craftInv.push({ type: 50, name: 'torch', metadata: 0, count: 16 })
+          }
+          return { ok: true }
+        }
+      }
+      const resWild = await ensureTaskSupplies(wildAgent, {
+        needTools: ['pickaxe'],
+        minPickaxes: 1,
+        needTorches: 16,
+        needWood: 8
+      })
+      assert.strictEqual(resWild.ok, true)
+      assert.ok(runCalls.some(c => c.skillName === 'obtain' && c.args.item === 'stone_pickaxe'), 'must self-craft pickaxe when no chests nearby')
+      assert.ok(runCalls.some(c => c.skillName === 'gather' && c.args.item === 'log'), 'must gather logs when no wood in chests')
+      assert.ok(runCalls.some(c => c.skillName === 'obtain' && c.args.item === 'torch'), 'must craft torches from coal + wood')
+
+      // 3. Automated 10-minute supply status check-in via QuirkMonitor
+      const alertLines = []
+      const alertBot = {
+        username: 'NavyBench6484',
+        players: { vinifishy: { username: 'vinifishy' }, NavyBench6484: { username: 'NavyBench6484' } },
+        inventory: { items: () => [{ name: 'cooked_beef', count: 2 }, { name: 'oak_planks', count: 8 }] }
+      }
+      assert.deepStrictEqual(getMissingSupplies(alertBot).outOf, ['pickaxes', 'torches'])
+      assert.deepStrictEqual(getMissingSupplies(alertBot).lowOn, ['food'])
+
+      const qm = new QuirkMonitor({
+        brain: { soak: null, saySafe: (m) => alertLines.push(m) },
+        supplyAlertIntervalMs: 600000,
+        log: () => {}
+      })
+      const t0 = 1_000_000
+      qm._startedAt = t0
+      // Within 90s join grace -> silent
+      assert.strictEqual(qm.checkSupplyStatus(alertBot, t0 + 30000), null)
+      // Past 90s grace -> announces once
+      const firstMsg = qm.checkSupplyStatus(alertBot, t0 + 100000)
+      assert.ok(firstMsg && /out of pickaxes and torches/i.test(firstMsg) && /low on food/i.test(firstMsg), `unexpected message: ${firstMsg}`)
+      assert.strictEqual(alertLines.length, 1)
+      // 5 minutes later -> throttled
+      assert.strictEqual(qm.checkSupplyStatus(alertBot, t0 + 100000 + 300000), null)
+      // 10 minutes later -> announces again
+      assert.ok(qm.checkSupplyStatus(alertBot, t0 + 100000 + 600000))
+      assert.strictEqual(alertLines.length, 2)
+    } finally {
+      navigateMod.movements = origMovements
+      navigateMod.goto = origGoto
+    }
+  })
 })

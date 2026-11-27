@@ -18,6 +18,7 @@ const {
   containerAction,
   maybeAutoPlaceTorch,
   tidyInventory,
+  ensureTaskSupplies,
   stripMine
 } = require('./skills')
 const { hasCarriedBed } = require('./skills/common')
@@ -647,7 +648,11 @@ class RealmBrain {
     }
     this.locator = new PlayerLocator({ memory: this.memory, log: this.log })
     this.locator.attach(bot)
-    this.quirks = new QuirkMonitor({ brain: this, log: this.log })
+    this.quirks = new QuirkMonitor({
+      brain: this,
+      supplyAlertIntervalMs: this.config.supplyAlertIntervalMs ?? 600000,
+      log: this.log
+    })
     this.quirks.start()
     this._joinGreeted = false
     if (this.config.idleTestMode || this.config.idleTestBattery) {
@@ -1402,6 +1407,17 @@ class RealmBrain {
           let res = null
           if (order.mode === 'strip_mine' && order.ore) {
             const supplyChest = !this.soak ? this.getMineSupplyChest() : null
+            await ensureTaskSupplies(this.agent, {
+              needTools: ['pickaxe'],
+              minPickaxes: 2,
+              needTorches: 16,
+              needFood: 6,
+              needWood: 8,
+              memory: this.memory,
+              homeChest: this.getHomeChest(),
+              supplyChest,
+              signal
+            }).catch(() => null)
             res = await stripMine(this.agent, {
               ore: order.ore,
               count: Math.min(order.item === 'any' ? 32 : 16, remaining),

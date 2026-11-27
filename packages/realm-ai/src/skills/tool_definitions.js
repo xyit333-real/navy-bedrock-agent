@@ -252,7 +252,7 @@ const TOOL_DEFINITIONS = [
       properties: {
         action: { type: 'string', description: '"inspect", "withdraw", or "deposit"' },
         item: { type: 'string', description: 'Item name, "essentials", "mining_kit", "food", "mined_valuables", category, "all", or "surplus"' },
-        chest: { type: 'string', description: 'Optional target preset: "supply", "home", or "nearest"' },
+        chest: { type: 'string', description: 'Optional target preset: "supply", "home", "dump", "copper", or "nearest"' },
         count: { type: 'integer', description: 'Optional max count' },
         x: { type: 'number', description: 'Optional chest X' },
         y: { type: 'number', description: 'Optional chest Y' },
@@ -314,8 +314,8 @@ const TOOL_DEFINITIONS = [
       type: 'object',
       properties: {
         action: { type: 'string', description: '"unload", "sort", "file_dump", "scan", "find", "fetch", "set_dump", "set_category", or "label_signs"' },
-        item: { type: 'string', description: 'Item query for find/fetch/set_category' },
-        category: { type: 'string', description: 'tools, ores, stone, wood, food, redstone, mobs, potions, nether_end, decor, misc' },
+        item: { type: 'string', description: 'Item query for find/fetch/set_category, or optional filter for unload (e.g. "log")' },
+        category: { type: 'string', description: 'Category for find/set_category/unload filter: tools, ores, stone, wood, food, redstone, mobs, potions, nether_end, decor, misc' },
         count: { type: 'integer', description: 'Fetch count (default 1; 0 for stack)' },
         deliverTo: { type: 'string', description: 'Optional player to deliver fetched items to' },
         radius: { type: 'integer', description: 'Room radius (default 12)' },

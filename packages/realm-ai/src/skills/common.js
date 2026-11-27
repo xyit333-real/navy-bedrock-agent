@@ -50,6 +50,54 @@ const MINED_VALUABLE_ITEMS = new Set([
   'quartz', 'gold_nugget', 'ancient_debris', 'amethyst_shard'
 ])
 
+const READY_FOOD_ITEMS = [
+  'cooked_beef', 'cooked_porkchop', 'golden_carrot', 'cooked_mutton',
+  'cooked_chicken', 'cooked_salmon', 'cooked_cod', 'cooked_rabbit',
+  'bread', 'baked_potato', 'pumpkin_pie', 'apple', 'carrot', 'sweet_berries'
+]
+const READY_FOOD_SET = new Set(READY_FOOD_ITEMS)
+const TORCH_RE = /^(?:torch|soul_torch|copper_torch)$/
+
+function countSupplyItems (bot) {
+  const items = (bot?.inventory?.items?.() || []).filter(it => it && it.count > 0)
+  let pickaxes = 0
+  let torches = 0
+  let food = 0
+  let wood = 0
+  for (const it of items) {
+    const n = String(it.name || '')
+    const c = it.count || 1
+    if (n.endsWith('_pickaxe')) pickaxes += c
+    else if (TORCH_RE.test(n)) torches += c
+    else if (READY_FOOD_SET.has(n) || n.startsWith('cooked_')) food += c
+    else if (n.endsWith('_planks')) wood += c
+    else if (isLogItemName(n)) wood += c * 4
+    else if (n === 'stick') wood += c
+  }
+  return { pickaxes, torches, food, wood }
+}
+
+function getMissingSupplies (bot, { minPickaxes = 1, minTorches = 8, minFood = 4, minWood = 4 } = {}) {
+  const counts = countSupplyItems(bot)
+  const outOf = []
+  const lowOn = []
+  const check = (key, label, min) => {
+    if (min <= 0) return
+    if (counts[key] <= 0) outOf.push(label)
+    else if (counts[key] < min) lowOn.push(label)
+  }
+  check('pickaxes', 'pickaxes', minPickaxes)
+  check('torches', 'torches', minTorches)
+  check('food', 'food', minFood)
+  check('wood', 'wood', minWood)
+  return {
+    counts,
+    outOf,
+    lowOn,
+    missingAny: outOf.length > 0 || lowOn.length > 0
+  }
+}
+
 function sleep (ms, signal) {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve()
@@ -193,6 +241,11 @@ module.exports = {
   CONTAINER_BLOCKS,
   SURPLUS_KEEP_RE,
   MINED_VALUABLE_ITEMS,
+  READY_FOOD_ITEMS,
+  READY_FOOD_SET,
+  TORCH_RE,
+  countSupplyItems,
+  getMissingSupplies,
   sleep,
   findPlayer,
   carriedEdibleFoodPoints,
