@@ -246,12 +246,13 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'chest_interact',
-    description: 'Inspect, withdraw ("essentials", "food", "all", or item), or deposit (item, category, "all", "surplus") on nearest/targeted container.',
+    description: 'Inspect, withdraw ("essentials", "mining_kit", "food", "all", or item), or deposit (item, "mined_valuables", category, "all", "surplus") on nearest, supply, home, or targeted container.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', description: '"inspect", "withdraw", or "deposit"' },
-        item: { type: 'string', description: 'Item name, "essentials", "food", category, "all", or "surplus"' },
+        item: { type: 'string', description: 'Item name, "essentials", "mining_kit", "food", "mined_valuables", category, "all", or "surplus"' },
+        chest: { type: 'string', description: 'Optional target preset: "supply", "home", or "nearest"' },
         count: { type: 'integer', description: 'Optional max count' },
         x: { type: 'number', description: 'Optional chest X' },
         y: { type: 'number', description: 'Optional chest Y' },
@@ -341,40 +342,39 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'strip_mine',
-    description: 'Descend to optimal Y (coal/copper:48, iron:16, lapis:0, gold:-16, redstone/diamond:-58, emerald:96, quartz:64, debris:15) and strip mine.',
+    description: 'Descend to optimal Y (any: current/entrance Y, coal/copper:48, iron:16, lapis:0, gold:-16, redstone/diamond:-58, emerald:96, quartz:64, debris:15), restock from supply chest, and auto-deposit mined ores/gems every 16 items.',
     parameters: {
       type: 'object',
       properties: {
-        ore: { type: 'string', description: 'coal, copper, iron, lapis, gold, redstone, diamond, emerald, quartz, nether_gold, ancient_debris' },
-        count: { type: 'integer', description: 'Target ore count (default 8)' },
+        ore: { type: 'string', description: 'any (all ores & gems), coal, copper, iron, lapis, gold, redstone, diamond, emerald, quartz, nether_gold, ancient_debris' },
+        count: { type: 'integer', description: 'Target ore/gem count (default 16)' },
         maxLength: { type: 'integer', description: 'Max tunnel length (default 48)' },
         direction: { type: 'string', description: 'forward, north, south, east, or west' },
         targetY: { type: 'integer', description: 'Optional override Y-level' }
-      },
-      required: ['ore']
+      }
     }
   },
   {
     name: 'work_order',
-    description: 'Start, check, or cancel a persistent multi-trip resource quota with chest deposits.',
+    description: 'Start, check, or cancel a persistent multi-trip resource quota with supply-chest restock & ore/gem deposits.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', description: '"start", "status", or "cancel"' },
-        item: { type: 'string', description: 'Resource/ore for start (iron, diamond, coal, copper, gold, redstone, lapis, log)' },
-        targetCount: { type: 'integer', description: 'Total quota (default 64)' },
-        depositSurplus: { type: 'boolean', description: 'Deposit surplus between trips (default true)' }
+        item: { type: 'string', description: 'Resource/ore for start ("any" for general strip mining, iron, diamond, coal, copper, gold, redstone, lapis, log)' },
+        targetCount: { type: 'integer', description: 'Total quota (default 64, or 128 for any)' },
+        depositSurplus: { type: 'boolean', description: 'Deposit mined ores/surplus between trips (default true)' }
       },
       required: ['action']
     }
   },
   {
     name: 'manage_zones',
-    description: 'Manage mine entrance and persistent no-dig protected zones.',
+    description: 'Manage mine entrance, strip-mine supply chest, and persistent no-dig protected zones.',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', description: '"add_zone", "remove_zone", "list", "set_mine_entrance", or "clear_mine_entrance"' },
+        action: { type: 'string', description: '"add_zone", "remove_zone", "list", "set_mine_entrance", "clear_mine_entrance", "set_supply_chest", or "clear_supply_chest"' },
         name: { type: 'string', description: 'Zone name for add_zone/remove_zone' },
         radius: { type: 'integer', description: 'Radius in blocks (4-128, default 24)' },
         x: { type: 'number', description: 'Optional center/entrance X' },

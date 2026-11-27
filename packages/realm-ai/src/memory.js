@@ -52,6 +52,7 @@ class MemoryStore {
       playerLocations: {},
       lastBed: null,
       mineEntrance: null,
+      mineSupplyChest: null,
       protectedZones: [],
       storage: cloneStorage(DEFAULT_STORAGE)
     }
@@ -100,6 +101,7 @@ class MemoryStore {
         playerLocations: { ...(parsed.playerLocations || {}) },
         lastBed: parsed.lastBed && Number.isFinite(parsed.lastBed.x) ? { ...parsed.lastBed } : null,
         mineEntrance: parsed.mineEntrance && Number.isFinite(parsed.mineEntrance.x) ? { ...parsed.mineEntrance } : null,
+        mineSupplyChest: parsed.mineSupplyChest && Number.isFinite(parsed.mineSupplyChest.x) ? { ...parsed.mineSupplyChest } : null,
         protectedZones: Array.isArray(parsed.protectedZones)
           ? parsed.protectedZones.filter(z => z && z.name && z.min && z.max).map(z => ({ ...z, min: { ...z.min }, max: { ...z.max }, ...(z.center ? { center: { ...z.center } } : {}) }))
           : [],
@@ -247,6 +249,30 @@ class MemoryStore {
 
   getMineEntrance () {
     return this.data.mineEntrance ? { ...this.data.mineEntrance } : null
+  }
+
+  setMineSupplyChest (pos) {
+    if (!pos) {
+      this.data.mineSupplyChest = null
+      this.save()
+      return null
+    }
+    const { x, y, z, dimension = 'overworld', label = 'Navy Supply Chest' } = pos
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null
+    this.data.mineSupplyChest = {
+      x: Math.round(x),
+      y: Math.round(y),
+      z: Math.round(z),
+      dimension: dimension || 'overworld',
+      label: String(label || 'Navy Supply Chest').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Navy Supply Chest',
+      updatedAt: Date.now()
+    }
+    this.save()
+    return { ...this.data.mineSupplyChest }
+  }
+
+  getMineSupplyChest () {
+    return this.data.mineSupplyChest ? { ...this.data.mineSupplyChest } : null
   }
 
   addProtectedZone ({ name = 'base', center = null, radius = 24, min = null, max = null, dimension = 'overworld' } = {}) {
@@ -445,6 +471,7 @@ class MemoryStore {
       notes: { ...this.data.notes },
       rules: this.getRules(),
       mineEntrance: this.getMineEntrance(),
+      mineSupplyChest: this.getMineSupplyChest(),
       protectedZones: this.getProtectedZones().map(z => ({
         name: z.name,
         ...(z.center ? { center: z.center } : {}),

@@ -10,6 +10,7 @@ const { parseSignLabel, itemMatchesChestRule } = require('../item_catalog')
 const {
   CONTAINER_BLOCKS,
   TOOL_TIER_ORDER,
+  MINED_VALUABLE_ITEMS,
   toolTierRank,
   sleep,
   createFarmMovements,
@@ -223,7 +224,7 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
         }
       }
 
-      if (targetName && ['essentials', 'essential', 'basic', 'basics', 'kit', 'gear', 'tools', 'supplies'].includes(targetName)) {
+      if (targetName && ['essentials', 'essential', 'basic', 'basics', 'kit', 'gear', 'tools', 'supplies', 'mining_kit'].includes(targetName)) {
         const carriedCounts = inventory.counts(bot)
         const slots = bot.inventory?.slots || []
         const wornArmor = [5, 6, 7, 8].map(idx => slots[idx]).filter(Boolean)
@@ -255,11 +256,36 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
           const sh = contents.find(it => it?.name === 'shield')
           if (sh) desiredList.push({ stack: sh, want: 1 })
         }
+        if (targetName === 'mining_kit') {
+          const isHighPick = (n) => /^(?:iron|diamond|netherite)_pickaxe$/.test(n || '')
+          let highPickCount = Object.entries(carriedCounts)
+            .filter(([k]) => isHighPick(k))
+            .reduce((s, [, v]) => s + v, 0) +
+            desiredList.filter(d => isHighPick(d.stack?.name)).reduce((s, d) => s + d.want, 0)
+          if (highPickCount < 2) {
+            const extraPicks = contents
+              .filter(it => it && isHighPick(it.name))
+              .sort((a, b) => toolTierRank(a.name) - toolTierRank(b.name))
+            for (const st of extraPicks) {
+              if (highPickCount >= 2) break
+              const alreadyQueued = desiredList.filter(d => d.stack === st).reduce((s, d) => s + d.want, 0)
+              const avail = (st.count || 1) - alreadyQueued
+              if (avail <= 0) continue
+              const take = Math.min(avail, 2 - highPickCount)
+              for (let k = 0; k < take; k++) {
+                desiredList.push({ stack: st, want: 1 })
+              }
+              highPickCount += take
+            }
+          }
+        }
         const supplyQuotas = [
-          { re: /^torch$/, max: 32 },
+          { re: /^torch$/, max: targetName === 'mining_kit' ? 64 : 32 },
           { re: /^(?:cooked_.*|bread|baked_potato|golden_carrot|apple)$/, max: 16 },
           { re: /^(?:coal|charcoal)$/, max: 16 },
           { re: /^(?!stripped_).*_log$/, max: 16 },
+          { re: /_planks$/, max: 32 },
+          { re: /^stick$/, max: 16 },
           { re: /^crafting_table$/, max: 1 },
           { re: /^furnace$/, max: 1 },
           { re: /^(?:dirt|cobblestone)$/, max: 64 }
@@ -338,7 +364,11 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
       const keepRegex = /(?:pickaxe|sword|axe|shovel|hoe|helmet|chestplate|leggings|boots|shield|bow|arrow|torch|bread|apple|bed)$|^cooked_/
       const allCarried = bot.inventory.items().filter(Boolean)
       let depositPlan = []
-      if (targetName) {
+      if (targetName === 'mined_valuables' || targetName === 'mined_ores' || targetName === 'ores_and_gems') {
+        depositPlan = allCarried
+          .filter(it => MINED_VALUABLE_ITEMS.has(it.name))
+          .map(st => ({ stack: st, maxPut: st.count }))
+      } else if (targetName) {
         let matches = allCarried.filter(it => it.name.toLowerCase() === targetName)
         if (!matches.length) {
           const cleanedTerm = targetName.replace(/[_-]+/g, ' ').replace(/\b(?:materials?|items?|stuff)\b/g, '').trim()

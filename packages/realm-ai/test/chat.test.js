@@ -814,13 +814,13 @@ describe('@bedboo/realm-ai chat, config & LLM', () => {
     const brainBarrel = require('../src/brain')
     for (const key of [
       'TOOL_DEFINITIONS', 'CONTINUOUS_TOOLS', 'LOG_ITEMS', 'isLogItemName', 'TOOL_TIER_ORDER',
-      'SCAFFOLD_BLOCKS', 'CONTAINER_BLOCKS', 'SURPLUS_KEEP_RE', 'sleep', 'hasCarriedBed',
+      'SCAFFOLD_BLOCKS', 'CONTAINER_BLOCKS', 'SURPLUS_KEEP_RE', 'MINED_VALUABLE_ITEMS', 'sleep', 'hasCarriedBed',
       'BREED_FOODS', 'findPlayer', 'carriedEdibleFoodPoints', 'findThreatNearEscort',
       'claimNearbyBed', 'runAgentSkill', 'createWalkMovements', 'walkToPosition', 'followPlayer',
       'guardArea', 'goToPlayer', 'dropItems', 'farmCrops', 'compostItems', 'containerAction',
       'isBoatEntity', 'boatAction', 'hasNearbyLight', 'underOpenSkyIgnoringTrees', 'isVeryDark',
       'maybeAutoPlaceTorch', 'placeTorches', 'ensureTaskSupplies', 'terraformArea', 'tendAnimals',
-      'tidyInventory', 'ORE_STRIP_SPECS', 'resolveOreStripSpec', 'maintainStripMineKit',
+      'tidyInventory', 'ORE_STRIP_SPECS', 'ALL_ORE_BLOCKS', 'resolveOreStripSpec', 'maintainStripMineKit',
       'stripMine', 'isMatureCrop'
     ]) {
       assert.ok(skillsBarrel[key] !== undefined, `missing skills export: ${key}`)
@@ -832,6 +832,94 @@ describe('@bedboo/realm-ai chat, config & LLM', () => {
       'nextSurvivalStep', 'findOpportunisticBedCraft', 'countOrderItem'
     ]) {
       assert.ok(brainBarrel[key] !== undefined, `missing brain export: ${key}`)
+    }
+  })
+
+  it('parses mining supply chest, restock, and go-mining commands and triggers say-only action fallback', async () => {
+    const { Vec3 } = require('vec3')
+
+    assert.deepStrictEqual(
+      parseFallbackCommand('chest labeled navy supply chest is yours for operations', 'vinifishy'),
+      { name: 'manage_zones', args: { action: 'set_supply_chest' } }
+    )
+    assert.deepStrictEqual(
+      parseFallbackCommand('restrock from navy supply chest', 'vinifishy'),
+      { name: 'chest_interact', args: { action: 'withdraw', item: 'essentials', chest: 'supply' } }
+    )
+    assert.deepStrictEqual(
+      parseFallbackCommand('go mining', 'vinifishy'),
+      { name: 'work_order', args: { action: 'start', item: 'any', targetCount: 128, depositSurplus: true } }
+    )
+    assert.deepStrictEqual(
+      parseFallbackCommand('this zone down here is the strip mine area for his mining operations', 'vinifishy'),
+      { name: 'manage_zones', args: { action: 'set_mine_entrance' } }
+    )
+
+    const chestPos = new Vec3(1527, -59, 1779)
+    const signPos = new Vec3(1528, -59, 1779)
+    const bot = Object.assign(new EventEmitter(), {
+      username: 'NavyBench6484',
+      health: 20,
+      food: 20,
+      game: { dimension: 'overworld' },
+      time: { timeOfDay: 1000 },
+      entity: { position: new Vec3(1530, -59, 1779) },
+      entities: {},
+      players: {},
+      inventory: { items: () => [], slots: [], emptySlotCount: () => 36 },
+      registry: { blocksByName: { chest: { id: 54 } } },
+      findBlocks: ({ matching }) => (matching.includes(54) ? [chestPos] : []),
+      blockAt: (p) => {
+        const f = new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+        if (f.equals(chestPos)) return { name: 'chest', position: f, boundingBox: 'block', getProperties: () => ({}) }
+        if (f.equals(signPos)) return { name: 'oak_wall_sign', position: f, boundingBox: 'empty', getSignText: () => ['Navy Supply\nChest', ''], getProperties: () => ({ facing: 5 }) }
+        return { name: 'air', position: f, boundingBox: 'empty' }
+      },
+      pathfinder: { setGoal: () => {} },
+      clearControlStates: () => {},
+      chat: () => {}
+    })
+
+    const memPath = path.join(os.tmpdir(), `realm-ai-mine-cmd-${Date.now()}.json`)
+    try {
+      const mem = new MemoryStore(memPath)
+      let turn = 0
+      const toolCalls = []
+      const brain = new RealmBrain({
+        agent: { bot, _abortTask: () => {} },
+        llm: {
+          configured: true,
+          complete: async () => {
+            turn++
+            if (turn === 1) {
+              return { text: '', calls: [{ id: 's1', name: 'say', args: { message: 'Affirmative. Acknowledged chest assignment for operations.' } }] }
+            }
+            return { text: '', calls: [{ id: 's2', name: 'say', args: { message: 'Affirmative. Fetching stone from supply chest.' } }] }
+          }
+        },
+        memory: mem,
+        config: { autonomousPlay: false, joinGreeting: false, botTrigger: 'navy', owners: [] },
+        log: () => {}
+      })
+      const origExec = brain.executeTool.bind(brain)
+      brain.executeTool = async (name, args, ctx) => {
+        toolCalls.push({ name, args })
+        if (name === 'chest_interact') return { ok: true, mode: 'essentials' }
+        return origExec(name, args, ctx)
+      }
+      brain.start()
+
+      await brain.executeCommand('vinifishy', 'chest labeled navy supply chest is yours for operations.')
+      assert.deepStrictEqual(
+        { x: mem.getMineSupplyChest()?.x, y: mem.getMineSupplyChest()?.y, z: mem.getMineSupplyChest()?.z },
+        { x: 1527, y: -59, z: 1779 }
+      )
+
+      await brain.executeCommand('vinifishy', 'restrock from navy supply chest')
+      assert.ok(toolCalls.some(c => c.name === 'chest_interact' && c.args.chest === 'supply' && c.args.item === 'essentials'))
+      brain.stop()
+    } finally {
+      fs.rmSync(memPath, { force: true })
     }
   })
 })

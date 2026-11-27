@@ -293,8 +293,8 @@ class QuirkMonitor {
 
     this.checkDoorsAndGates(bot, now)
 
-    // Gently rein in autonomous idle drift if the bot wanders well beyond maxWanderRadius from all players (skip while riding a boat/vehicle or executing a player work_order)
-    if (!bot.vehicle && !this.brain.soak && !this.brain.activeOrder && this.brain.mode === 'idle' && now - this._lastTetherAt > 30000) {
+    // Gently rein in autonomous idle drift if the bot wanders well beyond maxWanderRadius from all players (skip while riding a boat/vehicle, holding position, or executing a player work_order)
+    if (!bot.vehicle && !this.brain.soak && !this.brain.activeOrder && !this.brain._holdPosition && this.brain.mode === 'idle' && now - this._lastTetherAt > 30000) {
       const { stayNearPlayers, maxWanderRadius } = this.brain.getProximitySettings?.() || {}
       if (stayNearPlayers) {
         const nearest = nearestPlayer || this.brain.findNearestPlayer?.()

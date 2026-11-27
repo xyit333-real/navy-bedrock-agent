@@ -964,6 +964,20 @@ async function scanStorageRoom (agent, { memory, radius = 12, signal } = {}) {
     chests: mergedChests
   })
 
+  for (const sc of Object.values(scannedChests)) {
+    const labelText = `${sc.signText || ''} ${sc.label || ''}`
+    if (/navy\s*supply/i.test(labelText) && sc.at) {
+      memory?.setMineSupplyChest?.({
+        x: sc.at.x,
+        y: sc.at.y,
+        z: sc.at.z,
+        dimension,
+        label: String(sc.signText || sc.label || 'Navy Supply Chest').replace(/\s+/g, ' ').trim()
+      })
+      break
+    }
+  }
+
   return {
     ok: true,
     chestsScanned: containers.length,
@@ -1141,6 +1155,20 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
     dumpChestId: finalDumpChestId,
     chests: mergedChests
   })
+
+  for (const sc of Object.values(scannedChests)) {
+    const labelText = `${sc.signText || ''} ${sc.label || ''}`
+    if (/navy\s*supply/i.test(labelText) && sc.at) {
+      memory?.setMineSupplyChest?.({
+        x: sc.at.x,
+        y: sc.at.y,
+        z: sc.at.z,
+        dimension,
+        label: String(sc.signText || sc.label || 'Navy Supply Chest').replace(/\s+/g, ' ').trim()
+      })
+      break
+    }
+  }
 
   return {
     ok: true,

@@ -66,12 +66,14 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       return { ok: true, status: 'stopped', holdPosition: true, pausedAutonomousSeconds: 120 }
     case 'strip_mine':
       return stripMine(agent, {
-        ore: args.ore,
-        count: args.count ?? 8,
+        ore: args.ore || 'any',
+        count: args.count ?? 16,
         maxLength: args.maxLength ?? 48,
         direction: args.direction ?? 'forward',
         targetY: args.targetY,
         mineEntrance: brain.soak ? null : brain.memory?.getMineEntrance?.(),
+        supplyChest: brain.soak ? null : brain.getMineSupplyChest(),
+        depositThreshold: args.depositThreshold ?? 16,
         signal
       })
     case 'work_order': {
@@ -92,19 +94,24 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         }
       }
       if (act === 'start') {
-        const spec = resolveOreStripSpec(args.item)
-        const rawItem = String(args.item || 'iron').trim().toLowerCase().replace(/\s+/g, '_')
+        const rawItem = String(args.item || 'any').trim().toLowerCase().replace(/\s+/g, '_')
+        const isAnyOre = ['any', 'all', 'ores', 'gems', 'mining', 'valuables'].includes(rawItem)
+        const spec = resolveOreStripSpec(isAnyOre ? 'any' : rawItem)
         const item = spec ? spec.item : (['wood', 'logs', 'trees'].includes(rawItem) ? 'log' : rawItem)
-        const targetCount = Math.max(1, Math.min(512, Math.round(Number(args.targetCount) || 64)))
+        const targetCount = Math.max(1, Math.min(512, Math.round(Number(args.targetCount) || (item === 'any' ? 128 : 64))))
         const depositSurplus = args.depositSurplus !== false
         let depositChest = null
         if (depositSurplus) {
+          const supplyChest = spec ? brain.getMineSupplyChest() : null
           const homeChest = brain.getHomeChest()
           const nearby = discoverStorageContainers(bot, { radius: 16 })
-          if (homeChest) {
+          if (supplyChest) {
+            depositChest = { x: supplyChest.x, y: supplyChest.y, z: supplyChest.z }
+          } else if (homeChest) {
             depositChest = { x: homeChest.x, y: homeChest.y, z: homeChest.z }
           } else if (nearby.length) {
-            depositChest = { x: nearby[0].pos.x, y: nearby[0].pos.y, z: nearby[0].pos.z }
+            const np = nearby[0].primaryPos || nearby[0].pos
+            if (np) depositChest = { x: np.x, y: np.y, z: np.z }
           } else if (brain.memory?.getStorage?.()?.roomCenter) {
             const rc = brain.memory.getStorage().roomCenter
             depositChest = { x: Math.round(rc.x), y: Math.round(rc.y), z: Math.round(rc.z) }
@@ -122,6 +129,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           startedAt: Date.now()
         }
         brain._idlePausedUntil = 0
+        brain._lastCommandAt = 0
         return { ok: true, status: 'started', order: brain.activeOrder }
       }
       return { ok: false, error: `Unknown work_order action "${args.action}". Use start, status, or cancel.` }
@@ -328,10 +336,33 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         let tx = args.x
         let ty = args.y
         let tz = args.z
-        if (!Number.isFinite(tx) && bot?.entity?.position) {
+        const chestHint = String(args.chest || '').trim().toLowerCase()
+        const supplyChest = brain.getMineSupplyChest()
+        const homeChest = brain.getHomeChest()
+        if (!Number.isFinite(tx) && chestHint === 'supply' && supplyChest) {
+          tx = supplyChest.x
+          ty = supplyChest.y
+          tz = supplyChest.z
+        } else if (!Number.isFinite(tx) && chestHint === 'home' && homeChest) {
+          tx = homeChest.x
+          ty = homeChest.y
+          tz = homeChest.z
+        } else if (!Number.isFinite(tx) && bot?.entity?.position) {
           const nearby = discoverStorageContainers(bot, { radius: 12 })
-          const homeChest = brain.getHomeChest()
-          if (homeChest && (!nearby.length || args.item === 'essentials' || args.item === 'food' || args.item === 'surplus')) {
+          const nearbySupply = nearby.find(c => /navy\s*supply/i.test(c.sign?.rawText || ''))
+          const curY = bot.entity.position.y
+          const supplyNear = supplyChest && Math.hypot(supplyChest.x - bot.entity.position.x, supplyChest.z - bot.entity.position.z) <= 24 && Math.abs((supplyChest.y ?? curY) - curY) <= 12
+          const wantsKit = ['essentials', 'mining_kit', 'food', 'surplus', 'mined_valuables', 'mined_ores', 'ores_and_gems'].includes(String(args.item || '').toLowerCase())
+          if (nearbySupply) {
+            const sp = nearbySupply.primaryPos || nearbySupply.pos
+            tx = sp.x
+            ty = sp.y
+            tz = sp.z
+          } else if (supplyChest && (supplyNear || (curY <= 32 && ['essentials', 'mining_kit', 'food', 'mined_valuables', 'mined_ores', 'ores_and_gems'].includes(String(args.item || '').toLowerCase())))) {
+            tx = supplyChest.x
+            ty = supplyChest.y
+            tz = supplyChest.z
+          } else if (homeChest && (!nearby.length || wantsKit)) {
             tx = homeChest.x
             ty = homeChest.y
             tz = homeChest.z
@@ -555,11 +586,27 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           })
         }
       }
+      if (args.kind !== 'nickname' && args.kind !== 'rule' && /(?:navy[_\s-]*)?(?:supply|mining)[_\s-]*chest/i.test(combined)) {
+        const coords = extractCoordsFromText(String(args.value || ''))
+        const nearby = bot?.entity?.position ? discoverStorageContainers(bot, { radius: 14 }) : []
+        const labeledSupply = nearby.find(c => /navy\s*supply/i.test(c.sign?.rawText || ''))
+        const refPos = coords || labeledSupply?.primaryPos || labeledSupply?.pos || nearby[0]?.primaryPos || nearby[0]?.pos || brain.getMineSupplyChest()
+        if (refPos) {
+          brain.memory.setMineSupplyChest({
+            x: refPos.x,
+            y: refPos.y ?? (bot?.entity?.position?.y ?? 0),
+            z: refPos.z,
+            dimension: bot?.game?.dimension || 'overworld',
+            label: labeledSupply?.sign?.rawText?.replace(/\s+/g, ' ').trim() || 'Navy Supply Chest'
+          })
+        }
+      }
       return {
         ok: true,
         remembered: { kind: args.kind, key: args.key, value: args.value },
         ...(spawnClaim ? { spawnClaim } : {}),
-        ...(mineEntrance ? { mineEntrance } : {})
+        ...(mineEntrance ? { mineEntrance } : {}),
+        ...(brain.memory.getMineSupplyChest?.() && /(?:supply|mining)[_\s-]*chest/i.test(combined) ? { mineSupplyChest: brain.memory.getMineSupplyChest() } : {})
       }
     }
     case 'manage_zones': {
@@ -590,6 +637,35 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       if (act === 'clear_mine_entrance' || act === 'clear_entrance') {
         brain.memory.setMineEntrance(null)
         return { ok: true, action: 'clear_mine_entrance', mineEntrance: null }
+      }
+      if (act === 'set_supply_chest' || act === 'set_mine_supply_chest') {
+        let target = null
+        let label = args.label || 'Navy Supply Chest'
+        if (Number.isFinite(args.x) && Number.isFinite(args.z)) {
+          target = { x: args.x, y: Number.isFinite(args.y) ? args.y : (bot?.entity?.position?.y ?? 0), z: args.z }
+        } else {
+          const nearby = bot?.entity?.position ? discoverStorageContainers(bot, { radius: 14 }) : []
+          const labeled = nearby.find(c => /navy\s*supply/i.test(c.sign?.rawText || ''))
+          if (labeled) {
+            target = labeled.primaryPos || labeled.pos
+            label = labeled.sign?.rawText?.replace(/\s+/g, ' ').trim() || label
+          } else {
+            const fromMem = brain.getMineSupplyChest()
+            if (fromMem) {
+              target = fromMem
+              label = fromMem.label || label
+            } else if (nearby.length) {
+              target = nearby[0].primaryPos || nearby[0].pos
+            }
+          }
+        }
+        if (!target) return { ok: false, error: 'No nearby supply chest found within 14 blocks.' }
+        const saved = brain.memory.setMineSupplyChest({ x: target.x, y: target.y, z: target.z, dimension: curDim, label })
+        return { ok: Boolean(saved), action: 'set_supply_chest', mineSupplyChest: saved }
+      }
+      if (act === 'clear_supply_chest' || act === 'clear_mine_supply_chest') {
+        brain.memory.setMineSupplyChest(null)
+        return { ok: true, action: 'clear_supply_chest', mineSupplyChest: null }
       }
       if (act === 'add_zone' || act === 'add' || act === 'protect') {
         if (Number.isFinite(args.x1) && Number.isFinite(args.z1) && Number.isFinite(args.x2) && Number.isFinite(args.z2)) {
@@ -628,6 +704,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           ok: true,
           action: 'list',
           mineEntrance: brain.memory.getMineEntrance(),
+          mineSupplyChest: brain.memory.getMineSupplyChest?.() || null,
           protectedZones: brain.memory.getProtectedZones()
         }
       }

@@ -149,7 +149,20 @@ function parseFallbackCommand (text, sender, bot) {
   if (whereMatch) {
     return { name: 'storage_manage', args: { action: 'find', item: whereMatch[1].trim().replace(/\s+/g, '_') } }
   }
-  if (/\b(?:set|make|mark|remember|designate)\b.*\bmine\s*(?:entrance|shaft|portal|spot|opening)\b|\bmine\s+entrance\s+(?:is\s+)?(?:at|here)\b/.test(lower)) {
+  if (/(?:navy\s+)?supply\s*chest.*(?:yours|operations|memory|remember|deposit|mining|\buse\b|save|register)|\b(?:set|mark|remember|register|save|add)\b.*(?:navy\s+)?supply\s*chest/.test(lower)) {
+    return { name: 'manage_zones', args: { action: 'set_supply_chest' } }
+  }
+  if (/\b(?:rest[ro]+ck|resupply|gear\s*up)\b/.test(lower)) {
+    return {
+      name: 'chest_interact',
+      args: {
+        action: 'withdraw',
+        item: 'essentials',
+        ...(/\bsupply\b/.test(lower) ? { chest: 'supply' } : {})
+      }
+    }
+  }
+  if (/\b(?:set|make|mark|remember|designate)\b.*\bmine\s*(?:entrance|shaft|portal|spot|opening)\b|\bmine\s+entrance\s+(?:is\s+)?(?:at|here)\b|(?:this\s+(?:zone|area|spot)|strip\s*mine\s*(?:area|zone|spot))\b.*\b(?:strip\s*mine\s*(?:area|zone)|mining\s*operations)\b/.test(lower)) {
     const c = extractCoordsFromText(text)
     return {
       name: 'manage_zones',
@@ -232,6 +245,9 @@ function parseFallbackCommand (text, sender, bot) {
   if (/\bdig\b.*\btunnel\b|\btunnel\b/.test(lower)) return { name: 'terraform_area', args: { mode: 'tunnel', width: 2, height: 3, length: 8 } }
   if (/\b(?:flatten|terraform|level)\b/.test(lower)) return { name: 'terraform_area', args: { mode: 'flatten', width: 5, length: 5, height: 3 } }
   if (/\b(?:clear|excavate)\b.*\b(?:area|room|space|hill|ground|pad|land)\b/.test(lower)) return { name: 'terraform_area', args: { mode: 'clear', width: 5, length: 5, height: 3 } }
+  if (/\b(?:go|start|begin|resume|do)\s+(?:strip\s*)?mining(?:\s+operations?)?\b|\bstrip\s+mine\s+(?:down\s+here|ores|gems|all|any)\b/.test(lower)) {
+    return { name: 'work_order', args: { action: 'start', item: 'any', targetCount: 128, depositSurplus: true } }
+  }
   const stripMatch = lower.match(/\b(?:strip\s*mine|branch\s*mine)\s+(?:(\d+)\s+)?([a-z0-9_ ]+)/)
   if (stripMatch) {
     const count = stripMatch[1] ? Number(stripMatch[1]) : 8

@@ -1209,4 +1209,239 @@ describe('@bedboo/realm-ai skills & containers', () => {
       require('@bedboo/agent/src/inventory').makeRoom = origMakeRoom
     }
   })
+
+  it('persists mineSupplyChest on scan, restocks planks/sticks/pickaxe/food/torches, and deposits mined ores/gems every 16 items', async () => {
+    const { Vec3 } = require('vec3')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const combatMod = require('@bedboo/agent/src/skills/combat')
+    const digMod = require('@bedboo/agent/src/dig')
+    const { containerAction, stripMine } = require('../src/skills')
+    const { scanStorageRoom } = require('../src/storage')
+
+    const tmpMem = path.join(os.tmpdir(), `realm-ai-supply-${Date.now()}.json`)
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    const origStepTo = navigateMod.stepTo
+    const origNearStr = digMod.nearStructure
+    const origDigBlock = digMod.digBlock
+    const origPickup = digMod.pickupNear
+    const origEquipCombat = combatMod.equipForCombat
+    const origMakeRoom = require('@bedboo/agent/src/inventory').makeRoom
+
+    try {
+      // 1. MemoryStore persists mineSupplyChest and scanStorageRoom auto-registers "Navy Supply\nChest"
+      const mem = new MemoryStore(tmpMem)
+      assert.strictEqual(mem.getMineSupplyChest(), null)
+      const chestPos = new Vec3(1527, -59, 1779)
+      const signPos = new Vec3(1526, -59, 1779)
+      const supplyStacks = [
+        { type: 257, name: 'iron_pickaxe', metadata: 0, count: 4 },
+        { type: 364, name: 'cooked_beef', metadata: 0, count: 16 },
+        { type: 50, name: 'torch', metadata: 0, count: 64 },
+        { type: 5, name: 'cherry_planks', metadata: 0, count: 32 },
+        { type: 280, name: 'stick', metadata: 0, count: 16 }
+      ]
+      let botInv = []
+      const walkedGoals = []
+
+      navigateMod.ensurePathfinder = () => {}
+      navigateMod.movements = () => ({})
+      navigateMod.goto = async (b, goal) => {
+        if (Number.isFinite(goal?.x) && Number.isFinite(goal?.z) && b?.entity) {
+          walkedGoals.push({ x: Math.round(goal.x), y: Math.round(goal.y ?? b.entity.position.y), z: Math.round(goal.z) })
+          b.entity.position = new Vec3(goal.x + 0.5, goal.y ?? b.entity.position.y, goal.z + 0.5)
+        }
+        return { reached: true, ms: 1 }
+      }
+      navigateMod.stepTo = async (b, dest) => {
+        b.entity.position = new Vec3(dest.x + 0.5, dest.y, dest.z + 0.5)
+        return true
+      }
+      combatMod.equipForCombat = async () => {}
+      digMod.nearStructure = () => false
+      digMod.pickupNear = async () => {}
+      require('@bedboo/agent/src/inventory').makeRoom = async () => {}
+
+      const tunnelOreMap = new Map()
+      // Step 1 east at (1528, -59, 1779) right past supply chest: yields 16 raw_iron -> auto-deposits!
+      tunnelOreMap.set('1528,-59,1779', 'iron_ore')
+      tunnelOreMap.set('1529,-59,1779', 'diamond_ore')
+
+      digMod.digBlock = async (_b, blk) => {
+        tunnelOreMap.set(`${blk.position.x},${blk.position.y},${blk.position.z}`, 'air')
+        if (blk.name === 'iron_ore') {
+          const existing = botInv.find(i => i.name === 'raw_iron')
+          if (existing) existing.count += 16
+          else botInv.push({ type: 18, name: 'raw_iron', metadata: 0, count: 16 })
+        } else if (blk.name === 'diamond_ore') {
+          botInv.push({ type: 264, name: 'diamond', metadata: 0, count: 2 })
+        }
+        return true
+      }
+
+      const mineBot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(1540.5, -59, 1779.5), yaw: -Math.PI / 2 },
+        registry: { blocksByName: { chest: { id: 54 }, oak_wall_sign: { id: 68 } }, itemsByName: {} },
+        findBlocks: ({ matching }) => {
+          if (matching.includes(54)) return [chestPos]
+          return []
+        },
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if (f.equals(chestPos)) return { name: 'chest', position: f, boundingBox: 'block', getProperties: () => ({}) }
+          if (f.equals(signPos)) {
+            return {
+              name: 'oak_wall_sign',
+              position: f,
+              boundingBox: 'empty',
+              getSignText: () => ['Navy Supply\nChest', ''],
+              getProperties: () => ({ facing: 4 })
+            }
+          }
+          const k = `${f.x},${f.y},${f.z}`
+          if (tunnelOreMap.has(k)) {
+            const nm = tunnelOreMap.get(k)
+            return { name: nm, position: f, boundingBox: nm === 'air' ? 'empty' : 'block', diggable: nm !== 'air' }
+          }
+          if (f.x === 1527 && f.z === 1779 && f.y === -58) {
+            return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+          }
+          return { name: 'deepslate', position: f, boundingBox: 'block', diggable: true }
+        },
+        canDigBlock: () => true,
+        equip: async () => {},
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => Math.max(0, 36 - botInv.length),
+          items: () => botInv
+        },
+        openContainer: async () => ({
+          slots: new Array(27).fill(null),
+          inventoryStart: 27,
+          containerItems: () => supplyStacks.filter(s => s.count > 0),
+          withdraw: async (type, _meta, count, nbt) => {
+            const src = supplyStacks.find(s => s.type === type)
+            if (src) src.count -= count
+            const existing = botInv.find(i => i.type === type && i.name === (src?.name || ''))
+            if (existing) existing.count += count
+            else botInv.push({ type, name: src?.name, metadata: 0, count, nbt })
+          },
+          deposit: async (type, _meta, count, nbt) => {
+            const idx = botInv.findIndex(i => i.type === type)
+            if (idx < 0) return
+            const item = botInv[idx]
+            const existing = supplyStacks.find(s => s.name === item.name)
+            if (existing) existing.count += count
+            else supplyStacks.push({ type, name: item.name, metadata: 0, count, nbt })
+            item.count -= count
+            if (item.count <= 0) botInv.splice(idx, 1)
+          },
+          close: async () => {}
+        })
+      }
+
+      const scanRes = await scanStorageRoom({ bot: mineBot }, { memory: mem, radius: 16 })
+      assert.strictEqual(scanRes.ok, true)
+      const savedSupply = mem.getMineSupplyChest()
+      assert.deepStrictEqual({ x: savedSupply.x, y: savedSupply.y, z: savedSupply.z }, { x: 1527, y: -59, z: 1779 })
+      assert.strictEqual(new MemoryStore(tmpMem).snapshot().mineSupplyChest.label, 'Navy Supply Chest')
+
+      // 2. containerAction deposit with item='mined_valuables' keeps planks/cobble/pickaxes/food/torches while depositing ores/gems
+      botInv.push(
+        { type: 4, name: 'cobblestone', metadata: 0, count: 20 },
+        { type: 264, name: 'diamond', metadata: 0, count: 3 }
+      )
+      const valDep = await containerAction({ bot: mineBot }, { action: 'deposit', item: 'mined_valuables', x: 1527, y: -59, z: 1779 })
+      assert.strictEqual(valDep.ok, true)
+      assert.deepStrictEqual(valDep.deposited, { diamond: 3 })
+      assert.ok(botInv.some(i => i.name === 'cobblestone' && i.count === 20))
+      botInv = botInv.filter(i => i.name !== 'diamond' && i.name !== 'cobblestone')
+
+      // 3. stripMine({ ore: 'any', supplyChest }) starts with empty inv, restocks iron pickaxe/food/torches/planks,
+      //    mines 16 raw_iron, auto-deposits them to supplyChest, and resumes!
+      mineBot.entity.position = new Vec3(1540.5, -59, 1779.5)
+      const smRes = await stripMine({ bot: mineBot }, {
+        ore: 'any',
+        count: 32,
+        maxLength: 3,
+        direction: 'east',
+        supplyChest: savedSupply,
+        depositThreshold: 16
+      })
+      const { isPreserveOrePickaxe } = require('@bedboo/agent/src/skill')
+      const agentInv = require('@bedboo/agent/src/inventory')
+      assert.strictEqual(smRes.ok, true)
+      assert.ok(smRes.depositTrips >= 1, `expected >= 1 deposit trip, got ${smRes.depositTrips}`)
+      assert.strictEqual(smRes.deposited.raw_iron, 16)
+      const ironPickCount = botInv.filter(i => i.name === 'iron_pickaxe').reduce((s, i) => s + (i.count || 1), 0)
+      assert.strictEqual(ironPickCount, 2, 'expected mining_kit to carry 2 iron_pickaxes from supply chest')
+      assert.strictEqual(isPreserveOrePickaxe(mineBot), false, 'supply-backed stripMine must not downgrade bulk rock to stone_pickaxe')
+      botInv.push({ type: 274, name: 'stone_pickaxe', metadata: 0, count: 1 })
+      assert.strictEqual(agentInv.bestToolFor(mineBot, { name: 'deepslate', material: 'mineable/pickaxe' })?.name, 'iron_pickaxe')
+      assert.ok(botInv.some(i => i.name === 'cherry_planks'), 'expected planks restocked from supply chest')
+      assert.ok(botInv.some(i => i.name === 'torch'), 'expected torches restocked from supply chest')
+      assert.ok(walkedGoals.some(g => g.x === 1527 && g.z === 1779), 'expected walk to Navy supply chest')
+
+      // 4. Already geared bot 35m down at Y=-59 in an empty air tunnel does NOT walk back to supplyChest/mineEntrance
+      //    and branches sideways into fresh solid deepslate instead of aimlessly walking air
+      walkedGoals.length = 0
+      const branchDug = []
+      const airCorridorBot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(1560.5, -59, 1779.5), yaw: -Math.PI / 2 }, // facing east along open air corridor
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => 25,
+          items: () => [
+            { name: 'iron_pickaxe', count: 2 },
+            { name: 'torch', count: 32 },
+            { name: 'cooked_beef', count: 10 },
+            { name: 'cherry_planks', count: 16 }
+          ]
+        },
+        registry: { blocksByName: {}, itemsByName: {} },
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          // East-west corridor at z=1779 is open air for x=1558..1564 (only 4m ahead -> airWalkSteps reaches >=2 before wall, with fresh deepslate on north/south)
+          if (f.z === 1779 && f.x >= 1558 && f.x <= 1564 && (f.y === -59 || f.y === -58)) {
+            return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+          }
+          if (f.y < -59) return { name: 'deepslate', position: f, boundingBox: 'block', diggable: true }
+          return { name: 'deepslate', position: f, boundingBox: 'block', diggable: true }
+        },
+        canDigBlock: () => true,
+        equip: async () => {}
+      }
+      digMod.digBlock = async (_b, blk) => {
+        branchDug.push({ x: blk.position.x, y: blk.position.y, z: blk.position.z })
+        return true
+      }
+      const brRes = await stripMine({ bot: airCorridorBot }, {
+        ore: 'any',
+        count: 16,
+        maxLength: 3,
+        direction: 'forward',
+        mineEntrance: { x: 1530, y: -59, z: 1779, dimension: 'overworld' },
+        supplyChest: { x: 1527, y: -59, z: 1779, dimension: 'overworld' }
+      })
+      assert.strictEqual(brRes.ok, true)
+      assert.strictEqual(walkedGoals.some(g => g.x === 1527 || g.x === 1530), false, `expected no ping-pong back to chest/entrance, got ${JSON.stringify(walkedGoals)}`)
+      assert.ok(branchDug.some(b => b.z !== 1779), `expected side branch into solid deepslate wall, got ${JSON.stringify(branchDug)}`)
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+      navigateMod.stepTo = origStepTo
+      digMod.nearStructure = origNearStr
+      digMod.digBlock = origDigBlock
+      digMod.pickupNear = origPickup
+      combatMod.equipForCombat = origEquipCombat
+      require('@bedboo/agent/src/inventory').makeRoom = origMakeRoom
+      fs.rmSync(tmpMem, { force: true })
+    }
+  })
 })

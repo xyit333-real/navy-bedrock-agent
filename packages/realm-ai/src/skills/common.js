@@ -44,6 +44,12 @@ const CONTAINER_BLOCKS = [
 
 const SURPLUS_KEEP_RE = /(?:pickaxe|sword|axe|shovel|hoe|helmet|chestplate|leggings|boots|shield|bow|arrow|torch|bread|apple|bed|crafting_table)$|^cooked_/
 
+const MINED_VALUABLE_ITEMS = new Set([
+  'coal', 'raw_iron', 'raw_copper', 'raw_gold',
+  'diamond', 'emerald', 'lapis_lazuli', 'redstone',
+  'quartz', 'gold_nugget', 'ancient_debris', 'amethyst_shard'
+])
+
 function sleep (ms, signal) {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve()
@@ -186,6 +192,7 @@ module.exports = {
   SCAFFOLD_BLOCKS,
   CONTAINER_BLOCKS,
   SURPLUS_KEEP_RE,
+  MINED_VALUABLE_ITEMS,
   sleep,
   findPlayer,
   carriedEdibleFoodPoints,

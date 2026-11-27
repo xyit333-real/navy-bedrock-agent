@@ -287,9 +287,37 @@ class RealmBrain {
     for (const key of orderedKeys) {
       const val = String(notes[key] || '')
       if (!/chest/i.test(`${key} ${val}`)) continue
+      if (/supply[_\s-]*chest/i.test(`${key} ${val}`)) continue
       const coords = extractCoordsFromText(val)
       if (coords && Number.isFinite(coords.x) && Number.isFinite(coords.y) && Number.isFinite(coords.z)) {
         return { x: Math.round(coords.x), y: Math.round(coords.y), z: Math.round(coords.z), key }
+      }
+    }
+    return null
+  }
+
+  getMineSupplyChest () {
+    const direct = this.memory?.getMineSupplyChest?.()
+    if (direct && Number.isFinite(direct.x) && Number.isFinite(direct.z)) return direct
+    const st = this.memory?.getStorage?.()
+    for (const c of Object.values(st?.chests || {})) {
+      const labelText = `${c?.signText || ''} ${c?.label || ''}`
+      if (/navy\s*supply/i.test(labelText) && c?.at && Number.isFinite(c.at.x) && Number.isFinite(c.at.z)) {
+        return {
+          x: Math.round(c.at.x),
+          y: Math.round(c.at.y ?? 0),
+          z: Math.round(c.at.z),
+          dimension: c.dimension || 'overworld',
+          label: String(c.signText || c.label || 'Navy Supply Chest').replace(/\s+/g, ' ').trim()
+        }
+      }
+    }
+    const notes = this.memory?.snapshot?.().notes || {}
+    for (const [key, val] of Object.entries(notes)) {
+      if (!/supply[_\s-]*chest/i.test(`${key} ${val}`)) continue
+      const coords = extractCoordsFromText(String(val || ''))
+      if (coords && Number.isFinite(coords.x) && Number.isFinite(coords.y) && Number.isFinite(coords.z)) {
+        return { x: Math.round(coords.x), y: Math.round(coords.y), z: Math.round(coords.z), dimension: 'overworld', label: 'Navy Supply Chest' }
       }
     }
     return null
@@ -331,6 +359,10 @@ class RealmBrain {
           break
         }
       }
+    }
+    if (!this.memory?.getMineSupplyChest?.()) {
+      const found = this.getMineSupplyChest()
+      if (found) this.memory?.setMineSupplyChest?.(found)
     }
   }
 
@@ -1118,13 +1150,13 @@ class RealmBrain {
           if (reply.text && !saidSomething) this.saySafe(reply.text)
           break
         }
-        if (saidSomething && results.length && results.every(r => r.output?.ok !== false && (r.name === 'say' || ONE_SHOT_ACK_TOOLS.has(r.name)))) {
+        if (hadNonSayTool && saidSomething && results.length && results.every(r => r.output?.ok !== false && (r.name === 'say' || ONE_SHOT_ACK_TOOLS.has(r.name)))) {
           break
         }
         if (!hadNonSayTool && saidSomething) {
           if (step === 0) {
             const saidText = reply.calls.filter(c => c.name === 'say').map(c => c.args?.message || '').join(' ')
-            const promisesAction = /\b(?:heading|en route|on my way|going to|coming to|following|guarding|starting|mining|gathering|chopping|farming|sorting|unloading|depositing)\b/i.test(saidText)
+            const promisesAction = /\b(?:heading|en route|on my way|going to|coming to|following|guarding|starting|mining|gathering|chopping|farming|sorting|unloading|depositing|fetching|restocking|withdrawing|registering|saving|recording|acknowledged)\b/i.test(saidText)
             const fb = promisesAction ? parseFallbackCommand(command, username, this.agent.bot) : null
             if (fb && fb.name !== 'say' && fb.name !== 'stop_current_task' && fb.name !== 'resume_autonomous') {
               this.log(`[brain] Say-only action promise detected; executing fallback ${fb.name}(${JSON.stringify(fb.args)})`)
@@ -1225,7 +1257,8 @@ class RealmBrain {
   async runIdleCycle () {
     if (!this._running || !this.config.autonomousPlay) return
     if (this._taskAbort || this._taskPromise) return
-    if (Date.now() - this._lastCommandAt < (this.config.idleDelayMs ?? 8000) || Date.now() < this._idlePausedUntil) {
+    const waitIdle = !this.activeOrder && Date.now() - this._lastCommandAt < (this.config.idleDelayMs ?? 8000)
+    if (waitIdle || Date.now() < this._idlePausedUntil) {
       this.scheduleIdle(2000)
       return
     }
@@ -1280,7 +1313,7 @@ class RealmBrain {
       if (this.activeOrder) {
         const order = this.activeOrder
         const carried = countOrderItem(bot, order.item)
-        const depositItemKey = order.item === 'log' ? 'wood' : order.item
+        const depositItemKey = order.item === 'log' ? 'wood' : (order.item === 'any' ? 'mined_valuables' : order.item)
         const progress = order.totalDeposited + carried
         if (progress >= order.targetCount) {
           if (order.depositChest && carried > 0) {
@@ -1294,7 +1327,7 @@ class RealmBrain {
                 signal
               }).catch(() => null)
               order.totalDeposited += sumOrderDeposited(dep?.deposited, order.item)
-              if (order.depositSurplus) {
+              if (order.depositSurplus && order.item !== 'any') {
                 await containerAction(this.agent, {
                   action: 'deposit',
                   item: 'surplus',
@@ -1330,7 +1363,7 @@ class RealmBrain {
               signal
             }).catch(() => null)
             order.totalDeposited += sumOrderDeposited(dep?.deposited, order.item)
-            if (order.depositSurplus) {
+            if (order.depositSurplus && order.item !== 'any') {
               await containerAction(this.agent, {
                 action: 'deposit',
                 item: 'surplus',
@@ -1349,13 +1382,19 @@ class RealmBrain {
         try {
           let res = null
           if (order.mode === 'strip_mine' && order.ore) {
+            const supplyChest = !this.soak ? this.getMineSupplyChest() : null
             res = await stripMine(this.agent, {
               ore: order.ore,
-              count: Math.min(16, remaining),
+              count: Math.min(order.item === 'any' ? 32 : 16, remaining),
               maxLength: 40,
               mineEntrance: this.soak ? null : this.memory?.getMineEntrance?.(),
+              supplyChest,
+              depositThreshold: 16,
               signal
             })
+            if (res?.deposited) {
+              order.totalDeposited += sumOrderDeposited(res.deposited, order.item)
+            }
             this.recordAction(`order:strip_mine(${order.ore}) -> gained=${res?.gained ?? 0}`)
           } else {
             res = await this.executeTool('gather_blocks', { item: order.item, count: Math.min(16, remaining) }, { signal })

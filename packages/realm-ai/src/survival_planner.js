@@ -2,10 +2,14 @@
 const inventory = require('@bedboo/agent/src/inventory')
 const restSkill = require('@bedboo/agent/src/skills/rest')
 const { isNight } = restSkill
-const { LOG_ITEMS, isLogItemName, hasCarriedBed } = require('./skills/common')
+const { LOG_ITEMS, MINED_VALUABLE_ITEMS, isLogItemName, hasCarriedBed } = require('./skills/common')
 const { underOpenSkyIgnoringTrees } = require('./skills/lighting')
 
 function countOrderItem (bot, item) {
+  if (item === 'any') {
+    const counts = bot?.inventory && typeof bot.inventory.items === 'function' ? inventory.counts(bot) : {}
+    return [...MINED_VALUABLE_ITEMS].reduce((sum, k) => sum + (counts[k] || 0), 0)
+  }
   if (item === 'log') {
     const counts = bot?.inventory && typeof bot.inventory.items === 'function' ? inventory.counts(bot) : {}
     return Object.entries(counts).reduce((sum, [k, v]) => sum + (isLogItemName(k) ? v : 0), 0)
@@ -15,6 +19,9 @@ function countOrderItem (bot, item) {
 
 function sumOrderDeposited (deposited = {}, item) {
   if (!deposited || typeof deposited !== 'object') return 0
+  if (item === 'any') {
+    return Object.entries(deposited).reduce((sum, [k, v]) => sum + (MINED_VALUABLE_ITEMS.has(k) ? (Number(v) || 0) : 0), 0)
+  }
   if (item === 'log') {
     return Object.entries(deposited).reduce((sum, [k, v]) => sum + (isLogItemName(k) ? v : 0), 0)
   }
