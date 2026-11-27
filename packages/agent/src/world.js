@@ -101,10 +101,21 @@ function feet (bot) {
   return bot.entity.position.floored()
 }
 
-/** inside a zone the agent must not dig (its builds: the Agent's `state.protectedZones`, filled by the build skill) */
+/** inside a zone the agent must not dig (its builds: the Agent's `state.protectedZones`, filled by the build skill or memory) */
+function containingProtectedZone (bot, pos) {
+  const zones = (agentOf(bot) || bot?._agent)?.state?.protectedZones ?? []
+  const dim = bot?.game?.dimension || 'overworld'
+  return zones.find((z) =>
+    z && z.min && z.max &&
+    (!z.dimension || z.dimension === dim) &&
+    pos.x >= z.min.x && pos.x <= z.max.x &&
+    pos.y >= z.min.y && pos.y <= z.max.y &&
+    pos.z >= z.min.z && pos.z <= z.max.z
+  ) || null
+}
+
 function isProtected (bot, pos) {
-  const zones = agentOf(bot)?.state?.protectedZones ?? []
-  return zones.some((z) => pos.x >= z.min.x && pos.x <= z.max.x && pos.y >= z.min.y && pos.y <= z.max.y && pos.z >= z.min.z && pos.z <= z.max.z)
+  return Boolean(containingProtectedZone(bot, pos))
 }
 
 /** within 4 blocks of a spot where a task got stuck in the last minutes (the Agent's `state.traps`) */
@@ -177,6 +188,7 @@ module.exports = {
   standable,
   surfaceY,
   feet,
+  containingProtectedZone,
   isProtected,
   inTrap,
   distXZ,

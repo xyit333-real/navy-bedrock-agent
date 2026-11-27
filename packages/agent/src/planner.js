@@ -162,6 +162,35 @@ class Planner {
   }
 
   /**
+   * Estimate cost to obtain `need` of `item` given current `inv`, looking `depth` recipe steps deep so carried
+   * raw materials (e.g. `oak_log` -> `oak_planks` -> `crafting_table` / `stick`, or matching `*_wool` -> `bed`)
+   * beat gathering a different wood/wool variant from scratch.
+   */
+  costWithInv (item, need, inv, depth = 2, seen = null) {
+    const deficit = need - (inv[item] ?? 0)
+    if (deficit <= 0) return 0
+    const base = deficit * this.estimate(item)
+    if (depth <= 0) return base
+    const nextSeen = seen ? new Set(seen) : new Set()
+    nextSeen.add(item)
+    let best = base
+    for (const r of this.recipes(item)) {
+      const times = Math.ceil(deficit / r.result.count)
+      let rc = CRAFT_COST
+      for (const [subIng, subN] of Object.entries(r.ingredients)) {
+        if (nextSeen.has(subIng)) { rc = Infinity; break }
+        rc += this.costWithInv(subIng, subN * times, inv, depth - 1, nextSeen)
+        if (!Number.isFinite(rc)) break
+      }
+      if (r.requiresTable && !this.hasStation('crafting_table', inv)) {
+        rc += (nextSeen.has('crafting_table') ? this.estimate('crafting_table') : this.costWithInv('crafting_table', 1, inv, depth - 1, nextSeen)) + PLACE_COST
+      }
+      if (rc < best) best = rc
+    }
+    return best
+  }
+
+  /**
    * Make `inv[item] >= need`, appending the steps; returns the estimated cost. Items acquired for a parent are
    * reserved (taken out of `inv`) by the parent right after, so a later sibling cannot use them up.
    */
@@ -178,10 +207,12 @@ class Planner {
       let c = CRAFT_COST
       for (const [ing, n] of Object.entries(r.ingredients)) {
         if (ing === item || stack.includes(ing)) { c = Infinity; break }
-        c += more(n * times - (inv[ing] ?? 0), this.estimate(ing))
+        c += this.costWithInv(ing, n * times, inv, 2, new Set([...stack, item]))
         if (!Number.isFinite(c)) break
       }
-      if (r.requiresTable && !this.hasStation('crafting_table', inv)) c += this.estimate('crafting_table') + PLACE_COST
+      if (r.requiresTable && !this.hasStation('crafting_table', inv)) {
+        c += (stack.includes('crafting_table') ? this.estimate('crafting_table') : this.costWithInv('crafting_table', 1, inv, 1, new Set([...stack, item]))) + PLACE_COST
+      }
       if (Number.isFinite(c)) options.push({ cost: c, kind: 'craft', recipe: r, times })
     }
     if (this.recipes(item).length && !options.some((o) => o.kind === 'craft')) why.push('no craftable recipe')

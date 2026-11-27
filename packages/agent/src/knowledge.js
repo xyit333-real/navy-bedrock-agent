@@ -7,6 +7,7 @@
 const data = require('./data')
 const world = require('./world')
 const inventory = require('./inventory')
+const navigate = require('./skills/navigate')
 const { fromMineflayerRecipe } = require('./planner')
 
 const dropIndex = new WeakMap()
@@ -82,7 +83,17 @@ function nearestBlocks (bot, blocks, radius) {
     // drop positions dug since
     return hit.found.filter((p) => blocks.includes(bot.blockAt(p)?.name))
   }
-  const found = world.findBlocks(bot, blocks, { maxDistance: radius, count: 4, filter: (p) => world.safeToDig(bot, p) && !world.inTrap(bot, p) })
+  const dig = require('./dig')
+  const found = world.findBlocks(bot, blocks, {
+    maxDistance: radius,
+    count: 4,
+    filter: (p) => {
+      if (!world.safeToDig(bot, p) || world.inTrap(bot, p)) return false
+      const name = bot.blockAt?.(p)?.name
+      if (name && /_log$|_stem$/.test(name) && !dig.hasTreeLeaves(bot, p)) return false
+      return true
+    }
+  })
   cache.set(key, { at: Date.now(), from: here.clone(), found })
   return found
 }
@@ -105,6 +116,7 @@ function blockCost (bot, pos, hardness) {
 function sourcesFor (bot, item, { failures, maxDistance = 128 } = {}) {
   const groups = new Map()
   for (const s of blocksDropping(bot.registry, item)) {
+    if (navigate.isStructureBlock(s.block)) continue
     const k = `${s.kind}|${s.tools ? s.tools.slice().sort().join(',') : '-'}|${s.yield}`
     if (!groups.has(k)) groups.set(k, { kind: s.kind, blocks: [], tools: s.tools, yield: s.yield, hardness: s.hardness })
     groups.get(k).blocks.push(s.block)
@@ -120,7 +132,7 @@ function sourcesFor (bot, item, { failures, maxDistance = 128 } = {}) {
     if (found.length) cost = Math.min(...found.map((p) => blockCost(bot, p, g.hardness)))
     else if (!natural.length) cost = Infinity
     // out of sight: rare ones (diamonds) and those of particular biomes (acacia in savannas) are far to look for
-    else cost = (natural.every((n) => n.rare) ? 300 : 150) + (natural.every((n) => n.biomes) ? 450 : 0)
+    else cost = (natural.every((n) => n.rare) ? 300 : 150) + (natural.every((n) => n.biomes) ? 450 : 0) - (g.blocks.includes('oak_log') ? 2 : 0)
     const n = failures?.get(`${g.kind}:${item}`) ?? 0
     if (n >= 3) cost = Infinity
     else cost *= 1 + 2 * n

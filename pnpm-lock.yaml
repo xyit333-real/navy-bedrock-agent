@@ -344,6 +344,21 @@ importers:
         specifier: 2.8.0
         version: 2.8.0
 
+  packages/realm-ai:
+    dependencies:
+      '@bedboo/agent':
+        specifier: workspace:*
+        version: link:../agent
+      bedboo:
+        specifier: workspace:*
+        version: link:../bedboo
+      mineflayer-pathfinder:
+        specifier: 2.4.5
+        version: 2.4.5(patch_hash=c957b2fb22a276bfd2629d134aade1a7a5be8ad6eba20e2b730cc6bba1cea4a2)(supports-color@7.2.0)
+      vec3:
+        specifier: 0.1.10
+        version: 0.1.10
+
 packages:
 
   '@azure/msal-common@14.16.1':

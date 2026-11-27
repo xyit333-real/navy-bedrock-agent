@@ -28,17 +28,92 @@ const isProtected = world.isProtected
  * Candidate positions of `blocks`, cheapest first (walking distance, digging down, towering up; logs reachable from
  * the ground first).
  */
+function isExposed (bot, p) {
+  for (const d of [...world.HORIZONTAL, new Vec3(0, 1, 0), new Vec3(0, -1, 0)]) {
+    const b = bot.blockAt(p.plus(d))
+    if (b && world.isPassable(b) && !world.isLiquid(b)) return true
+  }
+  return false
+}
+
+function waterAroundBase (bot, p, baseY) {
+  let wet = 0
+  for (const d of world.HORIZONTAL) {
+    const c0 = bot.blockAt(new Vec3(p.x + d.x, baseY, p.z + d.z))
+    const c1 = bot.blockAt(new Vec3(p.x + d.x, baseY + 1, p.z + d.z))
+    if (world.isWater(c0) || world.isWater(c1)) wet++
+  }
+  return wet
+}
+
+const LEAF_BLOCK_RE = /leaves|_wart_block$/
+
+/**
+ * True when a log/stem belongs to a natural tree (connected trunk/canopy touches leaves and isn't embedded in
+ * player-built structure blocks like planks/stairs/glass/doors).
+ */
+function hasTreeLeaves (bot, pos) {
+  if (!bot?.blockAt || !pos) return false
+  let adjStruct = 0
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        if (!dx && !dy && !dz) continue
+        const nb = bot.blockAt(pos.offset(dx, dy, dz))
+        if (nb && navigate.isStructureBlock(nb.name) && ++adjStruct >= 2) return false
+      }
+    }
+  }
+  let topY = pos.y
+  for (let dy = 1; dy <= 18; dy++) {
+    const b = bot.blockAt(pos.offset(0, dy, 0))
+    if (b && /_log$|_stem$/.test(b.name || '') && !/^stripped_/.test(b.name || '')) {
+      topY = pos.y + dy
+    } else if (b && LEAF_BLOCK_RE.test(b.name || '')) {
+      return true
+    } else if (dy > 2) {
+      break
+    }
+  }
+  const checkYs = new Set([pos.y, pos.y + 1, pos.y + 2, topY - 1, topY, topY + 1, topY + 2])
+  for (const y of checkYs) {
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let dz = -2; dz <= 2; dz++) {
+        if (Math.abs(dx) === 2 && Math.abs(dz) === 2) continue
+        const b = bot.blockAt(new Vec3(pos.x + dx, y, pos.z + dz))
+        if (b && LEAF_BLOCK_RE.test(b.name || '')) return true
+      }
+    }
+  }
+  return false
+}
+
 function candidates (bot, blocks, { maxDistance = 64, exclude = new Set(), point } = {}) {
   const here = point ?? bot.entity.position
-  const usable = (p) => !exclude.has(key(p)) && !isProtected(bot, p) && !world.inTrap(bot, p) && world.safeToDig(bot, p) && !world.lavaAround(bot, p)
+  const usable = (p) => {
+    if (exclude.has(key(p)) || isProtected(bot, p) || world.inTrap(bot, p) || !world.safeToDig(bot, p) || world.lavaAround(bot, p)) return false
+    const name = bot.blockAt?.(p)?.name
+    if (navigate.isStructureBlock(name)) return false
+    if (name && /_log$|_stem$/.test(name) && !hasTreeLeaves(bot, p)) return false
+    return true
+  }
   const found = world.findBlocks(bot, blocks, { maxDistance, count: 48, point: here, filter: usable })
   const out = []
   for (const p of found) {
     const b = bot.blockAt(p)
     let cost = world.distXZ(p, here) + Math.max(0, here.y - p.y) * 1.2 + Math.max(0, p.y - here.y - 3) * 2
-    if (/_log$|_stem$/.test(b?.name ?? '')) {
+    if (!isExposed(bot, p)) cost += 25 // prefer ores exposed in caves / hillsides over buried ones
+    const isLog = /_log$|_stem$/.test(b?.name ?? '')
+    if (isLog) {
       const ground = groundBelow(bot, p)
-      if (ground === null || p.y - ground > 3) cost += 30 // up in the canopy: its drop may stay in the leaves
+      const activeTrunk = world.distXZ(p, here) <= 2.8 && p.y >= Math.floor(here.y) - 1 && p.y <= Math.floor(here.y) + 9
+      if (!activeTrunk && (ground === null || p.y - ground > 6)) cost += 30 // up in the canopy of an unstarted tree
+      if (waterAroundBase(bot, p, ground ?? p.y - 1) >= 3) cost += 90 // surrounded by river/lake water: avoid drowning under trees
+      if (activeTrunk) {
+        cost -= 20 - Math.max(0, p.y - Math.floor(here.y)) * 0.4 // finish every log of the current tree bottom-up before moving on
+      }
+    } else if (waterAroundBase(bot, p, p.y - 1) >= 3) {
+      cost += 60
     }
     out.push({ pos: p, cost })
   }
@@ -48,10 +123,15 @@ function candidates (bot, blocks, { maxDistance = 64, exclude = new Set(), point
 
 /** y of the ground block under a tree trunk (first non-log solid block below), or null */
 function groundBelow (bot, p) {
+  let airGap = 0
   for (let y = p.y - 1; y > p.y - 12; y--) {
     const b = bot.blockAt(new Vec3(p.x, y, p.z))
     if (!b) return null
     if (/_log$|_stem$/.test(b.name)) continue
+    if (world.isPassable(b) && !world.isLiquid(b)) {
+      if (++airGap <= 5) continue
+      return null
+    }
     return world.isSolid(b) ? y : null
   }
   return null
@@ -80,13 +160,26 @@ async function collectBlocks (bot, { item = null, count = 1, blocks, maxDistance
   let dug = 0
   const tried = new Set()
   let failures = 0
+  let structureFails = 0
   let interruptions = 0
   let fruitless = 0 // blocks dug that gave nothing (the drops fell into water / out of reach)
+  const treePillars = []
+  const treeStumps = []
+  const cleanupTreePillars = async () => {
+    while (treePillars.length) {
+      const p = treePillars.pop()
+      const blk = bot.blockAt?.(p)
+      if (!blk || world.isPassable(blk) || world.isLiquid(blk) || navigate.isStructureBlock(blk.name)) continue
+      await navigate.digSafe(bot, blk, signal).catch(() => {})
+      await waitTicks(bot, 2, signal).catch(() => {})
+    }
+  }
   const progressDone = () => item ? inventory.count(bot, item) - startCount >= count : dug >= count
   if (!biomes) {
     const hints = blocks.map((b) => data.NATURAL[b]?.biomes).filter(Boolean)
     if (hints.length === blocks.length) biomes = [...new Set(hints.flat())]
   }
+  try {
   while (!progressDone()) {
     checkAbort(signal)
     if (Date.now() - started > timeout) throw new SkillError(`collecting ${item ?? blocks.join('/')}: timed out after ${timeout} ms (${JSON.stringify(mined)})`, { code: 'TIMEOUT' })
@@ -95,6 +188,10 @@ async function collectBlocks (bot, { item = null, count = 1, blocks, maxDistance
     const tossed = await inventory.makeRoom(bot, { min: 3, target: 5, keep: item })
     if (Object.keys(tossed).length) log(bot, `inventory full: tossed ${JSON.stringify(tossed)}`)
     let list = candidates(bot, blocks, { maxDistance, exclude: tried })
+    if (treePillars.length && (!list.length || world.distXZ(list[0], bot.entity.position) > 2.8)) {
+      await cleanupTreePillars()
+      list = candidates(bot, blocks, { maxDistance, exclude: tried })
+    }
     if (!list.length) {
       if (!exploreDistance) throw new SkillError(`no ${blocks.join('/')} within ${maxDistance} blocks`, { code: 'NOT_FOUND' })
       log(bot, `no ${blocks.join('/')} loaded within ${maxDistance}: exploring${biomes ? ` (towards ${biomes.slice(0, 3).join('/')}…)` : ''}`)
@@ -112,11 +209,20 @@ async function collectBlocks (bot, { item = null, count = 1, blocks, maxDistance
     const name = bot.blockAt(pos)?.name
     const had = item ? inventory.count(bot, item) : 0
     try {
-      if (await mineAt(bot, pos, { signal, item })) {
+      if (await mineAt(bot, pos, { signal, item, treePillars })) {
         mined[name] = (mined[name] ?? 0) + 1
+        if (name && /_log$/.test(name) && !/^stripped_/.test(name)) {
+          const soil = bot.blockAt(pos.offset(0, -1, 0))?.name || ''
+          if (/^(?:dirt|grass_block|podzol|coarse_dirt|mud|moss_block|farmland)$/.test(soil)) {
+            treeStumps.push({ pos: pos.clone(), logName: name })
+          }
+        }
         dug++
         failures = 0
         interruptions = 0
+        if (typeof bot._autoLight === 'function') {
+          await bot._autoLight(signal).catch(() => {})
+        }
         if (item && inventory.count(bot, item) <= had && sureDrop(bot, name, item)) {
           // dug, nothing picked up: three in a row → this spot loses its drops (water under the ore, a ledge):
           // leave it for ten minutes and look elsewhere
@@ -134,18 +240,47 @@ async function collectBlocks (bot, { item = null, count = 1, blocks, maxDistance
     } catch (err) {
       if (isAbort(err) || err.code === 'DIED' || err.code === 'MISSING') throw err
       const safety = agentOf(bot)?.safety
-      if ((safety?.recentlyIntervened?.(3000) ?? (safety?.busy || safety?.recentlyBusy?.(3000))) && interruptions++ < 8) {
+      const lastInt = safety?.interventions?.at?.(-1)
+      const drowned = lastInt?.type === 'drowning' && Date.now() - Date.parse(lastInt.startedAt) < 8000
+      if (!drowned && err.code !== 'UNSAFE' && (safety?.recentlyIntervened?.(3000) ?? (safety?.busy || safety?.recentlyBusy?.(3000))) && interruptions++ < 8) {
         // a fight / flight took the controls mid-way (pathfinder stopped, "Digging aborted"): try the same block again
-        // (a meal is no interruption: auto-eat does not stop the path)
+        // (drowning means the stand spot is underwater: never loop 8x drowning under the same block)
         log(bot, `mining ${name} interrupted (${err.message}); resuming`)
         await safety.idle(signal)
         continue
       }
-      // the same pocket of ore is just as unreachable: skip its neighbours too
-      for (let dx = -2; dx <= 2; dx++) for (let dy = -2; dy <= 2; dy++) for (let dz = -2; dz <= 2; dz++) tried.add(key(pos.offset(dx, dy, dz)))
+      // the same pocket of ore / submerged tree trunk is just as unreachable: skip its neighbours (and full trunk height on drowning)
+      const dySpan = drowned || err.code === 'UNSAFE' ? 6 : 2
+      for (let dx = -2; dx <= 2; dx++) for (let dy = -dySpan; dy <= dySpan; dy++) for (let dz = -2; dz <= 2; dz++) tried.add(key(pos.offset(dx, dy, dz)))
       failures++
       log(bot, `could not mine ${name} at ${navigate.fmt(pos)}: ${err.message}`)
+      if (err.code === 'UNSAFE' && /inside a structure/i.test(err.message) && ++structureFails >= 2) {
+        throw new SkillError(`collecting ${item ?? blocks.join('/')}: ${err.message}`, { code: 'UNSAFE', cause: err })
+      }
       if (failures >= 6) throw new SkillError(`collecting ${item ?? blocks.join('/')}: ${failures} failures in a row, last: ${err.message}`, { code: err.code ?? 'FAILED', cause: err })
+    }
+  }
+  // Finish remaining logs on the same trunk even after hitting count so no floating treetop is left behind
+  if (blocks.some((n) => /_log$|_stem$/.test(n))) {
+    for (let extra = 0; extra < 8; extra++) {
+      checkAbort(signal)
+      const rem = candidates(bot, blocks, { maxDistance: 6, exclude: tried })
+        .filter((p) => world.distXZ(p, bot.entity.position) <= 2.4 && p.y >= Math.floor(bot.entity.position.y) - 1 && p.y <= Math.floor(bot.entity.position.y) + 8)
+      if (!rem.length) break
+      const nextLog = rem[0]
+      const logName = bot.blockAt(nextLog)?.name
+      const ok = await mineAt(bot, nextLog, { signal, item, treePillars }).catch((err) => {
+        if (isAbort(err)) throw err
+        tried.add(key(nextLog))
+        return false
+      })
+      if (ok && logName) mined[logName] = (mined[logName] ?? 0) + 1
+    }
+  }
+  } finally {
+    await cleanupTreePillars().catch(() => {})
+    if (treeStumps.length && !signal?.aborted) {
+      await replantTreeStumps(bot, treeStumps, signal).catch(() => {})
     }
   }
   const after = inventory.counts(bot)
@@ -154,18 +289,68 @@ async function collectBlocks (bot, { item = null, count = 1, blocks, maxDistance
   return { mined, collected, ms: Date.now() - started }
 }
 
+async function replantTreeStumps (bot, stumps, signal) {
+  if (!Array.isArray(stumps) || !stumps.length || typeof bot?.placeBlock !== 'function') return 0
+  const seen = new Set()
+  let planted = 0
+  for (const { pos, logName } of stumps) {
+    checkAbort(signal)
+    const k = `${pos.x},${pos.y},${pos.z}`
+    if (seen.has(k)) continue
+    seen.add(k)
+    if (bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5)) > 5) continue
+    if (bot.entity.position.floored().equals(pos)) continue
+    const cell = bot.blockAt(pos)
+    const soil = bot.blockAt(pos.offset(0, -1, 0))
+    if (!cell || !world.isPassable(cell) || world.isLiquid(cell) || !soil) continue
+    if (!/^(?:dirt|grass_block|podzol|coarse_dirt|mud|moss_block)$/.test(soil.name || '')) continue
+    const preferred = String(logName || '').replace(/_log$/, '_sapling')
+    let sapling = inventory.find(bot, preferred) || bot.inventory?.items?.()?.find((i) => i && /_sapling$/.test(i.name || ''))
+    if (!sapling) {
+      await pickupNear(bot, pos.offset(0.5, 0.5, 0.5), { signal, radius: 6, wait: 300, timeout: 2500, item: preferred }).catch(() => {})
+      sapling = inventory.find(bot, preferred) || bot.inventory?.items?.()?.find((i) => i && /_sapling$/.test(i.name || ''))
+    }
+    if (!sapling) break
+    try {
+      await inventory.equip(bot, sapling)
+      await bot.placeBlock(soil, new Vec3(0, 1, 0))
+      planted++
+    } catch {}
+  }
+  return planted
+}
+
 /**
  * Reach the block at `pos`, dig it with the best tool and pick up its drops.
  * @param {object} bot
  * @param {Vec3} pos
  * @param {{ signal?: AbortSignal, item?: string, pickup?: boolean }} [opts]
  */
-async function mineAt (bot, pos, { signal, item, pickup = true } = {}) {
+async function mineAt (bot, pos, { signal, item, pickup = true, treePillars = null } = {}) {
   let block = bot.blockAt(pos)
   if (!block || world.isAir(block) || world.isLiquid(block)) return false
   const harvest = inventory.harvestToolNames(bot.registry, block)
   if (harvest && !harvest.some((t) => inventory.count(bot, t) > 0)) {
     throw new SkillError(`${block.name} needs one of ${harvest.join(', ')}`, { code: 'MISSING' })
+  }
+  const isLog = /_log$|_stem$/.test(block.name || '')
+  if (isLog && Array.isArray(treePillars) && pos.y - bot.entity.position.y >= 4 && pos.y - bot.entity.position.y <= 9) {
+    if (world.distXZ(pos, bot.entity.position) > 2.2) {
+      await navigate.goto(bot, new (goals().GoalNearXZ)(pos.x, pos.z, 1), { signal, timeout: 15000, attempts: 1, legs: false, escape: false }).catch((err) => {
+        if (isAbort(err)) throw err
+      })
+    }
+    const survive = require('./skills/survive')
+    for (let step = 0; step < 4 && pos.y - bot.entity.position.y > 3.8 && !(typeof bot.canDigBlock === 'function' && bot.canDigBlock(bot.blockAt(pos))); step++) {
+      const feetBefore = bot.entity.position.floored()
+      try {
+        await survive.pillarStep(bot, signal)
+        treePillars.push(feetBefore)
+      } catch (err) {
+        if (isAbort(err)) throw err
+        break
+      }
+    }
   }
   await reach(bot, pos, { signal })
   block = bot.blockAt(pos)
@@ -188,11 +373,30 @@ async function mineAt (bot, pos, { signal, item, pickup = true } = {}) {
 async function digBlock (bot, block, signal) {
   checkAbort(signal)
   if (!block || world.isAir(block)) return false
+  if (bot.entity?.position && typeof bot.blockAt === 'function') {
+    const headBlock = bot.blockAt(bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0).floored())
+    if (world.isWater(headBlock)) {
+      await navigate.unstick(bot, { signal, toward: block.position, canDig: false }).catch((err) => { if (isAbort(err)) throw err })
+      const stillHeadWet = world.isWater(bot.blockAt(bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0).floored()))
+      if (stillHeadWet) throw new SkillError(`submerged underwater while mining ${block.name}`, { code: 'UNSAFE' })
+      block = bot.blockAt(block.position)
+      if (!block || world.isAir(block) || world.isLiquid(block)) return false
+    }
+  }
   const tool = inventory.bestToolFor(bot, block)
-  if (tool) await inventory.equip(bot, tool)
+  if (tool) {
+    await inventory.equip(bot, tool)
+  } else if (bot.heldItem?.name?.endsWith('_sword') && !/web|bamboo/.test(block.name || '')) {
+    const nonWeapon = bot.inventory?.items?.()?.find((i) => i && !/_(sword|pickaxe|axe|shovel|hoe)$|^bow$|^shears$/.test(i.name || ''))
+    if (nonWeapon) await inventory.equip(bot, nonWeapon).catch(() => {})
+    else if (typeof bot.unequip === 'function') await bot.unequip('hand').catch(() => {})
+  }
   if (!bot.canDigBlock(block)) {
-    // out of reach / not visible: look at it from closer
-    await navigate.goto(bot, new (goals().GoalLookAtBlock)(block.position, bot.world, { reach: 4 }), { signal, timeout: 20000, attempts: 1 })
+    // out of reach / not visible: get adjacent or in line of sight
+    const reachGoal = isExposed(bot, block.position)
+      ? new (goals().GoalLookAtBlock)(block.position, bot.world, { reach: 4 })
+      : new (goals().GoalGetToBlock)(block.position.x, block.position.y, block.position.z)
+    await navigate.goto(bot, reachGoal, { signal, timeout: 20000, attempts: 1 })
     block = bot.blockAt(block.position)
     if (!block || world.isAir(block) || world.isLiquid(block)) return false
   }
@@ -200,14 +404,202 @@ async function digBlock (bot, block, signal) {
   return true
 }
 
-/** get within digging reach of `pos` (a shaft first when it is far below) */
+/**
+ * Fast read-only check whether an existing walkable route/stairs reaches `goal` without digging.
+ * @returns {object|null} no-dig Movements if reachable, else null
+ */
+function hasOpenRoute (bot, goal, { timeout = 1500, searchRadius = 48 } = {}) {
+  try {
+    navigate.ensurePathfinder(bot)
+    if (typeof bot.pathfinder?.getPathFromTo !== 'function') return null
+    const noDig = navigate.movements(bot, { canDig: false })
+    const step = bot.pathfinder.getPathFromTo(noDig, bot.entity.position, goal, { timeout, searchRadius }).next()
+    return step?.value?.result?.status === 'success' ? noDig : null
+  } catch {
+    return null
+  }
+}
+
+const HIGH_SIGNAL_STRUCTURE_RE = /^(?:grass_path|dirt_path|cauldron|lava_cauldron|water_cauldron|hopper|piston|sticky_piston|observer|dispenser|dropper|chest|trapped_chest|barrel|bed|straw_bed|crafting_table|furnace|lit_furnace)$/
+const CAULDRON_RE = /^(?:cauldron|lava_cauldron|water_cauldron|powder_snow_cauldron)$/
+
+/**
+ * Fast bounded scan checking whether `origin` is inside a protected zone or beside player-built structures, paths, or farm contraptions.
+ */
+function nearStructure (bot, origin = bot.entity?.position?.floored?.(), { radius = 5, threshold = 4 } = {}) {
+  if (!origin || typeof bot.blockAt !== 'function') return false
+  if (isProtected(bot, origin)) return true
+  let count = 0
+  for (let dx = -radius; dx <= radius; dx++) {
+    for (let dy = -2; dy <= 4; dy++) {
+      for (let dz = -radius; dz <= radius; dz++) {
+        const b = bot.blockAt(new Vec3(origin.x + dx, origin.y + dy, origin.z + dz))
+        if (!b) continue
+        if (HIGH_SIGNAL_STRUCTURE_RE.test(b.name || '')) {
+          count += 2
+        } else if (navigate.isStructureBlock(b.name)) {
+          count += 1
+        }
+        if (count >= threshold) return true
+      }
+    }
+  }
+  return false
+}
+
+const EXIT_DIRS = [
+  [1, 0], [-1, 0], [0, 1], [0, -1],
+  [0.707, 0.707], [-0.707, 0.707], [0.707, -0.707], [-0.707, -0.707]
+]
+
+/**
+ * Walk out of a player-built structure via doors/open paths before mining or staircasing down.
+ * If trapped inside a pit below ground level, allows no-dig 1x1 pillaring out without breaking structure blocks.
+ */
+async function exitStructure (bot, { signal, toward } = {}) {
+  const origin = bot.entity.position.floored()
+  const walledIn = world.HORIZONTAL.every((d) => {
+    const f = bot.blockAt(origin.plus(d))
+    const h = bot.blockAt(origin.plus(d).offset(0, 1, 0))
+    return (f && !world.isPassable(f)) || (h && !world.isPassable(h))
+  })
+  const walkMoves = navigate.movements(bot, { canDig: false, allow1by1towers: walledIn, allowSprinting: true })
+  const top = Math.min(319, Math.floor(origin.y) + 16)
+  const bottom = Math.max(-64, Math.floor(origin.y) - 16)
+
+  const zone = world.containingProtectedZone?.(bot, origin)
+  if (zone) {
+    const exits = [
+      { x: zone.min.x - 6, z: origin.z },
+      { x: zone.max.x + 6, z: origin.z },
+      { x: origin.x, z: zone.min.z - 6 },
+      { x: origin.x, z: zone.max.z + 6 }
+    ]
+    exits.sort((a, b) => Math.hypot(a.x - origin.x, a.z - origin.z) - Math.hypot(b.x - origin.x, b.z - origin.z))
+    for (const ex of exits) {
+      checkAbort(signal)
+      const ey = world.surfaceY(bot, ex.x, ex.z, { top, bottom })
+      const destY = ey ?? origin.y
+      const cand = new Vec3(ex.x, destY, ex.z)
+      if (isProtected(bot, cand)) continue
+      try {
+        await navigate.goto(bot, new (goals().GoalNearXZ)(cand.x, cand.z, 3), {
+          signal,
+          movements: walkMoves,
+          timeout: 45000,
+          attempts: 1,
+          legs: true,
+          escape: false,
+          allowUnstick: false
+        })
+        const cur = bot.entity.position.floored()
+        if (!isProtected(bot, cur) && !nearStructure(bot, cur, { radius: 5, threshold: 4 })) return true
+      } catch (err) {
+        if (isAbort(err)) throw err
+      }
+    }
+  }
+
+  const dirs = EXIT_DIRS.slice()
+  if (toward) {
+    const dx = toward.x - origin.x
+    const dz = toward.z - origin.z
+    dirs.sort((a, b) => (b[0] * dx + b[1] * dz) - (a[0] * dx + a[1] * dz))
+  }
+  let consecutiveNoPath = 0
+  for (const dist of [14, 18, 22]) {
+    for (const [ux, uz] of dirs) {
+      checkAbort(signal)
+      const tx = Math.round(origin.x + ux * dist)
+      const tz = Math.round(origin.z + uz * dist)
+      const ty = world.surfaceY(bot, tx, tz, { top, bottom })
+      if (ty === null) continue
+      const cand = new Vec3(tx, ty, tz)
+      if (!world.standable(bot, cand) || isProtected(bot, cand) || nearStructure(bot, cand, { radius: 6, threshold: 4 })) continue
+      const beforePos = bot.entity.position.clone()
+      try {
+        await navigate.goto(bot, new (goals().GoalNear)(cand.x, cand.y, cand.z, 2), {
+          signal,
+          movements: walkMoves,
+          timeout: 10000,
+          attempts: 0,
+          legs: false,
+          escape: false,
+          allowUnstick: false
+        })
+        const cur = bot.entity.position.floored()
+        if (!isProtected(bot, cur) && !nearStructure(bot, cur, { radius: 5, threshold: 4 })) return true
+        consecutiveNoPath = 0
+      } catch (err) {
+        if (isAbort(err)) throw err
+        if (bot.entity.position.distanceTo(beforePos) < 1.5 && ++consecutiveNoPath >= 4) {
+          break
+        }
+      }
+    }
+    if (consecutiveNoPath >= 4) break
+  }
+  const curFinal = bot.entity.position.floored()
+  if (!isProtected(bot, curFinal) && !nearStructure(bot, curFinal, { radius: 5, threshold: 4 })) return true
+  throw new SkillError('inside a structure; refusing to dig here', { code: 'UNSAFE' })
+}
+
+/** get within digging reach of `pos` (existing open route/stairs first; staircase down or surface up cleanly) */
 async function reach (bot, pos, { signal } = {}) {
-  const here = bot.entity.position
-  const below = here.y - pos.y
-  if (below > 12) await shaftTo(bot, pos, { signal })
+  const targetBlock = bot.blockAt?.(pos)
+  if (targetBlock && typeof bot.canDigBlock === 'function' && bot.canDigBlock(targetBlock)) return
   const goal = new (goals().GoalLookAtBlock)(pos, bot.world, { reach: 4.2 })
   if (goal.isEnd(bot.entity.position.floored())) return
-  await navigate.goto(bot, goal, { signal, timeout: 120000, attempts: 3 })
+  const noDig = hasOpenRoute(bot, goal)
+  if (noDig) {
+    try {
+      await navigate.goto(bot, goal, { signal, movements: noDig, timeout: 90000, attempts: 1 })
+      return
+    } catch (err) {
+      if (isAbort(err)) throw err
+    }
+  }
+  let exitedStructure = false
+  if (nearStructure(bot, bot.entity.position.floored(), { radius: 6, threshold: 4 })) {
+    log(bot, 'inside/near a structure; walking outside before digging')
+    await exitStructure(bot, { signal, toward: pos })
+    exitedStructure = true
+  }
+  const here = bot.entity.position
+  const above = pos.y - here.y
+  const isSurfaceTarget = /(?:_log|_stem|_leaves|_wood|_sapling)$|^(?:grass_block|dirt|sand|red_sand|clay|short_grass|tall_grass|fern|large_fern|sugar_cane|pumpkin|melon_block|cactus)$/.test(targetBlock?.name || '')
+  if (above >= 8 && (isSurfaceTarget || (pos.y >= 55 && above >= 14))) {
+    const survive = require('./skills/survive')
+    if (!survive.underOpenSky(bot)) {
+      log(bot, `target ${navigate.fmt(pos)} is ${Math.round(above)} blocks above while underground; surfacing first`)
+      await survive.surface(bot, { signal, timeout: 120000 }).catch((err) => {
+        if (isAbort(err)) throw err
+        log(bot, `surface before reach failed: ${err.message}`)
+      })
+    }
+  }
+  const below = bot.entity.position.y - pos.y
+  if (below > 8) {
+    const standOff = Math.max(4, Math.min(20, Math.round(below)))
+    if (!exitedStructure && world.distXZ(bot.entity.position, pos) > standOff + 4) {
+      await navigate.goto(bot, new (goals().GoalNearXZ)(pos.x, pos.z, standOff), { signal, timeout: 60000, attempts: 2 }).catch((err) => {
+        if (isAbort(err)) throw err
+      })
+    }
+    await staircaseTo(bot, pos.y + 2, { signal, toward: pos })
+  }
+  if (goal.isEnd(bot.entity.position.floored())) return
+  const adjGoal = new (goals().GoalGetToBlock)(pos.x, pos.y, pos.z)
+  if (adjGoal.isEnd(bot.entity.position.floored())) return
+  if (isExposed(bot, pos)) {
+    try {
+      await navigate.goto(bot, goal, { signal, timeout: 90000, attempts: 2 })
+      return
+    } catch (err) {
+      if (isAbort(err) || err.code !== 'NO_PATH') throw err
+    }
+  }
+  await navigate.goto(bot, adjGoal, { signal, timeout: 120000, attempts: 3 })
 }
 
 /**
@@ -255,7 +647,7 @@ function columnScore (bot, x, z, top, bottom) {
     if (!b) return null
     if (world.isLiquid(b)) return null
     if (y >= bottom) {
-      if (world.PROTECTED.has(b.name) || (!world.isPassable(b) && !b.diggable)) return null
+      if (isProtected(bot, p) || world.PROTECTED.has(b.name) || navigate.isStructureBlock(b.name) || (!world.isPassable(b) && !b.diggable)) return null
       for (const f of world.HORIZONTAL) if (world.isLiquid(bot.blockAt(p.plus(f)))) return null
       if (world.isPassable(b)) { air++; if (air > 3 && y < top - 1) cost += 4 } else { air = 0; cost += 1 }
     } else if (!world.isSolid(b) || world.isLava(b)) return null // the floor of the shaft bottom
@@ -286,7 +678,7 @@ async function digDown (bot, targetY, { signal, maxSteps = 400 } = {}) {
     }
     const floor = bot.blockAt(below.offset(0, -1, 0))
     const dropOk = floor && (world.isSolid(floor) || (world.isPassable(floor) && shortDrop(bot, below.offset(0, -1, 0))))
-    if (!dropOk || world.isLava(floor) || !world.safeToDig(bot, below) || world.exposesLiquid(bot, below)) {
+    if (!dropOk || world.isLava(floor) || navigate.isStructureBlock(blockBelow?.name) || !world.safeToDig(bot, below) || world.exposesLiquid(bot, below)) {
       if (!(await staircaseStep(bot, signal))) throw new SkillError(`unsafe to dig below ${navigate.fmt(feet)} and no safe step aside`, { code: 'UNSAFE' })
       continue
     }
@@ -326,23 +718,96 @@ async function waitGround (bot, signal) {
   for (let i = 0; i < 40 && !bot.entity.onGround; i++) await waitTicks(bot, 1, signal)
 }
 
+const PICKAXE_ROCK_RE = /(?:^|_)(?:stone|cobblestone|deepslate|andesite|diorite|granite|tuff|netherrack|blackstone|basalt|obsidian|ore)$/
+
+function hasAnyPickaxe (bot) {
+  return (bot.inventory?.items?.() || []).some((i) => i && /_pickaxe$/.test(i.name || '') && (i.count ?? 1) > 0)
+}
+
+/**
+ * Descend via a walkable 3-high staircase instead of digging a 1×1 hole straight down.
+ * When `spiral` is true (used by deep strip mines), turns 90 degrees every `turnEvery` steps to stay in a compact column.
+ */
+async function staircaseTo (bot, targetY, { signal, toward, maxSteps = 160, spiral = false, turnEvery = 12, onStepCheck } = {}) {
+  const SPIRAL_DIRS = [new Vec3(1, 0, 0), new Vec3(0, 0, 1), new Vec3(-1, 0, 0), new Vec3(0, 0, -1)]
+  let lastDir = null
+  let spiralIdx = 0
+  let legSteps = 0
+  for (let i = 0; i < maxSteps; i++) {
+    checkAbort(signal)
+    await agentOf(bot)?.safety?.idle(signal)
+    await waitGround(bot, signal)
+    const feet = bot.entity.position.floored()
+    if (feet.y <= targetY) return
+    if (typeof onStepCheck === 'function') {
+      await onStepCheck(bot, signal)
+    }
+    let dirs = world.HORIZONTAL.slice()
+    if (spiral && !toward) {
+      if (legSteps >= turnEvery) {
+        spiralIdx = (spiralIdx + 1) % 4
+        legSteps = 0
+      }
+      dirs = [
+        SPIRAL_DIRS[spiralIdx],
+        SPIRAL_DIRS[(spiralIdx + 1) % 4],
+        SPIRAL_DIRS[(spiralIdx + 3) % 4],
+        SPIRAL_DIRS[(spiralIdx + 2) % 4]
+      ]
+    } else if (toward) {
+      const dx = toward.x - feet.x
+      const dz = toward.z - feet.z
+      dirs.sort((a, b) => (b.x * dx + b.z * dz) - (a.x * dx + a.z * dz))
+      if (lastDir) {
+        const idx = dirs.findIndex(d => d.x === lastDir.x && d.z === lastDir.z)
+        if (idx > 0 && idx <= 1) {
+          dirs.splice(idx, 1)
+          dirs.unshift(lastDir)
+        }
+      }
+    } else if (lastDir) {
+      const idx = dirs.findIndex(d => d.x === lastDir.x && d.z === lastDir.z)
+      if (idx > 0 && idx <= 1) {
+        dirs.splice(idx, 1)
+        dirs.unshift(lastDir)
+      }
+    }
+    const stepped = await staircaseStep(bot, signal, { directions: dirs })
+    if (!stepped) return
+    const moved = bot.entity.position.floored().minus(feet)
+    if (moved.x !== 0 || moved.z !== 0) {
+      lastDir = new Vec3(Math.sign(moved.x), 0, Math.sign(moved.z))
+      legSteps++
+    }
+    if (typeof bot._autoLight === 'function') {
+      await bot._autoLight(signal).catch(() => {})
+    }
+  }
+}
+
 /**
  * One staircase step down: to the side cell one lower (digging its 3 cells), into a safe direction.
  * @returns {Promise<boolean>} whether a step was made
  */
-async function staircaseStep (bot, signal) {
+async function staircaseStep (bot, signal, { directions = world.HORIZONTAL } = {}) {
   const feet = bot.entity.position.floored()
-  for (const d of world.HORIZONTAL) {
+  for (const d of directions) {
     const dest = feet.plus(d).offset(0, -1, 0)
     const cells = [dest.offset(0, 2, 0), dest.offset(0, 1, 0), dest]
     const ignore = [feet, feet.offset(0, 1, 0), ...cells]
-    if (!cells.every((c) => world.safeToDig(bot, c) && !world.exposesLiquid(bot, c, { ignore }))) continue
+    const hasCauldronAdj = (c) => world.HORIZONTAL.some(h => CAULDRON_RE.test(bot.blockAt(c.plus(h))?.name || ''))
+    if (!cells.every((c) => !navigate.isStructureBlock(bot.blockAt(c)?.name) && world.safeToDig(bot, c) && !world.exposesLiquid(bot, c, { ignore }) && !hasCauldronAdj(c))) continue
+    if (isProtected(bot, dest.offset(0, 3, 0)) || navigate.isStructureBlock(bot.blockAt(dest.offset(0, 3, 0))?.name)) continue
     const floor = bot.blockAt(dest.offset(0, -1, 0))
-    if (!world.isSolid(floor) || world.isLava(floor)) continue
+    if (!world.isSolid(floor) || world.isLava(floor) || navigate.isStructureBlock(floor?.name)) continue
     for (const c of cells) {
       for (let k = 0; k < 8; k++) { // gravel / sand keeps falling into the cell
         const b = bot.blockAt(c)
         if (!b || world.isPassable(b)) break
+        const needsPick = Boolean(inventory.harvestToolNames(bot.registry, b)?.some((t) => t.endsWith('_pickaxe'))) || PICKAXE_ROCK_RE.test(b.name || '')
+        if (needsPick && !hasAnyPickaxe(bot)) {
+          throw new SkillError(`pickaxe broke during staircase descent at ${navigate.fmt(c)}`, { code: 'MISSING' })
+        }
         if (await digBlock(bot, b, signal)) oreDug(bot, b.name, c)
         await waitTicks(bot, 3, signal)
       }
@@ -396,17 +861,45 @@ function nearbyDrops (bot, center, radius, skip, want) {
     .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))
 }
 
-/** walk to an item entity until it is collected / gone (≤ 6 s) */
+/** walk to an item entity until it is collected / gone (<= 6 s) */
 async function walkOnto (bot, entity, signal) {
   const deadline = Date.now() + 6000
+  const pickupMoves = navigate.movements(bot, { canDig: false, allow1by1towers: false, scafoldingBlocks: [] })
+  let clearedNiche = false
   while (bot.entities[entity.id] && Date.now() < deadline) {
     checkAbort(signal)
     const p = entity.position
-    if (bot.entity.position.distanceTo(p) < 0.9) { await waitTicks(bot, 3, signal); continue }
-    const goal = new (goals().GoalNear)(p.x, p.y, p.z, 0.8)
-    await navigate.goto(bot, goal, { signal, timeout: Math.max(1000, deadline - Date.now()), attempts: 1 }).catch((err) => { if (isAbort(err)) throw err })
+    if (bot.entity.position.distanceTo(p) < 1.35) { await waitTicks(bot, 3, signal); continue }
+    const goal = new (goals().GoalNear)(p.x, p.y, p.z, 1.4)
+    let unreachable = false
+    await navigate.goto(bot, goal, {
+      signal,
+      movements: pickupMoves,
+      timeout: Math.max(1000, deadline - Date.now()),
+      attempts: 0,
+      legs: false,
+      escape: false,
+      allowUnstick: false
+    }).catch((err) => {
+      if (isAbort(err)) throw err
+      if (err?.code === 'NO_PATH' || err?.name === 'NoPath' || err?.code === 'TIMEOUT') unreachable = true
+    })
+    if (unreachable) {
+      // Drop sitting inside a 1-block-tall rock pocket right next to us: dig the overhanging non-structure block once
+      if (!clearedNiche && bot.entities[entity.id] && bot.entity.position.distanceTo(p) <= 4.2 && typeof bot.blockAt === 'function') {
+        clearedNiche = true
+        const cell = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+        const over = bot.blockAt(cell.offset(0, 1, 0))
+        if (over && !world.isPassable(over) && !navigate.isStructureBlock(over.name) && world.safeToDig(bot, over.position) && bot.canDigBlock?.(over)) {
+          await navigate.digSafe(bot, over, signal).catch((err) => { if (isAbort(err)) throw err })
+          await navigate.stepTo(bot, cell, signal, { ticks: 20 }).catch((err) => { if (isAbort(err)) throw err })
+          continue
+        }
+      }
+      break
+    }
     await waitTicks(bot, 2, signal)
   }
 }
 
-module.exports = { collectBlocks, mineAt, digBlock, reach, shaftTo, chooseColumn, digDown, staircaseStep, pickupNear, candidates, isProtected }
+module.exports = { collectBlocks, mineAt, digBlock, reach, hasOpenRoute, nearStructure, exitStructure, shaftTo, chooseColumn, digDown, staircaseTo, staircaseStep, pickupNear, candidates, isProtected, isExposed, hasTreeLeaves, hasAnyPickaxe }

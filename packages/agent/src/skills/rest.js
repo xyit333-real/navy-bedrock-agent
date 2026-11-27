@@ -35,8 +35,10 @@ function bedItem (bot) {
 }
 
 /** a bed block within `radius` (a bed head or foot; Bedrock: `bed`) */
-function bedNear (bot, radius = 16) {
+function bedNear (bot, radius = 32) {
+  if (!bot?.registry?.blocksByName || typeof bot.findBlocks !== 'function') return null
   const names = Object.keys(bot.registry.blocksByName).filter((n) => n === 'bed' || /_bed$/.test(n))
+  if (!names.length) return null
   const p = world.findBlocks(bot, names, { maxDistance: radius, count: 1 })[0]
   return p ? bot.blockAt(p) : null
 }
@@ -49,7 +51,7 @@ function wearsArmor (bot) {
 /** what to do about the night now: 'sleep', 'shelter' or null (day, another dimension, nothing to do) */
 function restMode (bot, { shelter = false } = {}) {
   if (bot.game?.dimension !== 'overworld' || !isNight(bot)) return null
-  if (bedItem(bot) || bedNear(bot, 12)) return 'sleep'
+  if (bedItem(bot) || bedNear(bot, 32)) return 'sleep'
   // underground the night changes nothing (caves are dark all day): a shelter only on the surface
   if (shelter && wearsArmor(bot) < 2 && require('./survive').underOpenSky(bot)) return 'shelter'
   return null
@@ -154,7 +156,7 @@ async function sleepIn (bot, bed, { signal, deadline }) {
     checkAbort(signal)
     await safety?.idle(signal)
     if (bot.entity.position.offset(0, 1.6, 0).distanceTo(bed.position.offset(0.5, 0.5, 0.5)) > 3) {
-      await navigate.goto(bot, new goals.GoalNear(bed.position.x, bed.position.y, bed.position.z, 2), { signal, timeout: 20000, attempts: 2, legs: false })
+      await navigate.goto(bot, new goals.GoalNear(bed.position.x, bed.position.y, bed.position.z, 2), { signal, timeout: 30000, attempts: 3, legs: false })
         .catch((err) => { if (isAbort(err)) throw err })
     }
     try {
@@ -241,7 +243,7 @@ async function rest (bot, { shelter = false, signal, timeout = 150000 } = {}) {
   const how = restMode(bot, { shelter })
   if (!how) return { rested: isNight(bot) ? 'no bed' : 'day', timeOfDay: bot.time?.timeOfDay ?? null }
   if (how === 'sleep') {
-    let bed = bedNear(bot, 12)
+    let bed = bedNear(bot, 32)
     let placed = false
     if (!bed) {
       bed = await placeBed(bot, { signal })

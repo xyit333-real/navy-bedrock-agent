@@ -80,12 +80,69 @@ function inject (bot) {
   }
 
   // ---- chunks ----------------------------------------------------------------------------------------
-  function requestSubChunks (column, dimId) {
+  const ensureCooldown = new Map()
+
+  function requestSubChunks (column, dimId, subYs = null) {
     const { min, max } = subChunkRange(dimension)
-    const requests = []
-    for (let y = min; y <= max; y++) requests.push({ x: 0, y, z: 0 })
-    pendingColumns.set(`${column.x},${column.z}`, { column, remaining: new Set(requests.map(r => r.y)), dimension: dimId })
+    const ys = subYs || Array.from({ length: max - min + 1 }, (_, i) => min + i)
+    const requests = ys.map((y) => ({ x: 0, y, z: 0 }))
+    const key = `${column.x},${column.z}`
+    const existing = pendingColumns.get(key)
+    if (!existing) {
+      pendingColumns.set(key, {
+        column,
+        remaining: new Set(ys),
+        dimension: dimId,
+        received: 0,
+        requestedAt: Date.now(),
+        retried: false
+      })
+    }
     bot._client.queue('subchunk_request', { dimension: dimId, requests, origin: { x: column.x, y: 0, z: column.z } })
+  }
+
+  /**
+   * Recover a missing or stalled chunk column near `pos` (Bedrock Realms occasionally drop a subchunk response,
+   * leaving the column trapped in `pendingColumns` or absent across a chunk border).
+   */
+  function ensureColumn (pos) {
+    if (!pos || !spawned || clientOwnsChunks()) return false
+    const cx = Math.floor(pos.x) >> 4
+    const cz = Math.floor(pos.z) >> 4
+    if (bot.world.getColumn(cx, cz)) return true
+    const key = `${cx},${cz}`
+    const now = Date.now()
+    const pending = pendingColumns.get(key)
+    if (pending) {
+      if (pending.received > 0 && now - pending.requestedAt >= 1500) {
+        const missing = [...pending.remaining]
+        pendingColumns.delete(key)
+        bot.world.setColumn(cx, cz, pending.column)
+        bot.emit('chunkRecovery', { action: 'commit_partial', cx, cz, received: pending.received, missing: missing.length })
+        if (missing.length && now - (ensureCooldown.get(key) || 0) >= 2000) {
+          ensureCooldown.set(key, now)
+          const requests = missing.map((y) => ({ x: 0, y, z: 0 }))
+          bot._client.queue('subchunk_request', { dimension: pending.dimension, requests, origin: { x: cx, y: 0, z: cz } })
+        }
+        return true
+      }
+      if (!pending.retried && now - pending.requestedAt >= 1500) {
+        pending.retried = true
+        ensureCooldown.set(key, now)
+        const requests = [...pending.remaining].map((y) => ({ x: 0, y, z: 0 }))
+        if (requests.length) {
+          bot.emit('chunkRecovery', { action: 'retry_pending', cx, cz, received: pending.received || 0, missing: requests.length })
+          bot._client.queue('subchunk_request', { dimension: pending.dimension, requests, origin: { x: cx, y: 0, z: cz } })
+        }
+      }
+      return false
+    }
+    if (now - (ensureCooldown.get(key) || 0) < 3000) return false
+    ensureCooldown.set(key, now)
+    const column = newColumn(cx, cz)
+    bot.emit('chunkRecovery', { action: 'request_missing', cx, cz, received: 0, missing: 24 })
+    requestSubChunks(column, dimensionId(dimension))
+    return false
   }
 
   // transport 'bedd': the real client requests its own sub-chunks (subchunk_request is client-owned and
@@ -153,6 +210,9 @@ function inject (bot) {
         column.setSection(y, null)
       }
       if (pending) {
+        if (entry.result === 'success' || entry.result === 'success_all_air') {
+          pending.received = (pending.received || 0) + 1
+        }
         pending.remaining.delete(y)
         if (pending.remaining.size === 0) completed.add(key)
       }
@@ -177,14 +237,25 @@ function inject (bot) {
     // that never answers: the publisher radius alone once the bot spawned)
     if (grantedRadius === null && !spawned) return
     const { x, z } = packet.coordinates
-    // two chunks of slack: never drop a column the server still considers sent (it would not send it again)
+    // two chunks of slack + never unload columns right around the bot: BDS never resends a column it considers sent
     const limit = Math.max(packet.radius, (grantedRadius ?? 0) * 16) + 32
-    const outside = (cx, cz) => Math.hypot(cx * 16 + 8 - x, cz * 16 + 8 - z) > limit
+    const botPos = bot.entity?.position
+    const botCx = botPos ? Math.floor(botPos.x) >> 4 : null
+    const botCz = botPos ? Math.floor(botPos.z) >> 4 : null
+    const nearBot = (cx, cz) => botCx !== null && Math.abs(cx - botCx) <= 2 && Math.abs(cz - botCz) <= 2
+    const beyondLimit = (cx, cz) => Math.hypot(cx * 16 + 8 - x, cz * 16 + 8 - z) > limit
+    const outside = (cx, cz) => !nearBot(cx, cz) && beyondLimit(cx, cz)
+    let protectedCount = 0
     for (const [key, { column }] of pendingColumns) {
       if (outside(column.x, column.z)) pendingColumns.delete(key)
+      else if (nearBot(column.x, column.z) && beyondLimit(column.x, column.z)) protectedCount++
     }
     for (const [cx, cz] of loadedColumnCoords()) {
       if (outside(cx, cz)) bot.world.unloadColumn(cx, cz)
+      else if (nearBot(cx, cz) && beyondLimit(cx, cz)) protectedCount++
+    }
+    if (protectedCount > 0) {
+      bot.emit('chunkNearBotProtected', { count: protectedCount, cx: botCx, cz: botCz, publisher: { x, z }, limit })
     }
   })
 
@@ -743,6 +814,7 @@ function inject (bot) {
       bot.world.unloadColumn(x, z)
     }
     pendingColumns.clear()
+    ensureCooldown.clear()
     for (const refresh of [...liquidRefreshes.values()]) dropLiquidRefresh(refresh)
     dimension = dimensionName(newDimension)
   }
@@ -783,6 +855,7 @@ function inject (bot) {
       reset: resetWorld,
       dimension: () => dimension,
       pendingColumns,
+      ensureColumn,
       paintings: { add: addPainting, remove: deletePainting, byPos: paintingsByPos, byId: paintingsById },
       stateIdOf,
       applyBlockUpdate

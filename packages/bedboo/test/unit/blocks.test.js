@@ -244,6 +244,57 @@ describe('world core (blocks.js) on the BDS 1.26.51.1 join capture', () => {
     await bot.waitForChunksToLoad()
     assert.strictEqual(bot._getDimensionName(), 'minecraft:overworld')
   })
+
+  it('ensureColumn commits a stalled partial column, nearBot protects nearby chunks, and clearControlStates clears jumpQueued in an unloaded chunk', async () => {
+    const { bot, client, clock } = await joined()
+    // 1. nearBot protects columns within 2 chunks of the bot even when publisher center is far away + emits diagnostic
+    const nearProtected = []
+    bot.on('chunkNearBotProtected', (info) => nearProtected.push(info))
+    bot.entity.position.set(8, -60, 8)
+    client.receive('chunk_radius_update', { chunk_radius: 2 })
+    client.receive('network_chunk_publisher_update', { coordinates: { x: 500, y: -60, z: 500 }, radius: 32, saved_chunks: [] })
+    assert.ok(bot.world.getColumn(0, 0), 'bot column stays loaded even when publisher update lags far away')
+    assert.ok(nearProtected.length >= 1 && nearProtected[0].count >= 1, 'emits chunkNearBotProtected diagnostic')
+
+    // 2. ensureColumn commits a pending column with received > 0 once stalled >= 1500ms and re-requests only missing subchunks
+    const recoveries = []
+    bot.on('chunkRecovery', (info) => recoveries.push(info))
+    const farPos = new Vec3(400, 64, 400)
+    const cx = Math.floor(farPos.x) >> 4
+    const cz = Math.floor(farPos.z) >> 4
+    const Chunk = require('prismarine-chunk')(bot.registry)
+    const partial = new Chunk({ x: cx, z: cz, minY: -64, worldHeight: 384 })
+    bot._bedrock.world.pendingColumns.set(`${cx},${cz}`, {
+      column: partial,
+      remaining: new Set([-4, -3]),
+      dimension: 0,
+      received: 22,
+      requestedAt: Date.now() - 2000,
+      retried: false
+    })
+    client.clearSent()
+    assert.strictEqual(bot._bedrock.world.ensureColumn(farPos), true)
+    assert.ok(bot.world.getColumn(cx, cz), 'stalled partial column committed to world')
+    assert.strictEqual(recoveries[0]?.action, 'commit_partial')
+    assert.strictEqual(recoveries[0]?.missing, 2)
+    const reqs = client.sent('subchunk_request')
+    assert.strictEqual(reqs.length, 1)
+    assert.deepStrictEqual(reqs[0].requests.map((r) => r.y), [-4, -3])
+
+    // 3. clearControlStates and inactive ticks consume bot.jumpQueued in an unloaded chunk (no stuck jumping loop)
+    bot.entity.position.set(9000, 64, 9000)
+    bot.setControlState('jump', true)
+    bot.setControlState('jump', false)
+    assert.strictEqual(bot.jumpQueued, true, 'tap keeps jumpQueued until cleared or sent')
+    bot.clearControlStates()
+    assert.strictEqual(bot.jumpQueued, false, 'clearControlStates clears jumpQueued immediately')
+    bot.setControlState('jump', true)
+    bot.setControlState('jump', false)
+    assert.strictEqual(bot.jumpQueued, true)
+    clock.advance(50)
+    bot._bedrock.input.pump()
+    assert.strictEqual(bot.jumpQueued, false, 'unloaded-chunk tick consumes jumpQueued instead of repeating forever')
+  })
 })
 
 describe('prismarine-chunk patch', () => {

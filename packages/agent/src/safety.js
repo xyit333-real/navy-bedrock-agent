@@ -649,11 +649,25 @@ class Safety extends EventEmitter {
     }
     bot.clearControlStates()
     if (!this.headWet()) return 'surfaced'
-    // no air above: swim to the nearest pocket of air instead
-    const pocket = this.airPocket(6)
+    // no air above: swim to the nearest pocket of air or open water surface instead (up to 12m out from overhangs)
+    const pocket = this.airPocket(12)
     if (pocket) {
       const { goals } = require('mineflayer-pathfinder')
-      await require('./skills/navigate').goto(bot, new goals.GoalBlock(pocket.x, pocket.y, pocket.z), { timeout: 8000, attempts: 1, legs: false, safety: false }).catch(() => {})
+      await require('./skills/navigate').goto(bot, new goals.GoalBlock(pocket.x, pocket.y, pocket.z), { timeout: 2500, attempts: 1, legs: false, escape: false, safety: false }).catch(() => {})
+      if (this.headWet()) {
+        // Direct swim fallback when pathfinder stalls underwater under an overhang
+        try {
+          for (let t = 0; t < 50 && bot.health > 0 && this.headWet(); t++) {
+            await bot.lookAt(pocket.offset(0.5, 0.8, 0.5), true).catch(() => {})
+            bot.setControlState('forward', true)
+            bot.setControlState('sprint', true)
+            bot.setControlState('jump', pocket.y >= bot.entity.position.y - 0.5 || (bot.oxygenLevel ?? 20) < 6)
+            await bot.waitForTicks(1).catch(() => {})
+          }
+        } finally {
+          bot.clearControlStates()
+        }
+      }
       if (!this.headWet()) return 'air pocket'
     }
     // none: up through the ceiling over the water (a flooded cave under a pillar's way up), never towards lava

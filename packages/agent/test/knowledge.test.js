@@ -87,11 +87,12 @@ describe('obtain planner on a fake bot with real recipe data', () => {
   })
 
   it('stone pickaxe from nothing next to an oak tree: logs → planks → table → sticks → wooden pickaxe → stone', () => {
-    const bot = fakeBot({ blocks: { '4,64,0': 'oak_log', '4,65,0': 'oak_log', '4,66,0': 'oak_log' } })
+    const bot = fakeBot({ blocks: { '2,64,0': 'stripped_oak_log', '4,64,0': 'oak_log', '4,65,0': 'oak_log', '4,66,0': 'oak_log', '4,67,0': 'oak_leaves' } })
     const p = planner.plan({ item: 'stone_pickaxe', count: 1 }, knowledge.worldModel(bot))
     assert.ok(p.ok, p.reason)
     const order = p.steps.map((s) => `${s.action}:${s.item}`)
     assert.strictEqual(order[0], 'gather:oak_log')
+    assert.ok(!order.includes('gather:stripped_oak_log'), 'never harvest stripped_oak_log from player structures')
     for (const s of ['craft:oak_planks', 'craft:crafting_table', 'craft:stick', 'craft:wooden_pickaxe', 'mine:cobblestone', 'craft:stone_pickaxe']) assert.ok(order.includes(s), `${s} in ${order}`)
     assert.ok(order.indexOf('craft:wooden_pickaxe') < order.indexOf('mine:cobblestone'))
     assert.ok(p.steps.find((s) => s.item === 'cobblestone').blocks.includes('stone'))

@@ -169,6 +169,7 @@ function inject (bot, { physicsEnabled }) {
     for (const control in controlState) {
       bot.setControlState(control, false)
     }
+    bot.jumpQueued = false
   }
 
   // Same shape as upstream: accessors that delegate to get/setControlState.
@@ -493,8 +494,12 @@ function inject (bot, { physicsEnabled }) {
     skipNext = false
     // bedd: no engine step and no physicsTick here (followEcho does both from the client's own tick)
     const bedd = beddMode()
-    if (bedd) bot.jumpQueued = false // the jump goes out in this packet's controls
-    const active = !bedd && bot.physicsEnabled && columnLoaded(entity.position) && !isDead() && !riding()
+    const loaded = columnLoaded(entity.position)
+    if (!loaded && !bedd && !isDead()) {
+      bot._bedrock?.world?.ensureColumn?.(entity.position)
+    }
+    const active = !bedd && bot.physicsEnabled && loaded && !isDead() && !riding()
+    if (!active) bot.jumpQueued = false // the jump went out in this packet's controls; do not replay forever when inactive
     const state = stateFromBot(input)
     let simulated = false
     if (active && !input.skip) {

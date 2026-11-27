@@ -1,0 +1,5 @@
+.env
+.auth-cache/
+.memory.json
+node_modules/
+navy.log*

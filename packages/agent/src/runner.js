@@ -446,8 +446,34 @@ class Agent extends EventEmitter {
     if (!this.opts.recoverItems || !death?.at || death.dimension !== bot.game?.dimension) return
     const at = new Vec3(death.at.x, death.at.y, death.at.z)
     if (at.distanceTo(bot.entity.position) > 400) return
-    const lost = Object.keys(death.inventory ?? {}).length
-    if (!lost) return
+    if (!isWorthRecovering(death.inventory)) {
+      if (Object.keys(death.inventory ?? {}).length) {
+        this.event('log', { msg: 'recover: only trivial junk lost; skipping corpse run' })
+      }
+      return
+    }
+    // Skip repeat corpse runs to a spot where the bot already died within the last 3 minutes (prevents death loops)
+    const prevDeaths = this.deaths.slice(0, -1)
+    const repeatSpot = prevDeaths.some((d) =>
+      d?.at &&
+      (death.t - (d.t ?? 0)) < 180000 &&
+      Math.hypot(d.at.x - at.x, d.at.z - at.z) < 16
+    )
+    if (repeatSpot) {
+      this.event('log', { msg: `recover: died near ${at.floored()} recently; skipping repeat corpse run` })
+      return
+    }
+    // Skip underwater drowning corpse runs unless high-value gear/ores were lost
+    if (/water/.test(death.feet ?? '') && !hasHighValueDrops(death.inventory)) {
+      this.event('log', { msg: `recover: drowned at ${at.floored()} without high-value gear; skipping underwater corpse run` })
+      return
+    }
+    // Skip far surface night corpse runs when respawned unarmored and only low-tier items were lost
+    const restMod = require('./skills/rest')
+    if (restMod.isNight(bot) && restMod.wearsArmor(bot) === 0 && at.distanceTo(bot.entity.position) > 36 && !hasHighValueDrops(death.inventory)) {
+      this.event('log', { msg: `recover: night and unarmored (${Math.round(at.distanceTo(bot.entity.position))}m out) without high-value gear; skipping corpse run` })
+      return
+    }
     // died in (or burning next to) lava: the drops burnt, and walking back there kills the bot again
     const lavaNear = () => {
       for (let dx = -1; dx <= 1; dx++) {
@@ -461,54 +487,56 @@ class Agent extends EventEmitter {
       this.event('log', { msg: `recover: died in / next to lava at ${at.floored()}; the drops are gone` })
       return
     }
-    this.event('recover', { to: death.at })
-    const navigate = require('./skills/navigate')
-    const { goals } = require('mineflayer-pathfinder')
-    // far below (died in a mine): a shaft down next to the spot, like the miner reaches deep ores; it needs a pickaxe
-    // (a wooden one is quick to make and digs stone; the drops despawn 5 minutes after the death)
-    let deep = bot.entity.position.y - at.y > 12
-    if (deep && !bot.inventory.items().some((i) => /_pickaxe$/.test(i.name))) {
-      const depth = Math.round(bot.entity.position.y - at.y)
-      if (!this.skills.obtain) {
-        this.event('log', { msg: `recover: ${at.y} is ${depth} blocks down and no pickaxe is left; giving the drops up` })
-        return
+    this._recovering = true
+    try {
+      this.event('recover', { to: death.at })
+      const navigate = require('./skills/navigate')
+      const { goals } = require('mineflayer-pathfinder')
+      // far below (died in a mine): a shaft down next to the spot, like the miner reaches deep ores; it needs a pickaxe
+      // (a wooden one is quick to make and digs stone; the drops despawn 5 minutes after the death)
+      let deep = bot.entity.position.y - at.y > 12
+      if (deep && !bot.inventory.items().some((i) => /_pickaxe$/.test(i.name))) {
+        const depth = Math.round(bot.entity.position.y - at.y)
+        if (!this.skills.obtain) {
+          this.event('log', { msg: `recover: ${at.y} is ${depth} blocks down and no pickaxe is left; giving the drops up` })
+          return
+        }
+        this.event('log', { msg: `recover: ${at.y} is ${depth} blocks down and no pickaxe is left; making one first` })
+        try {
+          await this.run('obtain', { item: 'wooden_pickaxe', count: 1 }, { name: 'recover: a pickaxe', timeout: 120000, retries: 0 })
+        } catch (err) {
+          this.event('log', { msg: `recover: no pickaxe (${err.message}); giving the drops up` })
+          return
+        }
+        // the trees may have been anywhere: where the bot stands now decides
+        if (at.distanceTo(bot.entity.position) > 400) return
+        deep = bot.entity.position.y - at.y > 12
       }
-      this.event('log', { msg: `recover: ${at.y} is ${depth} blocks down and no pickaxe is left; making one first` })
-      this._recovering = true
-      try {
-        await this.run('obtain', { item: 'wooden_pickaxe', count: 1 }, { name: 'recover: a pickaxe', timeout: 120000, retries: 0 })
-      } catch (err) {
-        this.event('log', { msg: `recover: no pickaxe (${err.message}); giving the drops up` })
-        return
-      } finally {
-        this._recovering = false
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(new Error('recover timeout')), 150000)
+      // a fight on the way (a skeleton at the shaft, "Digging aborted") is no reason to leave the drops: again (≤ 4)
+      for (let attempt = 0; attempt < 4 && !controller.signal.aborted; attempt++) {
+        const interventions = this.safety?.interventions.length ?? 0
+        try {
+          if (deep && bot.entity.position.y - at.y > 12) await require('./dig').shaftTo(bot, at.floored(), { signal: controller.signal })
+          await navigate.goto(bot, new goals.GoalNear(at.x, at.y, at.z, 2), { signal: controller.signal, timeout: 110000 })
+          await require('./dig').pickupNear(bot, at.offset(0.5, 0.5, 0.5), { signal: controller.signal, radius: 8, wait: 2000, timeout: 30000 })
+          break
+        } catch (err) {
+          if (isAbort(err)) break
+          this.event('log', { msg: `recover: ${err.message}` })
+          const fought = (this.safety?.interventions.length ?? 0) > interventions || this.safety?.busy
+          if (!fought) break
+          await this.safety?.idle(controller.signal).catch(() => {})
+        }
       }
-      // the trees may have been anywhere: where the bot stands now decides
-      if (at.distanceTo(bot.entity.position) > 400) return
-      deep = bot.entity.position.y - at.y > 12
+      clearTimeout(timer)
+      // the armor and the shield came back as items: wear them again
+      await require('./skills/combat').equipForCombat(bot, { shield: true }).catch(() => {})
+      this.event('recovered', { inventory: inventory.counts(bot) })
+    } finally {
+      this._recovering = false
     }
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(new Error('recover timeout')), 150000)
-    // a fight on the way (a skeleton at the shaft, "Digging aborted") is no reason to leave the drops: again (≤ 4)
-    for (let attempt = 0; attempt < 4 && !controller.signal.aborted; attempt++) {
-      const interventions = this.safety?.interventions.length ?? 0
-      try {
-        if (deep && bot.entity.position.y - at.y > 12) await require('./dig').shaftTo(bot, at.floored(), { signal: controller.signal })
-        await navigate.goto(bot, new goals.GoalNear(at.x, at.y, at.z, 2), { signal: controller.signal, timeout: 110000 })
-        await require('./dig').pickupNear(bot, at.offset(0.5, 0.5, 0.5), { signal: controller.signal, radius: 8, wait: 2000, timeout: 30000 })
-        break
-      } catch (err) {
-        if (isAbort(err)) break
-        this.event('log', { msg: `recover: ${err.message}` })
-        const fought = (this.safety?.interventions.length ?? 0) > interventions || this.safety?.busy
-        if (!fought) break
-        await this.safety?.idle(controller.signal).catch(() => {})
-      }
-    }
-    clearTimeout(timer)
-    // the armor and the shield came back as items: wear them again
-    await require('./skills/combat').equipForCombat(bot, { shield: true }).catch(() => {})
-    this.event('recovered', { inventory: inventory.counts(bot) })
   }
 
   /**
@@ -636,6 +664,36 @@ class Agent extends EventEmitter {
   }
 }
 
+const TRIVIAL_DROP_RE = /^(?:rotten_flesh|spider_eye|poisonous_potato|leaf_litter|stripped_.*_log|wheat_seeds|beetroot_seeds|melon_seeds|pumpkin_seeds|torchflower_seeds|egg|snowball|poppy|dandelion|.*_tulip|azure_bluet|oxeye_daisy|cornflower|allium|blue_orchid|lily_of_the_valley|short_grass|tall_grass|fern|dead_bush|kelp|seagrass|dirt|gravel|sand|andesite|diorite|granite|tuff|moss_block|moss_carpet|glow_lichen|vine|arrow|string|bone|feather|leather|rabbit_hide|rabbit_foot|flint|stick|.*_sapling|mangrove_propagule|.*_wool|wooden_.*|crafting_table)$/
+
+const HIGH_VALUE_DROP_RE = /^(?:(?:iron|diamond|netherite)_(?:pickaxe|sword|axe|shovel|hoe|helmet|chestplate|leggings|boots)|shield|bow|crossbow|trident|elytra|diamond|emerald|iron_ingot|gold_ingot|netherite_.*|ancient_debris|bed|.*_bed)$/
+
+function hasHighValueDrops (counts) {
+  if (!counts || typeof counts !== 'object') return false
+  for (const [name, raw] of Object.entries(counts)) {
+    const n = Number(raw) || 0
+    if (n <= 0) continue
+    if (HIGH_VALUE_DROP_RE.test(name)) return true
+    if (name === 'raw_iron' && n >= 4) return true
+  }
+  return false
+}
+
+/**
+ * Whether lost death drops include anything worth a corpse run (stone+ tools, gear, ores, food, wood, or >= 32 items).
+ */
+function isWorthRecovering (counts) {
+  if (!counts || typeof counts !== 'object') return false
+  let total = 0
+  for (const [name, raw] of Object.entries(counts)) {
+    const n = Number(raw) || 0
+    if (n <= 0) continue
+    total += n
+    if (!TRIVIAL_DROP_RE.test(name)) return true
+  }
+  return total >= 32
+}
+
 function posOf (bot) {
   const p = bot.entity?.position
   return p ? { x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10, z: Math.round(p.z * 10) / 10 } : null
@@ -666,4 +724,4 @@ function createAgent (opts) {
   return Agent.create(opts)
 }
 
-module.exports = { Agent, createAgent, loadPlugins, runSkill, runScenario, skills: defaultSkills, formatEvent, jsonSafe, DEFAULT_STEP_TIMEOUT, STUCK_MS, WIND_DOWN_MS }
+module.exports = { Agent, createAgent, loadPlugins, runSkill, runScenario, skills: defaultSkills, formatEvent, jsonSafe, isWorthRecovering, hasHighValueDrops, DEFAULT_STEP_TIMEOUT, STUCK_MS, WIND_DOWN_MS }

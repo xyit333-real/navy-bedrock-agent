@@ -73,7 +73,7 @@ async function cook (bot, { signal, deadline }) {
  * sight (exploring for them when allowed), cooks the meat; when no animal is left and `fishing` is set, fishes (a rod
  * carried or made from 2 carried string) — mineflayer-auto-eat eats when hungry.
  */
-async function food (bot, { min = 8, items = 0, stock = false, signal, timeout = 150000, explore: mayExplore = true, radius = 64, fishing = false } = {}) {
+async function food (bot, { min = 8, items = 0, stock = false, signal, timeout = 150000, explore: mayExplore = true, radius = 64, exploreDistance = 160, fishing = false } = {}) {
   const started = Date.now()
   const hunted = {}
   const explore = require('./explore')
@@ -101,10 +101,10 @@ async function food (bot, { min = 8, items = 0, stock = false, signal, timeout =
       await surface(bot, { signal }).catch((err) => { if (isAbort(err)) throw err })
       const until = () => {
         open = underOpenSky(bot)
-        return nearestPrey(bot, 48, inReach)
+        return nearestPrey(bot, Math.min(48, radius), inReach)
       }
       // half of what is left at most: fishing needs time too
-      const r = await explore.explore(bot, { until, maxDistance: 160, signal, timeout: Math.max(20000, (timeout - (Date.now() - started)) * (fishing ? 0.5 : 1)) })
+      const r = await explore.explore(bot, { until, maxDistance: exploreDistance, signal, timeout: Math.max(20000, (timeout - (Date.now() - started)) * (fishing ? 0.5 : 1)) })
       open = underOpenSky(bot)
       prey = r.found ? nearestPrey(bot, radius, inReach) : null
     }
@@ -253,11 +253,15 @@ async function escape (bot, { signal, timeout = 150000, away } = {}) {
   navigate.stopPathfinder(bot)
   if (inWater(bot)) {
     await swimUp(bot, signal).catch((err) => { if (isAbort(err)) throw err })
-    const bank = nearestBank(bot, 12)
+    const bank = nearestBank(bot, 16)
     if (bank) {
       log(bot, `escape: out of the water onto ${navigate.fmt(bank)}`)
-      await navigate.goto(bot, new goals.GoalBlock(bank.x, bank.y, bank.z), { signal, timeout: Math.min(40000, left()), attempts: 2, legs: false, escape: false })
-        .catch((err) => { if (isAbort(err)) throw err; log(bot, `escape: ${err.message}`) })
+      const climbed = await swimToBank(bot, bank, signal, { timeout: Math.min(18000, left()) })
+        .catch((err) => { if (isAbort(err)) throw err; log(bot, `escape: ${err.message}`); return false })
+      if (!climbed && inWater(bot)) {
+        await navigate.goto(bot, new goals.GoalBlock(bank.x, bank.y, bank.z), { signal, timeout: Math.min(25000, left()), attempts: 2, legs: false, escape: false })
+          .catch((err) => { if (isAbort(err)) throw err; log(bot, `escape: ${err.message}`) })
+      }
     }
     if (inWater(bot)) await navigate.unstick(bot, { signal }).catch((err) => { if (isAbort(err)) throw err })
   }
@@ -287,7 +291,34 @@ async function escape (bot, { signal, timeout = 150000, away } = {}) {
   return { position: { x: p.x, y: p.y, z: p.z }, surfaced: underOpenSky(bot) }
 }
 
-/** the nearest dry standable cell (≤ radius) next to the water, about the water's height */
+/** nearest water surface cell (<= radius) with open air above it, to escape underwater overhangs */
+function openWaterSurface (bot, radius = 16) {
+  const here = bot.entity.position.floored()
+  let best = null
+  for (let dx = -radius; dx <= radius; dx++) {
+    for (let dz = -radius; dz <= radius; dz++) {
+      const topSolid = world.surfaceY(bot, here.x + dx, here.z + dz, {
+        top: Math.min(319, here.y + 24),
+        bottom: here.y - 1,
+        ground: (b) => world.isSolid(b) && !/leaves/.test(b.name)
+      })
+      if (topSolid !== null && topSolid > here.y) continue
+      for (let dy = 0; dy <= 12; dy++) {
+        const p = here.offset(dx, dy, dz)
+        const b = bot.blockAt(p)
+        const above = bot.blockAt(p.offset(0, 1, 0))
+        if (world.isWater(b) && world.isPassable(above) && !world.isWater(above)) {
+          const d = Math.hypot(dx, dz) + dy * 0.25
+          if (!best || d < best.d) best = { p: p.offset(0, 1, 0), d }
+          break
+        }
+      }
+    }
+  }
+  return best?.p ?? null
+}
+
+/** the nearest dry standable cell (<= radius) next to the water, preferring shoreline cells */
 function nearestBank (bot, radius = 12) {
   const here = bot.entity.position.floored()
   let best = null
@@ -296,7 +327,8 @@ function nearestBank (bot, radius = 12) {
       for (let dy = -1; dy <= 3; dy++) {
         const p = here.offset(dx, dy, dz)
         if (!world.standable(bot, p) || world.isWater(bot.blockAt(p.offset(0, -1, 0)))) continue
-        const d = Math.hypot(dx, dz) + Math.abs(dy) * 0.5
+        const shoreline = world.HORIZONTAL.some((h) => world.isWater(bot.blockAt(p.plus(h))) || world.isWater(bot.blockAt(p.plus(h).offset(0, -1, 0))))
+        const d = Math.hypot(dx, dz) + Math.abs(dy) * 0.5 - (shoreline ? 2 : 0)
         if (!best || d < best.d) best = { p, d }
       }
     }
@@ -332,8 +364,24 @@ async function surface (bot, { signal, timeout = 240000 } = {}) {
   const spent = () => Date.now() - started - safetyMsSince(agentOf(bot)?.safety, started)
   if (!underOpenSky(bot)) {
     let feet = bot.entity.position.floored()
-    if (columnWet(bot, feet.x, feet.z, feet.y)) {
-      // a lake / an aquifer above: climbing into it ends at the bottom of the water (sand falls in, the bot drowns);
+    if (inWater(bot)) {
+      // Already submerged (e.g. under a river overhang): swim out to open water / bank instead of tunneling into underwater rock
+      await swimUp(bot, signal)
+      if (!underOpenSky(bot) && inWater(bot)) {
+        const escapeCell = openWaterSurface(bot, 16) ?? nearestBank(bot, 16)
+        if (escapeCell) {
+          log(bot, `surface: submerged under overhang at ${navigate.fmt(feet)}; swimming out toward ${navigate.fmt(escapeCell)}`)
+          await swimToBank(bot, escapeCell, signal, { timeout: 15000 }).catch((err) => { if (isAbort(err)) throw err })
+          await swimUp(bot, signal)
+        }
+        const bank = nearestBank(bot, 16)
+        if (bank && inWater(bot)) {
+          await swimToBank(bot, bank, signal, { timeout: 15000 }).catch((err) => { if (isAbort(err)) throw err })
+        }
+      }
+      feet = bot.entity.position.floored()
+    } else if (columnWet(bot, feet.x, feet.z, feet.y)) {
+      // dry mine shaft with a lake / aquifer above: climbing into it ends at the bottom of the water;
       // move under a dry column first (pathfinder tunnels on this level)
       const dry = dryColumn(bot, feet)
       if (!dry) log(bot, `surface: water above ${navigate.fmt(feet)} and no dry column within 16 blocks`)
@@ -486,6 +534,48 @@ async function swimUp (bot, signal) {
 }
 
 /**
+ * Swim directly toward a dry shoreline cell using forward + jump controls, climbing onto the bank edge.
+ */
+async function swimToBank (bot, bank, signal, { timeout = 15000 } = {}) {
+  const started = Date.now()
+  const target = bank.offset(0.5, 0, 0.5)
+  let lastPos = bot.entity.position.clone()
+  let stalledTicks = 0
+  try {
+    while (Date.now() - started < timeout) {
+      checkAbort(signal)
+      const safety = agentOf(bot)?.safety
+      if (safety?.busy) {
+        bot.setControlState('forward', false)
+        bot.setControlState('jump', false)
+        await safety.idle(signal)
+        lastPos = bot.entity.position.clone()
+        stalledTicks = 0
+        continue
+      }
+      const here = bot.entity.position
+      if ((!inWater(bot) && bot.entity.onGround) || (here.y >= bank.y - 0.05 && Math.hypot(here.x - target.x, here.z - target.z) < 0.7 && bot.entity.onGround)) {
+        break
+      }
+      await bot.lookAt(target.offset(0, bot.entity.eyeHeight ?? 1.62, 0), true)
+      bot.setControlState('forward', true)
+      bot.setControlState('jump', true)
+      await waitTicks(bot, 1, signal)
+      if (Math.hypot(bot.entity.position.x - lastPos.x, bot.entity.position.z - lastPos.z) > 0.15) {
+        lastPos = bot.entity.position.clone()
+        stalledTicks = 0
+      } else if (++stalledTicks > 30) {
+        break
+      }
+    }
+  } finally {
+    bot.setControlState('forward', false)
+    bot.setControlState('jump', false)
+  }
+  return !inWater(bot) || bot.entity.position.floored().equals(bank)
+}
+
+/**
  * Clear `pos` (gravel / sand may keep falling in). Throws UNSAFE when lava would flow in; water is accepted (the bot
  * swims up through it).
  */
@@ -587,4 +677,4 @@ const surfaceSkill = defineSkill('surface', (bot, args) => surface(bot, args), {
 const fishSkill = defineSkill('fish', (bot, args) => fish(bot, args), { description: 'fish with a rod on a shore (bot.fish)' })
 const escapeSkill = defineSkill('escape', (bot, args) => escape(bot, args), { description: 'out of the water, up to the sky, away from a spot (last-resort unstick)' })
 
-module.exports = { skills: { food: foodSkill, surface: surfaceSkill, fish: fishSkill, escape: escapeSkill }, food, surface, escape, fish, fishingSpot, nearestBank, climbUp, pillarStep, stairStepUp, swimUp, inWater, foodPoints, foodItems, safetyMsSince, underOpenSky, nearestPrey, PREY, COOKED }
+module.exports = { skills: { food: foodSkill, surface: surfaceSkill, fish: fishSkill, escape: escapeSkill }, food, surface, escape, fish, fishingSpot, nearestBank, swimToBank, climbUp, pillarStep, stairStepUp, swimUp, inWater, foodPoints, foodItems, safetyMsSince, underOpenSky, nearestPrey, PREY, COOKED }

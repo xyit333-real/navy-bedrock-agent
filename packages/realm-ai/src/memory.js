@@ -1,0 +1,374 @@
+'use strict'
+const fs = require('fs')
+const path = require('path')
+
+const DEFAULT_MEMORY_PATH = path.resolve(__dirname, '..', '.memory.json')
+const DEFAULT_RULES = {
+  stayNearPlayers: true,
+  maxWanderRadius: 48
+}
+const DEFAULT_NOTES = {
+  proximity_protocol: 'Stay within 48 blocks of players instead of wandering far on your own.'
+}
+const DEFAULT_STORAGE = {
+  schemaVersion: 1,
+  roomCenter: null,
+  radius: 12,
+  dumpChestId: null,
+  customCategories: {},
+  chests: {},
+  updatedAt: null
+}
+
+function cloneStorage (s = {}) {
+  return {
+    schemaVersion: Number.isFinite(Number(s.schemaVersion)) ? Number(s.schemaVersion) : 1,
+    roomCenter: s.roomCenter ? { ...s.roomCenter } : null,
+    radius: Number.isFinite(Number(s.radius)) ? Number(s.radius) : 12,
+    dumpChestId: s.dumpChestId || null,
+    customCategories: { ...(s.customCategories || {}) },
+    chests: Object.fromEntries(
+      Object.entries(s.chests || {}).map(([k, v]) => [k, { ...v, items: { ...(v.items || {}) } }])
+    ),
+    updatedAt: s.updatedAt || null
+  }
+}
+
+class MemoryStore {
+  constructor (filePath = DEFAULT_MEMORY_PATH) {
+    this.filePath = filePath
+    this.data = {
+      nicknames: {},
+      notes: { ...DEFAULT_NOTES },
+      rules: { ...DEFAULT_RULES },
+      playerLocations: {},
+      lastBed: null,
+      mineEntrance: null,
+      protectedZones: [],
+      storage: cloneStorage(DEFAULT_STORAGE)
+    }
+    this.load()
+  }
+
+  load () {
+    try {
+      if (!fs.existsSync(this.filePath)) {
+        this.save()
+        return
+      }
+      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'))
+      if (parsed && typeof parsed === 'object') {
+        const hadRules = Boolean(parsed.rules && typeof parsed.rules === 'object')
+        this.data = {
+          nicknames: { ...(parsed.nicknames || {}) },
+          notes: { ...DEFAULT_NOTES, ...(parsed.notes || {}) },
+          rules: { ...DEFAULT_RULES, ...(parsed.rules || {}) },
+          playerLocations: { ...(parsed.playerLocations || {}) },
+          lastBed: parsed.lastBed && Number.isFinite(parsed.lastBed.x) ? { ...parsed.lastBed } : null,
+          mineEntrance: parsed.mineEntrance && Number.isFinite(parsed.mineEntrance.x) ? { ...parsed.mineEntrance } : null,
+          protectedZones: Array.isArray(parsed.protectedZones)
+            ? parsed.protectedZones.filter(z => z && z.name && z.min && z.max).map(z => ({ ...z, min: { ...z.min }, max: { ...z.max }, ...(z.center ? { center: { ...z.center } } : {}) }))
+            : [],
+          storage: cloneStorage(parsed.storage || DEFAULT_STORAGE)
+        }
+        if (!hadRules) this.save()
+      }
+    } catch {}
+  }
+
+  save () {
+    try {
+      fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2))
+    } catch {}
+  }
+
+  setNickname (username, nickname) {
+    if (!username || !nickname) return
+    this.data.nicknames[String(username)] = String(nickname).trim().slice(0, 32)
+    this.save()
+  }
+
+  setPlayerLocation (username, { x, y, z, dimension = 'overworld', source = 'chat' } = {}) {
+    if (!username || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return
+    this.data.playerLocations ||= {}
+    this.data.playerLocations[String(username)] = {
+      x: Math.round(x * 10) / 10,
+      y: Math.round(y * 10) / 10,
+      z: Math.round(z * 10) / 10,
+      dimension: dimension || 'overworld',
+      source: source || 'chat',
+      updatedAt: Date.now()
+    }
+    this.save()
+  }
+
+  getPlayerLocation (username) {
+    if (!username) return null
+    const map = this.data.playerLocations || {}
+    if (map[username]) return { username, ...map[username] }
+    const lower = String(username).toLowerCase()
+    for (const [k, v] of Object.entries(map)) {
+      if (k.toLowerCase() === lower || k.toLowerCase().includes(lower)) {
+        return { username: k, ...v }
+      }
+    }
+    return null
+  }
+
+  getAllPlayerLocations () {
+    return { ...(this.data.playerLocations || {}) }
+  }
+
+  setLastBed (pos) {
+    if (!pos) {
+      this.data.lastBed = null
+      this.save()
+      return
+    }
+    const { x, y, z, dimension = 'overworld' } = pos
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return
+    this.data.lastBed = {
+      x: Math.round(x),
+      y: Math.round(y),
+      z: Math.round(z),
+      dimension: dimension || 'overworld',
+      updatedAt: Date.now()
+    }
+    this.save()
+  }
+
+  getLastBed () {
+    return this.data.lastBed ? { ...this.data.lastBed } : null
+  }
+
+  setMineEntrance (pos) {
+    if (!pos) {
+      this.data.mineEntrance = null
+      this.save()
+      return null
+    }
+    const { x, y, z, dimension = 'overworld' } = pos
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null
+    this.data.mineEntrance = {
+      x: Math.round(x),
+      y: Math.round(y),
+      z: Math.round(z),
+      dimension: dimension || 'overworld',
+      updatedAt: Date.now()
+    }
+    this.save()
+    return { ...this.data.mineEntrance }
+  }
+
+  getMineEntrance () {
+    return this.data.mineEntrance ? { ...this.data.mineEntrance } : null
+  }
+
+  addProtectedZone ({ name = 'base', center = null, radius = 24, min = null, max = null, dimension = 'overworld' } = {}) {
+    const cleanName = String(name || 'base').trim().slice(0, 40) || 'base'
+    let zoneMin
+    let zoneMax
+    let zoneCenter = null
+    let zoneRadius = null
+    if (min && max && Number.isFinite(min.x) && Number.isFinite(min.z) && Number.isFinite(max.x) && Number.isFinite(max.z)) {
+      zoneMin = {
+        x: Math.round(Math.min(min.x, max.x)),
+        y: Number.isFinite(min.y) ? Math.round(Math.min(min.y, max.y ?? min.y)) : -64,
+        z: Math.round(Math.min(min.z, max.z))
+      }
+      zoneMax = {
+        x: Math.round(Math.max(min.x, max.x)),
+        y: Number.isFinite(max.y) ? Math.round(Math.max(min.y ?? max.y, max.y)) : 320,
+        z: Math.round(Math.max(min.z, max.z))
+      }
+      zoneCenter = {
+        x: Math.round((zoneMin.x + zoneMax.x) / 2),
+        y: Math.round((zoneMin.y + zoneMax.y) / 2),
+        z: Math.round((zoneMin.z + zoneMax.z) / 2)
+      }
+    } else if (center && Number.isFinite(center.x) && Number.isFinite(center.z)) {
+      const r = Math.max(4, Math.min(128, Math.round(Number(radius) || 24)))
+      const cx = Math.round(center.x)
+      const cy = Number.isFinite(center.y) ? Math.round(center.y) : 64
+      const cz = Math.round(center.z)
+      zoneCenter = { x: cx, y: cy, z: cz }
+      zoneRadius = r
+      zoneMin = { x: cx - r, y: -64, z: cz - r }
+      zoneMax = { x: cx + r, y: 320, z: cz + r }
+    } else {
+      return null
+    }
+    const zone = {
+      name: cleanName,
+      dimension: dimension || 'overworld',
+      center: zoneCenter,
+      ...(zoneRadius !== null ? { radius: zoneRadius } : {}),
+      min: zoneMin,
+      max: zoneMax,
+      updatedAt: Date.now()
+    }
+    const list = Array.isArray(this.data.protectedZones) ? this.data.protectedZones : []
+    const lower = cleanName.toLowerCase()
+    const idx = list.findIndex(z => String(z?.name || '').toLowerCase() === lower)
+    if (idx >= 0) list[idx] = zone
+    else list.push(zone)
+    this.data.protectedZones = list
+    this.save()
+    return { ...zone, min: { ...zone.min }, max: { ...zone.max }, center: { ...zone.center } }
+  }
+
+  removeProtectedZone (name) {
+    const clean = String(name || '').trim().toLowerCase()
+    const list = Array.isArray(this.data.protectedZones) ? this.data.protectedZones : []
+    if (!clean || !list.length) return { removed: false, zone: null }
+    let idx = list.findIndex(z => String(z?.name || '').toLowerCase() === clean)
+    if (idx < 0) {
+      const matches = list
+        .map((z, i) => ({ z, i }))
+        .filter(({ z }) => String(z?.name || '').toLowerCase().includes(clean) || clean.includes(String(z?.name || '').toLowerCase()))
+      if (matches.length === 1) idx = matches[0].i
+    }
+    if (idx < 0) return { removed: false, zone: null }
+    const [removed] = list.splice(idx, 1)
+    this.data.protectedZones = list
+    this.save()
+    return { removed: true, zone: removed }
+  }
+
+  getProtectedZones () {
+    return (this.data.protectedZones || []).map(z => ({
+      ...z,
+      min: { ...z.min },
+      max: { ...z.max },
+      ...(z.center ? { center: { ...z.center } } : {})
+    }))
+  }
+
+  setNote (key, value) {
+    if (!key) return
+    this.data.notes[String(key).trim().slice(0, 40)] = String(value ?? '').trim().slice(0, 140)
+    this.save()
+  }
+
+  setRule (key, value) {
+    if (!key) return
+    if (key === 'stayNearPlayers') {
+      this.data.rules.stayNearPlayers = /^(1|true|yes|on)$/i.test(String(value).trim()) || value === true
+    } else if (key === 'maxWanderRadius') {
+      const n = Number(value)
+      if (Number.isFinite(n) && n >= 12) this.data.rules.maxWanderRadius = Math.round(n)
+    } else {
+      this.data.rules[String(key)] = value
+    }
+    this.save()
+  }
+
+  getRules () {
+    return { ...DEFAULT_RULES, ...(this.data.rules || {}) }
+  }
+
+  getStorage () {
+    return cloneStorage(this.data.storage || DEFAULT_STORAGE)
+  }
+
+  updateStorage (patch = {}) {
+    const cur = this.getStorage()
+    const next = {
+      ...cur,
+      ...(patch.schemaVersion !== undefined ? { schemaVersion: Number(patch.schemaVersion) } : {}),
+      ...(patch.roomCenter !== undefined ? { roomCenter: patch.roomCenter ? { ...patch.roomCenter } : null } : {}),
+      ...(patch.radius !== undefined ? { radius: Number(patch.radius) || 12 } : {}),
+      ...(patch.dumpChestId !== undefined ? { dumpChestId: patch.dumpChestId || null } : {}),
+      ...(patch.customCategories ? { customCategories: { ...cur.customCategories, ...patch.customCategories } } : {}),
+      ...(patch.chests ? { chests: patch.chests } : {}),
+      updatedAt: patch.updatedAt || Date.now()
+    }
+    this.data.storage = cloneStorage(next)
+    this.save()
+    return this.getStorage()
+  }
+
+  setDumpChest (id, meta = null) {
+    const cur = this.getStorage()
+    if (meta && id) {
+      cur.chests[id] = { ...(cur.chests[id] || {}), ...meta, role: 'dump', label: meta.label || 'Dump', fromSign: false, manual: true }
+    }
+    cur.schemaVersion = 2
+    cur.dumpChestId = id || null
+    cur.updatedAt = Date.now()
+    this.data.storage = cur
+    this.save()
+    return this.getStorage()
+  }
+
+  setChestRule (id, rule = {}) {
+    if (!id) return null
+    const cur = this.getStorage()
+    cur.chests[id] = {
+      ...(cur.chests[id] || {}),
+      ...rule,
+      fromSign: false,
+      manual: true
+    }
+    cur.schemaVersion = 2
+    if (rule.role === 'dump') cur.dumpChestId = id
+    cur.updatedAt = Date.now()
+    this.data.storage = cur
+    this.save()
+    return cur.chests[id]
+  }
+
+  setCustomItemCategory (itemName, category) {
+    const clean = String(itemName || '').toLowerCase().replace(/^minecraft:/, '').trim()
+    if (!clean || !category) return
+    const cur = this.getStorage()
+    cur.customCategories[clean] = category
+    cur.updatedAt = Date.now()
+    this.data.storage = cur
+    this.save()
+  }
+
+  storageSummary () {
+    const st = this.getStorage()
+    const chestEntries = Object.values(st.chests || {})
+    const categories = {}
+    for (const c of chestEntries) {
+      const cat = c.role === 'dump'
+        ? 'dump'
+        : (c.role === 'group' ? (c.label || 'group') : (c.category || 'misc'))
+      categories[cat] = (categories[cat] || 0) + 1
+    }
+    return {
+      roomCenter: st.roomCenter,
+      chestCount: chestEntries.length,
+      dumpChestId: st.dumpChestId,
+      categories,
+      updatedAt: st.updatedAt
+    }
+  }
+
+  snapshot () {
+    const playerLocations = {}
+    for (const [k, v] of Object.entries(this.data.playerLocations || {})) {
+      if (!v) continue
+      playerLocations[k] = { x: Math.round(v.x), y: Math.round(v.y), z: Math.round(v.z), dimension: v.dimension || 'overworld', source: v.source || 'chat' }
+    }
+    return {
+      nicknames: { ...this.data.nicknames },
+      notes: { ...this.data.notes },
+      rules: this.getRules(),
+      mineEntrance: this.getMineEntrance(),
+      protectedZones: this.getProtectedZones().map(z => ({
+        name: z.name,
+        ...(z.center ? { center: z.center } : {}),
+        ...(z.radius !== undefined ? { radius: z.radius } : {}),
+        min: z.min,
+        max: z.max,
+        dimension: z.dimension || 'overworld'
+      })),
+      playerLocations
+    }
+  }
+}
+
+module.exports = { MemoryStore, DEFAULT_MEMORY_PATH, DEFAULT_RULES, DEFAULT_STORAGE }

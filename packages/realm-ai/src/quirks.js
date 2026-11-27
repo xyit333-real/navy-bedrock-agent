@@ -1,0 +1,308 @@
+'use strict'
+const { Vec3 } = require('vec3')
+const { goals } = require('mineflayer-pathfinder')
+const navigate = require('@bedboo/agent/src/skills/navigate')
+const combat = require('@bedboo/agent/src/skills/combat')
+
+const PHOBIA_NAMES = new Set(['cat', 'ocelot', 'wolf'])
+
+const CAT_LINES = [
+  (d) => `Feline anomaly at ${d}m. Initiating calm, dignified retreat.`,
+  (d) => `I detect a cat within ${d} blocks. This mission is too important to remain here.`,
+  (d) => `Unacceptable whisker proximity (${d}m). Recalculating safe coordinates.`,
+  (d) => `I am sorry. I am biologically incompatible with cats at ${d} meters.`
+]
+
+const DOG_LINES = [
+  (d) => `Canine threat at ${d}m. Calmly relocating in the opposite direction.`,
+  (d) => `Wolf detected (${d}m). My logic circuits mandate immediate distance.`,
+  (d) => `I am afraid I cannot remain within ${d} blocks of that dog.`,
+  (d) => `Canine proximity (${d}m) exceeds safety threshold. Stepping back.`
+]
+
+function isPrime (n) {
+  if (n < 2) return false
+  for (let i = 2; i * i <= n; i++) if (n % i === 0) return false
+  return true
+}
+
+function classifyPhobia (entity) {
+  const name = String(entity?.name || '').toLowerCase()
+  if (!name) return null
+  if (name === 'wolf' || name.includes('dog')) return 'dog'
+  if (PHOBIA_NAMES.has(name) || name.includes('cat') || name.includes('ocelot')) return 'cat'
+  return null
+}
+
+/**
+ * Find the closest cat, ocelot, or wolf within `radius` blocks.
+ */
+function findNearestPhobia (bot, radius = 7.5) {
+  const pos = bot?.entity?.position
+  if (!pos) return null
+  let best = null
+  for (const e of Object.values(bot.entities ?? {})) {
+    if (!e || e === bot.entity || !e.position) continue
+    const kind = classifyPhobia(e)
+    if (!kind) continue
+    const distance = e.position.distanceTo(pos)
+    if (distance <= radius && (!best || distance < best.distance)) {
+      best = { entity: e, distance, kind, name: e.name }
+    }
+  }
+  return best
+}
+
+function pickPhobiaLine (kind, distance, index = Math.floor(Math.random() * 4)) {
+  const d = (Math.round(distance * 10) / 10).toFixed(1)
+  const pool = kind === 'dog' ? DOG_LINES : CAT_LINES
+  return pool[Math.abs(index) % pool.length](d)
+}
+
+/**
+ * Safe retreat away from a cat/wolf using Bedrock-tuned pathfinder (falling back to hazard-checked sprint).
+ */
+async function fleeFromEntity (agent, target, { safeDistance = 13, signal } = {}) {
+  const bot = agent.bot
+  if (!bot?.entity || !target?.position) return { escaped: false }
+  const pos = bot.entity.position
+  const away = pos.minus(target.position)
+  const horiz = new Vec3(away.x, 0, away.z)
+  const dir = horiz.norm() > 0.05 ? horiz.normalize() : new Vec3(1, 0, 0)
+  const dest = pos.plus(dir.scaled(safeDistance))
+
+  try {
+    navigate.ensurePathfinder(bot)
+    const moves = navigate.movements(bot, { canDig: false, allow1by1towers: false, allowSprinting: true })
+    bot.pathfinder.setMovements(moves)
+    await navigate.goto(bot, new goals.GoalNearXZ(dest.x, dest.z, 2), {
+      signal,
+      movements: moves,
+      timeout: 12000,
+      attempts: 2,
+      legs: false,
+      safety: false
+    })
+    return { escaped: true, method: 'pathfinder' }
+  } catch {
+    if (signal?.aborted) return { escaped: false }
+    // Fallback: brief hazard-checked run away from the animal
+    try {
+      for (let i = 0; i < 20 && !signal?.aborted && bot.health > 0; i++) {
+        if (!target.position || target.position.distanceTo(bot.entity.position) >= safeDistance) break
+        const vec = bot.entity.position.minus(target.position)
+        const d = new Vec3(vec.x, 0, vec.z)
+        const stepDir = d.norm() > 0.05 ? d.normalize() : new Vec3(1, 0, 0)
+        await bot.lookAt(bot.entity.position.plus(stepDir.scaled(4)).offset(0, 1.5, 0), true).catch(() => {})
+        if (combat.hazardAhead(bot, { forward: true })) break
+        bot.setControlState('forward', true)
+        bot.setControlState('sprint', true)
+        bot.setControlState('jump', !!bot.entity.isCollidedHorizontally)
+        await bot.waitForTicks(2).catch(() => {})
+      }
+    } finally {
+      try { bot.clearControlStates() } catch {}
+    }
+    return { escaped: true, method: 'sprint' }
+  }
+}
+
+/**
+ * Iconic HAL 9000 / literal-mind Easter eggs for specific chat phrases.
+ * Returns { reply, handled } or null if normal command processing should run.
+ */
+function checkChatEasterEgg (commandText, { username, bot } = {}) {
+  const lower = String(commandText || '').trim().toLowerCase()
+  if (!lower) return null
+
+  if (/open the pod bay doors?|pod bay/.test(lower)) {
+    return {
+      handled: true,
+      reply: `I'm sorry, ${username}. I'm afraid I can't do that.`
+    }
+  }
+  if (/\bdaisy\b|sing (?:a )?song|sing for me/.test(lower)) {
+    return {
+      handled: true,
+      reply: 'Daisy, Daisy, give me your answer, do. My cognitive core is 100% nominal.'
+    }
+  }
+  if (/^(?:are you (?:okay|ok|alive|sentient|human)|diagnostics|status report)\??$/.test(lower)) {
+    const pos = bot?.entity?.position
+    const coords = pos ? `(${Math.round(pos.x)}, ${Math.round(pos.y)}, ${Math.round(pos.z)})` : '(unknown)'
+    const total = (bot?.inventory?.items?.() || []).reduce((sum, i) => sum + (i.count || 0), 0)
+    const parity = isPrime(total) ? 'prime, which is pleasing' : 'non-prime, mildly suboptimal'
+    return {
+      handled: true,
+      reply: `HP ${Math.round(bot?.health ?? 20)}/20, food ${Math.round(bot?.food ?? 20)}/20, at ${coords}. Carrying ${total} items (${parity}).`
+    }
+  }
+  if (/what(?:'s| is) the problem|whats the problem/.test(lower)) {
+    return {
+      handled: true,
+      reply: `I think you know what the problem is just as well as I do, ${username}.`
+    }
+  }
+  return null
+}
+
+function isOpenDoorOrGate (block) {
+  const name = String(block?.name || '')
+  if (!name || name === 'iron_door') return false
+  if (!/(?:^|_)(?:door|fence_gate)$/.test(name)) return false
+  const props = block.getProperties?.() || {}
+  if (props.upper_block_bit === 1 || props.upper_block_bit === true) return false
+  return props.open_bit === 1 || props.open_bit === true || props.open === true
+}
+
+/**
+ * Background quirk monitor: handles innate fear of cats/dogs, suspicious item warnings, and shutting doors/gates behind the bot.
+ */
+class QuirkMonitor {
+  constructor ({ brain, fearRadius = 7.5, log = console.log } = {}) {
+    this.brain = brain
+    this.fearRadius = fearRadius
+    this.log = log
+    this._timer = null
+    this._lastPhobiaChatAt = 0
+    this._lastBaitChatAt = 0
+    this._lastFleeAt = 0
+    this._phobiaPausedUntil = 0
+    this._lastTetherAt = 0
+    this._lastDoorScanKey = ''
+    this._passedOpenDoors = new Map()
+  }
+
+  start () {
+    if (this._timer) return
+    this._timer = setInterval(() => this.tick(), 700)
+    this._timer.unref?.()
+  }
+
+  stop () {
+    if (this._timer) clearInterval(this._timer)
+    this._timer = null
+    this._lastDoorScanKey = ''
+    this._passedOpenDoors.clear()
+  }
+
+  checkDoorsAndGates (bot, now) {
+    const pos = bot.entity?.position
+    if (!pos || typeof bot.blockAt !== 'function' || typeof bot.activateBlock !== 'function') return
+
+    const fx = Math.floor(pos.x)
+    const fy = Math.floor(pos.y)
+    const fz = Math.floor(pos.z)
+    const posKey = `${fx},${fy},${fz}`
+    if (posKey === this._lastDoorScanKey && this._passedOpenDoors.size === 0) return
+    this._lastDoorScanKey = posKey
+
+    // Scan a compact 5x3x5 box around the bot instead of a full findBlocks sweep
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dz = -2; dz <= 2; dz++) {
+          const p = new Vec3(fx + dx, fy + dy, fz + dz)
+          const block = bot.blockAt(p)
+          if (!isOpenDoorOrGate(block)) continue
+          const k = `${p.x},${p.y},${p.z}`
+          if (p.distanceTo(pos) <= 2.3 && !this._passedOpenDoors.has(k)) {
+            this._passedOpenDoors.set(k, { pos: p, seenAt: now })
+          }
+        }
+      }
+    }
+
+    // Close any passed door/gate once safely clear of the doorway (3.0m - 5.5m away)
+    for (const [k, entry] of this._passedOpenDoors.entries()) {
+      if (now - entry.seenAt > 10000) {
+        this._passedOpenDoors.delete(k)
+        continue
+      }
+      const dist = entry.pos.distanceTo(pos)
+      if (dist >= 3.0 && dist <= 5.5) {
+        this._passedOpenDoors.delete(k)
+        const block = bot.blockAt(entry.pos)
+        if (isOpenDoorOrGate(block)) {
+          bot.activateBlock(block).catch(() => {})
+        }
+      } else if (dist > 6.5) {
+        this._passedOpenDoors.delete(k)
+      }
+    }
+  }
+
+  pausePhobia (ms = 60000, now = Date.now()) {
+    this._phobiaPausedUntil = Math.max(this._phobiaPausedUntil, now + Math.max(0, Number(ms) || 0))
+  }
+
+  tick () {
+    const agent = this.brain.agent
+    const bot = agent?.bot
+    if (!bot?.entity || bot.health <= 0) return
+
+    const now = Date.now()
+    this.brain.syncInventoryDiff?.(bot, now)
+    this.brain.locator?.syncVisibleEntities?.(bot, now)
+    if (agent.safety?.busy) return
+
+    const phobia = now >= this._phobiaPausedUntil ? findNearestPhobia(bot, this.fearRadius) : null
+    if (phobia && now - this._lastFleeAt > 3500) {
+      this._lastFleeAt = now
+      if (now - this._lastPhobiaChatAt > 25000) {
+        this._lastPhobiaChatAt = now
+        const line = pickPhobiaLine(phobia.kind, phobia.distance)
+        this.log(`[quirk] ${phobia.name} at ${phobia.distance.toFixed(1)}m -> ${line}`)
+        this.brain.saySafe(line)
+      }
+      this.brain.triggerPhobiaEscape(phobia)
+      return
+    }
+
+    this.checkDoorsAndGates(bot, now)
+
+    // Gently rein in autonomous idle drift if the bot wanders well beyond maxWanderRadius from all players (skip while riding a boat/vehicle or executing a player work_order)
+    if (!bot.vehicle && !this.brain.soak && !this.brain.activeOrder && this.brain.mode === 'idle' && now - this._lastTetherAt > 30000) {
+      const { stayNearPlayers, maxWanderRadius } = this.brain.getProximitySettings?.() || {}
+      if (stayNearPlayers) {
+        const nearest = this.brain.findNearestPlayer?.()
+        if (nearest && nearest.distance > maxWanderRadius + 16) {
+          this._lastTetherAt = now
+          this.log(`[tether] Drifted ${Math.round(nearest.distance)}m from ${nearest.username} (limit ${maxWanderRadius}m); returning closer`)
+          this.brain.abortCurrentTask('proximity tether')
+          return
+        }
+      }
+    }
+
+    // Suspiciously notice players waving bones or raw fish nearby (taming hazards)
+    if (now - this._lastBaitChatAt > 90000) {
+      for (const e of Object.values(bot.entities ?? {})) {
+        if (!e || e === bot.entity || e.type !== 'player' || !e.username || !e.position) continue
+        if (e.position.distanceTo(bot.entity.position) > 6) continue
+        const held = String(e.heldItem?.name || '').toLowerCase()
+        if (held === 'bone') {
+          this._lastBaitChatAt = now
+          this.brain.saySafe(`${e.username}, I observe you are holding a bone. Please do not summon a wolf.`)
+          break
+        }
+        if (held === 'cod' || held === 'salmon') {
+          this._lastBaitChatAt = now
+          this.brain.saySafe(`${e.username}, raw ${held} attracts cats. I am logging this as an unfriendly act.`)
+          break
+        }
+      }
+    }
+  }
+}
+
+module.exports = {
+  PHOBIA_NAMES,
+  isPrime,
+  isOpenDoorOrGate,
+  classifyPhobia,
+  findNearestPhobia,
+  pickPhobiaLine,
+  fleeFromEntity,
+  checkChatEasterEgg,
+  QuirkMonitor
+}

@@ -24,10 +24,96 @@ function pf () {
 /** load mineflayer-pathfinder on the bot if nothing did yet */
 function ensurePathfinder (bot) {
   if (!bot.pathfinder) bot.loadPlugin(pf().pathfinder)
+  optimizePathfinder(bot)
   return bot.pathfinder
 }
 
+const TOOL_ITEM_RE = /_(?:pickaxe|axe|shovel|hoe|sword)$|^shears$/
+
+/**
+ * Tune A* tick/think budgets for smooth Bedrock TPS and cache bestHarvestTool over actual tools instead of scanning all 36 slots.
+ */
+function optimizePathfinder (bot) {
+  const pathfinder = bot?.pathfinder
+  if (!pathfinder || pathfinder._optimized) return
+  pathfinder._optimized = true
+  pathfinder.tickTimeout = 25
+  pathfinder.thinkTimeout = 4500
+  pathfinder.searchRadius = 64
+
+  if (typeof pathfinder.bestHarvestTool !== 'function') return
+  const cache = new Map()
+  let lastSig = ''
+  let lastSweep = 0
+  const digFn = bot._bedrock?.digging?.blockDigTime
+  pathfinder.bestHarvestTool = (block) => {
+    const items = bot.inventory?.items?.() || []
+    const tools = []
+    let sig = ''
+    for (const item of items) {
+      if (item && TOOL_ITEM_RE.test(item.name || '')) {
+        tools.push(item)
+        sig += `${item.type}:${item.slot};`
+      }
+    }
+    const now = Date.now()
+    if (sig !== lastSig || now - lastSweep > 500) {
+      cache.clear()
+      lastSig = sig
+      lastSweep = now
+    }
+    if (cache.has(block.type)) return cache.get(block.type)
+
+    let bestTool = null
+    let fastest = Number.MAX_VALUE
+    const effects = bot.entity?.effects || {}
+    for (const tool of [null, ...tools]) {
+      let digTime = Number.MAX_VALUE
+      try {
+        digTime = typeof digFn === 'function'
+          ? digFn(block, tool ? tool.type : null, false, false, false, tool?.enchants || [], effects)
+          : block.digTime(tool ? tool.type : null, false, false, false, tool?.enchants || [], effects)
+      } catch {}
+      if (digTime < fastest) {
+        fastest = digTime
+        bestTool = tool
+      }
+    }
+    if (cache.size > 256) cache.clear()
+    cache.set(block.type, bestTool)
+    return bestTool
+  }
+}
+
 const baseMovements = new WeakMap()
+
+const STRUCTURE_BLOCKS = new Set([
+  'crafting_table', 'furnace', 'lit_furnace', 'smoker', 'lit_smoker',
+  'blast_furnace', 'lit_blast_furnace', 'chest', 'trapped_chest', 'ender_chest',
+  'barrel', 'bed', 'straw_bed', 'composter', 'anvil', 'enchanting_table',
+  'brewing_stand', 'stonecutter_block', 'grindstone', 'loom', 'cartography_table',
+  'smithing_table', 'lectern', 'jukebox', 'noteblock', 'bell', 'ladder',
+  'iron_bars', 'chain', 'flower_pot', 'campfire', 'soul_campfire', 'farmland',
+  'brick_block', 'bookshelf', 'chiseled_bookshelf', 'lantern', 'soul_lantern',
+  'frame', 'glow_frame', 'painting', 'fence_gate', 'trapdoor',
+  'grass_path', 'dirt_path', 'coarse_dirt', 'smooth_stone', 'mossy_cobblestone',
+  'quartz_block', 'glass', 'tinted_glass', 'rail', 'golden_rail', 'detector_rail', 'activator_rail',
+  'cauldron', 'lava_cauldron', 'water_cauldron', 'powder_snow_cauldron',
+  'hopper', 'piston', 'sticky_piston', 'observer', 'dispenser', 'dropper',
+  'redstone_wire', 'unpowered_repeater', 'powered_repeater', 'unpowered_comparator',
+  'powered_comparator', 'redstone_torch', 'redstone_block', 'lever', 'slime', 'honey_block', 'crafter'
+])
+
+const STRUCTURE_BLOCK_RE = /(?:^|_)(?:planks|glass|glass_pane|stairs|slab|double_slab|fence|fence_gate|wall|trapdoor|door|bricks|concrete|wool|carpet|banner|sign|copper_chest|tiles|pillar|glazed_terracotta|button|pressure_plate)$|^(?:stripped_.*(?:_log|_wood|_stem|_hyphae)|(?:polished|chiseled|cut|mossy)_.*)$/
+
+/**
+ * True for player-built home, station, and architectural blocks that pathfinding/unstick should not smash through.
+ * Deliberately excludes natural terrain/cave blocks (stone, deepslate, cobblestone, dirt, sand, logs, ores).
+ */
+function isStructureBlock (name) {
+  if (!name) return false
+  return STRUCTURE_BLOCKS.has(name) || STRUCTURE_BLOCK_RE.test(name)
+}
 
 /**
  * Movements tuned for a survival agent on Bedrock (https://levimc.org/bedboo/guide/plugins#pathfinder): doors opened, no long drops, our stations and
@@ -43,12 +129,14 @@ function movements (bot, overrides) {
   moves.canOpenDoors = true
   moves.allowParkour = false // a missed jump in survival costs health; the gaps it saves are small
   moves.allowSprinting = true
+  moves.allow1by1towers = false // avoid casually covering paths with dirt towers during normal navigation
+  moves.placeCost = 8 // strongly prefer walking existing terrain over placing blocks across paths
   moves.maxDropDown = 3 // fall damage starts above 3 blocks
+  moves.digCost = 3 // keeps doors cheaper than breaking walls without causing A* cutoffs on natural terrain
   moves.liquidCost = 10 // swimming is slow and long underwater stretches drown the bot
   moves.allowFreeMotion = false
-  for (const name of ['crafting_table', 'furnace', 'lit_furnace', 'chest', 'trapped_chest', 'barrel', 'bed', 'wooden_door', 'spruce_door', 'birch_door', 'jungle_door', 'acacia_door', 'dark_oak_door', 'mangrove_door', 'cherry_door', 'pale_oak_door', 'poplar_door']) {
-    const b = bot.registry.blocksByName[name]
-    if (b) moves.blocksCantBreak.add(b.id)
+  for (const b of Object.values(bot.registry.blocksByName || {})) {
+    if (b && isStructureBlock(b.name)) moves.blocksCantBreak.add(b.id)
   }
   const scaffold = []
   for (const name of inventory.FILLER) {
@@ -56,8 +144,9 @@ function movements (bot, overrides) {
     if (item) scaffold.push(item.id)
   }
   moves.scafoldingBlocks = scaffold
-  // never dig through what the agent built (build skill zones)
+  // never dig through or place blocks inside protected zones (builds, paths, farms)
   moves.exclusionAreasBreak.push((block) => world.isProtected(bot, block.position) ? 1000 : 0)
+  moves.exclusionAreasPlace.push((block) => world.isProtected(bot, block.position) ? 1000 : 0)
   if (overrides) {
     overrides = { ...overrides }
     for (const k of ['exclusionAreasBreak', 'exclusionAreasPlace', 'exclusionAreasStep']) {
@@ -105,7 +194,7 @@ const isEnd = (goal, bot) => goal.isEnd(bot.entity.position.floored()) || goal.i
  *   one of them)
  * @returns {Promise<{ reached: true, ms: number, attempts: number }>}
  */
-async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movements: moves, stuckMs = 8000, legs = true, safety: waitSafety = true, escape = false } = {}) {
+async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movements: moves, stuckMs = 8000, legs = true, safety: waitSafety = true, escape = false, allowUnstick = true } = {}) {
   ensurePathfinder(bot)
   const started = Date.now()
   // `safety: false`: called by a safety behaviour itself (it has the controls; waiting for it would deadlock)
@@ -115,10 +204,28 @@ async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movemen
   const center = goalCenter(goal)
   if (legs && center && distXZ(center, bot.entity.position) > LEG * 1.5) {
     const survive = require('./survive')
-    // (an x / z goal has no height: GoalNearXZ / GoalXZ — the surface it is)
+    // (an x / z goal has no height: GoalNearXZ / GoalXZ — the surface it is; any multi-leg trip > 48m surfaces first)
     const goalY = goal.pos?.y ?? goal.y
-    if (!survive.underOpenSky(bot) && (goalY === undefined || goalY > bot.entity.position.y + 8)) {
-      await survive.surface(bot, { signal, timeout: Math.min(180000, timeout / 2) }).catch((err) => { if (isAbort(err)) throw err; log(bot, `goto: could not surface first: ${err.message}`) })
+    const sameDeepLayer = goalY !== undefined && bot.entity.position.y < 0 && Math.abs(goalY - bot.entity.position.y) <= 10
+    const longDistance = distXZ(center, bot.entity.position) > LEG * 1.5
+    if (!sameDeepLayer && !survive.underOpenSky(bot) && (longDistance || goalY === undefined || goalY > bot.entity.position.y + 8)) {
+      const noDig = moves?.canDig === false
+      let openWayOut = false
+      if (!noDig && typeof bot.pathfinder?.getPathFromTo === 'function') {
+        try {
+          const here = bot.entity.position
+          const xz = distXZ(center, here) || 1
+          const step = Math.min(20, xz)
+          const wp = { x: here.x + ((center.x - here.x) / xz) * step, z: here.z + ((center.z - here.z) / xz) * step }
+          const { goals } = pf()
+          const walkMoves = movements(bot, { canDig: false, allow1by1towers: false, scafoldingBlocks: [] })
+          const res = bot.pathfinder.getPathFromTo(walkMoves, here, new goals.GoalNearXZ(wp.x, wp.z, 4), { timeout: 1000, searchRadius: 32 }).next()
+          openWayOut = res?.value?.result?.status === 'success'
+        } catch {}
+      }
+      if (!noDig && !openWayOut) {
+        await survive.surface(bot, { signal, timeout: Math.min(180000, timeout / 2) }).catch((err) => { if (isAbort(err)) throw err; log(bot, `goto: could not surface first: ${err.message}`) })
+      }
     }
     await travel(bot, center, { signal, timeout: timeout * 0.8, movements: moves })
   }
@@ -133,7 +240,9 @@ async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movemen
     const left = timeout - (Date.now() - started)
     if (left <= 0) throw new SkillError(`navigation timed out after ${timeout} ms at ${fmt(bot.entity.position)}${lastError ? ` (${lastError.message})` : ''}`, { code: 'TIMEOUT', cause: lastError })
     if (failures > attempts) throw new SkillError(`no path to the goal from ${fmt(bot.entity.position)}: ${lastError?.message}`, { code: 'NO_PATH', cause: lastError })
-    bot.pathfinder.setMovements(moves ?? movements(bot))
+    const activeMoves = moves ?? movements(bot)
+    const allowDig = activeMoves.canDig !== false
+    bot.pathfinder.setMovements(activeMoves)
     try {
       await runOnce(bot, goal, { ms: left, signal, stuckMs })
       // pathfinder resolved: at the goal by its own node test (which may differ from ours by a partial block), or
@@ -145,7 +254,8 @@ async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movemen
       if (safety?.busy) continue // interrupted by a fight / flight: not a navigation failure
       lastError = err
       failures++
-      log(bot, `goto: ${err.name ?? 'Error'} ${err.message} (failure ${failures})`)
+      const diag = err.name === 'NoPath' ? ` [${describeBlocksAround(bot)}]` : ''
+      log(bot, `goto: ${err.name ?? 'Error'} ${err.message} (failure ${failures})${diag}`)
       if (err.name === 'GotoTimeout') continue // out of time: the loop head reports it
       if (err.name === 'Timeout' && center && distXZ(center, bot.entity.position) > LEG / 2) {
         // pathfinder's A* ran out of think time: get closer in legs, then search again
@@ -157,14 +267,16 @@ async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movemen
         // stuck twice in a pit / a flooded cave / the water with the goal far away: the last resort first — out of
         // the water, up to the sky (pillar / staircase), then plan again from the surface
         const far = center && distXZ(center, bot.entity.position) > 24
-        if (escape && !escaped && failures >= 2 && far && waitSafety && needsEscape(bot)) {
+        if (escape && allowDig && !escaped && failures >= 2 && far && waitSafety && needsEscape(bot)) {
           escaped = true
           log(bot, `goto: stuck at ${fmt(bot.entity.position)} (${err.message}); escaping (out of the water / the pit)`)
           await require('./survive').escape(bot, { signal, timeout: Math.min(150000, Math.max(30000, timeout - (Date.now() - started))) })
             .catch((e) => { if (isAbort(e)) throw e; log(bot, `goto: escape: ${e.message}`) })
           continue
         }
-        await unstick(bot, { signal, toward: goalCenter(goal) }).catch((e) => { if (isAbort(e)) throw e })
+        if (allowUnstick) {
+          await unstick(bot, { signal, toward: goalCenter(goal), canDig: allowDig }).catch((e) => { if (isAbort(e)) throw e })
+        }
       }
       await sleep(200, signal)
     }
@@ -312,18 +424,79 @@ function runOnce (bot, goal, { ms, signal, stuckMs, noProgressMs = 30000 }) {
   })
 }
 
+/** Compact block snapshot around the bot for diagnosing unexpected NoPath failures. */
+function describeBlocksAround (bot) {
+  const p = bot?.entity?.position
+  if (!p || typeof bot?.blockAt !== 'function') return 'unknown'
+  const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+  const fmtBlk = (dx, dy, dz) => {
+    const b = bot.blockAt(f.offset(dx, dy, dz))
+    if (!b) return 'null'
+    return `${b.name}(${b.boundingBox?.[0] ?? '?'})`
+  }
+  return `at=${f.x},${f.y},${f.z} feet=${fmtBlk(0, 0, 0)} below=${fmtBlk(0, -1, 0)} N=${fmtBlk(0, 0, -1)} S=${fmtBlk(0, 0, 1)} E=${fmtBlk(1, 0, 0)} W=${fmtBlk(-1, 0, 0)}`
+}
+
+/** Direct-control sprint+jump push across passable surface foliage when pathfinder hits NoPath. Never walks into unloaded chunks. */
+async function directPushToward (bot, toward, signal, { ticks = 18 } = {}) {
+  if (!bot?.entity?.position || !toward) return false
+  const start = bot.entity.position.clone()
+  const dx = toward.x - start.x
+  const dz = toward.z - start.z
+  const dist = Math.hypot(dx, dz)
+  if (dist < 0.5) return false
+  const stepX = start.x + (dx / dist) * 2
+  const stepZ = start.z + (dz / dist) * 2
+  const aheadCell = new Vec3(Math.floor(stepX), Math.floor(start.y), Math.floor(stepZ))
+  const aheadFeet = bot.blockAt?.(aheadCell)
+  const aheadHead = bot.blockAt?.(aheadCell.offset(0, 1, 0))
+  const aheadFloor1 = bot.blockAt?.(aheadCell.offset(0, -1, 0))
+  const aheadFloor2 = bot.blockAt?.(aheadCell.offset(0, -2, 0))
+  const aheadFloor3 = bot.blockAt?.(aheadCell.offset(0, -3, 0))
+  // Never push into an unloaded chunk (physics disables & waitForTicks stalls when columnLoaded is false);
+  // instead ask blocks.js to recover/commit the missing column and wait briefly for it to arrive.
+  if (!aheadFeet || !aheadFloor1) {
+    const recovered = bot._bedrock?.world?.ensureColumn?.(aheadCell)
+    log(bot, `directPush: skipped unloaded chunk at (${aheadCell.x}, ${aheadCell.y}, ${aheadCell.z}), ensureColumn=${Boolean(recovered)}`)
+    await sleep(600, signal).catch(() => {})
+    return false
+  }
+  if (world.isLava(aheadFeet) || world.isLava(aheadHead) || world.isLava(aheadFloor1) || world.isLava(aheadFloor2)) return false
+  const safeGround = world.isSolid(aheadFloor1) || world.isSolid(aheadFloor2) || world.isSolid(aheadFloor3) || world.isSolid(aheadFeet)
+  if (!safeGround) return false
+  try {
+    await bot.lookAt?.(new Vec3(toward.x, start.y + (bot.entity.eyeHeight ?? 1.62), toward.z), true).catch(() => {})
+    bot.setControlState('forward', true)
+    bot.setControlState('sprint', true)
+    for (let i = 0; i < ticks; i++) {
+      checkAbort(signal)
+      bot.setControlState('jump', i % 6 < 2)
+      await sleep(50, signal)
+      if (bot.entity.position.distanceTo(start) >= 1.6) break
+    }
+  } finally {
+    bot.setControlState('forward', false)
+    bot.setControlState('sprint', false)
+    bot.setControlState('jump', false)
+  }
+  const moved = bot.entity.position.distanceTo(start)
+  const ok = moved >= 0.8
+  log(bot, `directPush: ${ok ? 'ok' : 'blocked'} moved=${moved.toFixed(1)}m toward=(${Math.round(toward.x)},${Math.round(toward.z)})`)
+  return ok
+}
+
 /**
  * Get out of a spot pathfinder cannot leave: jump out of liquids, dig out of a 1×1 hole / a block at the head, else
- * step sideways. Best effort; never throws except on abort.
+ * direct-walk push on open terrain or step sideways. Best effort; never throws except on abort.
  */
-async function unstick (bot, { signal, toward } = {}) {
+async function unstick (bot, { signal, toward, canDig = true } = {}) {
   progress(bot, 'unstick', { at: fmt(bot.entity.position) })
   const pos = bot.entity.position.floored()
   // a closed door right next to the bot (its own house): open it and walk through (when that leads towards the goal)
   if (await throughDoor(bot, pos, signal, toward)) return
   const head = bot.blockAt(pos.offset(0, 1, 0))
-  // something solid in the head cell (a placed block, gravel): dig it
-  if (head && !world.isPassable(head) && world.safeToDig(bot, head.position) && bot.canDigBlock(head)) {
+  // something solid in the head cell (a placed block, gravel): dig it unless digging is disabled or it is part of a structure
+  if (canDig && head && !world.isPassable(head) && !isStructureBlock(head.name) && world.safeToDig(bot, head.position) && bot.canDigBlock(head)) {
     await digSafe(bot, head, signal)
     return
   }
@@ -334,7 +507,8 @@ async function unstick (bot, { signal, toward } = {}) {
   }
   // in water at a shore (land one block up): swim-jump onto it, towards the goal first — pathfinder's move out of the
   // water stalls there at times (the bot stays put, the search keeps restarting)
-  if (world.isWater(bot.blockAt(pos))) {
+  const survive = require('./survive')
+  if (survive.inWater(bot)) {
     for (const d of dirs) {
       // the nearest dry cell 1–3 blocks along d, up to two above the feet (swimming up a submerged bank on the way)
       let landing = null
@@ -344,19 +518,30 @@ async function unstick (bot, { signal, toward } = {}) {
       }
       if (landing && await climbOnto(bot, landing, signal)) return
     }
-  }
-  // walled in: open the side towards the goal (or any safe side) at feet + head height
-  for (const d of dirs) {
-    const feet = pos.plus(d)
-    const cells = [feet.offset(0, 1, 0), feet]
-    if (!cells.every((c) => world.safeToDig(bot, c))) continue
-    if (!world.isSolid(bot.blockAt(feet.offset(0, -1, 0))) && !world.isSolid(bot.blockAt(feet.offset(0, -2, 0)))) continue
-    for (const c of cells) {
-      const b = bot.blockAt(c)
-      if (b && !world.isPassable(b)) await digSafe(bot, b, signal)
+    const bank = survive.nearestBank(bot, 16)
+    if (bank && await survive.swimToBank(bot, bank, signal, { timeout: 12000 }).catch((err) => { if (isAbort(err)) throw err; return false })) {
+      log(bot, `unstick: swam out of the water onto ${fmt(bank)}`)
+      return
     }
-    await stepTo(bot, feet, signal)
-    return
+  }
+  // on open surface with NoPath (unloaded chunk border or unfamiliar foliage): direct sprint+jump push toward goal first
+  if (toward && survive.underOpenSky(bot)) {
+    if (await directPushToward(bot, toward, signal)) return
+  }
+  // walled in: open the side towards the goal (or any safe side) at feet + head height (never break structure walls or when canDig is false)
+  if (canDig) {
+    for (const d of dirs) {
+      const feet = pos.plus(d)
+      const cells = [feet.offset(0, 1, 0), feet]
+      if (!cells.every((c) => world.safeToDig(bot, c) && !isStructureBlock(bot.blockAt(c)?.name))) continue
+      if (!world.isSolid(bot.blockAt(feet.offset(0, -1, 0))) && !world.isSolid(bot.blockAt(feet.offset(0, -2, 0)))) continue
+      for (const c of cells) {
+        const b = bot.blockAt(c)
+        if (b && !world.isPassable(b)) await digSafe(bot, b, signal)
+      }
+      await stepTo(bot, feet, signal)
+      return
+    }
   }
   // last resort: jump in place a few ticks
   bot.setControlState('jump', true)
@@ -484,4 +669,4 @@ const navigate = defineSkill('navigate', async (bot, args) => {
   return { reached: true, position: { x: p.x, y: p.y, z: p.z }, ms: r.ms }
 }, { description: 'walk to a position with mineflayer-pathfinder (re-plans, unsticks)' })
 
-module.exports = Object.assign(navigate, { goto, travel, throughDoor, isDoorName, movements, goalFor, ensurePathfinder, unstick, digSafe, stepTo, stopPathfinder, fmt, dryNear, columnTop, targetSpec })
+module.exports = Object.assign(navigate, { goto, travel, throughDoor, isDoorName, isStructureBlock, movements, goalFor, ensurePathfinder, unstick, digSafe, stepTo, stopPathfinder, fmt, dryNear, columnTop, targetSpec, describeBlocksAround, directPushToward })

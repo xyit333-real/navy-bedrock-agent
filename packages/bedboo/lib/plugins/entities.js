@@ -850,7 +850,11 @@ function inject (bot) {
     player.gamemode = player.gamemode ?? (mine ? selfGameModeIndex() : gameModeIndex())
     player.ping = player.ping ?? 0
     player.skinData = undefined // Bedrock skins are raw images
-    if (record.entity_unique_id !== undefined) playerUniques.set(BigInt(record.entity_unique_id), player.uuid)
+    if (record.entity_unique_id !== undefined) {
+      const uid = BigInt(record.entity_unique_id)
+      playerUniques.set(uid, player.uuid)
+      player.entityUniqueId = uid
+    }
 
     if (newPlayer) {
       bot.players[player.username] = player

@@ -71,16 +71,31 @@ function canHarvest (bot, block) {
   return tools.some((t) => count(bot, t) > 0)
 }
 
+const BULK_ROCK_BLOCKS = new Set([
+  'stone', 'cobblestone', 'deepslate', 'cobbled_deepslate',
+  'andesite', 'diorite', 'granite', 'tuff', 'netherrack', 'blackstone', 'basalt'
+])
+
 /**
  * Best item in the inventory to dig `block` with: the fastest tool of the block's kind that can harvest it, else
  * the hand (null). Uses the bot's dig-time estimate when available.
+ * When `bot._preserveOrePickaxe` is active (deep ore strip-mining) and only 1 iron_pickaxe is carried with no
+ * diamond/netherite pickaxe, prefers a stone/copper pickaxe on plain bulk rock so iron durability stays for ores.
  */
 function bestToolFor (bot, block) {
   const harvest = harvestToolNames(bot.registry, block)
   const kinds = toolKindsFor(block)
   let best = null
   let bestTime = Infinity
-  const candidates = bot.inventory.items().filter((i) => {
+  const items = bot.inventory.items()
+  if (bot._preserveOrePickaxe && block?.name && BULK_ROCK_BLOCKS.has(block.name)) {
+    const have = counts(bot)
+    if ((have.iron_pickaxe ?? 0) === 1 && !(have.diamond_pickaxe > 0) && !(have.netherite_pickaxe > 0)) {
+      const workhorse = items.find((i) => (i.name === 'stone_pickaxe' || i.name === 'copper_pickaxe') && (!harvest || harvest.includes(i.name)))
+      if (workhorse) return workhorse
+    }
+  }
+  const candidates = items.filter((i) => {
     const kind = toolKind(i.name)
     if (!kind || kind === 'sword' || kind === 'hoe') return harvest ? harvest.includes(i.name) : false
     return kinds.includes(kind) || harvest?.includes(i.name)
@@ -129,9 +144,11 @@ function filler (bot, { keep = {} } = {}) {
 }
 
 /** never worth a slot to the agent (mineshaft loot, leaves' drops, flowers, …) */
-const JUNK = /^(leaf_litter|.*_sapling|wheat_seeds|beetroot_seeds|pumpkin_seeds|melon_seeds|torchflower_seeds|rail|.*_fence|.*_carpet|poisonous_potato|spider_eye|gunpowder|bone|feather|dandelion|poppy|.*_tulip|azure_bluet|oxeye_daisy|cornflower|lily_of_the_valley|allium|blue_orchid|short_grass|tall_grass|fern|dead_bush|vine|glow_lichen|moss_carpet|pointed_dripstone|calcite|smooth_basalt|amethyst_shard|clay_ball|seagrass|egg|ink_sac|leather|rabbit_hide|name_tag|lead|saddle|book|paper)$/
+const JUNK = /^(leaf_litter|.*_sapling|torchflower_seeds|rail|.*_fence|.*_carpet|poisonous_potato|spider_eye|gunpowder|bone|feather|dandelion|poppy|.*_tulip|azure_bluet|oxeye_daisy|cornflower|lily_of_the_valley|allium|blue_orchid|short_grass|tall_grass|fern|dead_bush|vine|glow_lichen|moss_carpet|pointed_dripstone|calcite|smooth_basalt|amethyst_shard|clay_ball|seagrass|ink_sac|leather|rabbit_hide)$/
 /** blocks kept up to a number (the rest is tossed when the inventory is full): pillars, the house, scaffolding */
 const KEEP = { cobblestone: 128, cobbled_deepslate: 64, dirt: 32, stone: 32, deepslate: 16, andesite: 16, diorite: 16, granite: 16, tuff: 16, gravel: 8, sand: 8, rotten_flesh: 8, stick: 16, arrow: 64 }
+/** tighter rock/filler caps used as a second declutter pass when standard KEEP still leaves too few free slots */
+const KEEP_TIGHT = { ...KEEP, cobblestone: 64, cobbled_deepslate: 32, dirt: 16, stone: 16, deepslate: 0, andesite: 0, diorite: 0, granite: 0, tuff: 0, gravel: 0, sand: 0 }
 /**
  * `late` (the overworld's work is done, the Nether / the End ahead): building stone for pillars and bridges only, the
  * ores the milestones wanted are no longer needed
@@ -142,9 +159,9 @@ const KEEP_LATE = { ...KEEP, cobblestone: 64, cobbled_deepslate: 32, dirt: 0, an
  * What can go when the inventory is full: junk, blocks above their KEEP amount, tools a better one of the same kind
  * replaces (a wooden / stone pickaxe next to an iron one), arrows without a bow. @returns {Array<{ name, count }>}
  */
-function junk (bot, { late = false } = {}) {
+function junk (bot, { late = false, tight = false } = {}) {
   const have = counts(bot)
-  const keep = late ? KEEP_LATE : KEEP
+  const keep = late ? KEEP_LATE : tight ? KEEP_TIGHT : KEEP
   const out = []
   for (const [name, n] of Object.entries(have)) {
     if (JUNK.test(name)) { out.push({ name, count: n }); continue }
@@ -156,6 +173,7 @@ function junk (bot, { late = false } = {}) {
       // piglins as armor, never as tools)
       const tier = toolTier(name)
       const better = Object.keys(have).some((o) => o !== name && toolKind(o) === kind && toolTier(o) > tier && !o.startsWith('golden_'))
+      if (bot._preserveOrePickaxe && (name === 'stone_pickaxe' || name === 'copper_pickaxe')) continue
       if (better && !(name.startsWith('iron_') && kind === 'pickaxe')) out.push({ name, count: n })
     }
   }
@@ -171,25 +189,93 @@ function unwanted (bot, name) {
 }
 
 /**
- * Free inventory slots: toss junk / surplus (see `junk`) until `minFree` slots are free. Tossed items fly a few blocks
- * ahead; the bot does not pick them up again (it is busy elsewhere, and drops are only collected around a dug block).
+ * Pick the longest open sightline (flat corridor, upward mine staircase, or downward slope) to toss unwanted items
+ * away from the bot so they don't bounce off a nearby tunnel wall back into inventory.
+ */
+function findDumpDirection (bot, { maxDist = 5 } = {}) {
+  const pos = bot?.entity?.position
+  if (!pos || typeof bot.blockAt !== 'function') return null
+  const { Vec3 } = require('vec3')
+  const feet = pos.floored ? pos.floored() : new Vec3(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z))
+  const isOpen = (x, y, z) => {
+    const b = bot.blockAt(new Vec3(x, y, z))
+    return !b || b.boundingBox === 'empty' || b.name === 'air' || b.name === 'cave_air' || b.name === 'torch' || b.name === 'wall_torch'
+  }
+  let best = null
+  for (const [dx, dz] of [[0, -1], [0, 1], [1, 0], [-1, 0]]) {
+    const yaw = Math.atan2(-dx, -dz)
+    // 1. Flat corridor (eye level + feet level)
+    let flat = 0
+    for (let k = 1; k <= maxDist; k++) {
+      if (isOpen(feet.x + dx * k, feet.y + 1, feet.z + dz * k)) flat = k
+      else break
+    }
+    if (flat >= 1 && (!best || flat > best.score)) {
+      best = { dx, dz, yaw, pitch: 0.18, clear: flat, score: flat, kind: 'flat' }
+    }
+    // 2. Upward staircase behind the bot (1 step up per block away)
+    let stairUp = 0
+    for (let k = 1; k <= maxDist; k++) {
+      if (isOpen(feet.x + dx * k, feet.y + k, feet.z + dz * k) && isOpen(feet.x + dx * k, feet.y + k + 1, feet.z + dz * k)) {
+        stairUp = k
+      } else {
+        break
+      }
+    }
+    const stairScore = stairUp >= 2 ? stairUp + 0.5 : 0
+    if (stairScore > 0 && (!best || stairScore > best.score)) {
+      best = { dx, dz, yaw, pitch: 0.42, clear: stairUp, score: stairScore, kind: 'stair_up' }
+    }
+  }
+  return best
+}
+
+/**
+ * Free inventory slots: toss junk / surplus (see `junk`) until `minFree` slots are free. Aims down the longest
+ * open corridor or upward staircase so items fly well past pickup range even in narrow mine shafts.
  * @returns {Promise<Record<string, number>>} what was tossed
  */
-async function declutter (bot, { minFree = 4, keep = null, late = false } = {}) {
+async function declutter (bot, { minFree = 4, keep = null, late = false, turnBehind = true } = {}) {
   const tossed = {}
   if (freeSlots(bot) >= minFree || typeof bot.toss !== 'function') return tossed
   try { if (bot.currentWindow) bot.closeWindow(bot.currentWindow) } catch {}
   // whole stacks first (junk), then the surplus of the blocks; `keep`: a name or names never tossed (what is collected)
   const keeps = [].concat(keep ?? [])
-  const list = junk(bot, { late }).filter((j) => !keeps.includes(j.name)).sort((a, b) => (JUNK.test(b.name) ? 1 : 0) - (JUNK.test(a.name) ? 1 : 0))
-  for (const { name, count: n } of list) {
-    if (freeSlots(bot) >= minFree) break
-    const def = bot.registry.itemsByName[name]
-    if (!def) continue
-    try {
-      await bot.toss(def.id, null, n)
-      tossed[name] = n
-    } catch {}
+  const runPass = async (tight) => {
+    const list = junk(bot, { late, tight })
+      .filter((j) => !keeps.includes(j.name))
+      .sort((a, b) => (JUNK.test(b.name) ? 1 : 0) - (JUNK.test(a.name) ? 1 : 0))
+    if (!list.length) return
+    if (turnBehind && bot.entity && typeof bot.look === 'function') {
+      const aim = findDumpDirection(bot)
+      if (aim && aim.clear >= 2) {
+        await bot.look(aim.yaw, aim.pitch, true).catch(() => {})
+      } else {
+        await bot.look((bot.entity.yaw ?? 0) + Math.PI, 0.25, true).catch(() => {})
+      }
+    }
+    let noGainStreak = 0
+    for (const { name, count: n } of list) {
+      if (freeSlots(bot) >= minFree) break
+      const def = bot.registry?.itemsByName?.[name]
+      if (!def) continue
+      const beforeCount = count(bot, name)
+      try {
+        await bot.toss(def.id, null, n)
+        const afterCount = count(bot, name)
+        const dropped = Math.max(0, beforeCount - afterCount)
+        if (dropped > 0) {
+          tossed[name] = (tossed[name] || 0) + dropped
+          noGainStreak = 0
+        } else if (++noGainStreak >= 2) {
+          break
+        }
+      } catch {}
+    }
+  }
+  await runPass(false)
+  if (freeSlots(bot) < minFree && !late) {
+    await runPass(true)
   }
   return tossed
 }
@@ -206,7 +292,7 @@ async function makeRoom (bot, { min = 3, target = min + 2, keep = null, away = n
     const p = bot.entity.position
     await bot.lookAt(p.offset(p.x - away.x, 1.6, p.z - away.z), true).catch(() => {})
   }
-  return declutter(bot, { minFree: target, keep })
+  return declutter(bot, { minFree: target, keep, turnBehind: !away })
 }
 
-module.exports = { allItems, count, counts, find, findAny, toolTier, toolKind, toolKindsFor, harvestToolNames, canHarvest, bestToolFor, equip, freeSlots, FILLER, filler, TIERS, junk, unwanted, declutter, makeRoom, JUNK, KEEP, KEEP_LATE }
+module.exports = { allItems, count, counts, find, findAny, toolTier, toolKind, toolKindsFor, harvestToolNames, canHarvest, bestToolFor, equip, freeSlots, FILLER, filler, TIERS, junk, unwanted, findDumpDirection, declutter, makeRoom, JUNK, KEEP, KEEP_TIGHT, KEEP_LATE }
