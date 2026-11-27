@@ -370,9 +370,10 @@ async function mineAt (bot, pos, { signal, item, pickup = true, treePillars = nu
  * Equip the best tool and dig (rejects when the block cannot be reached / is refused).
  * @returns {Promise<boolean>} false when there was nothing (left) to dig
  */
-async function digBlock (bot, block, signal) {
+async function digBlock (bot, block, signal, { allowProtected = false } = {}) {
   checkAbort(signal)
   if (!block || world.isAir(block)) return false
+  if (world.isProtectedBlock(block.name) || (!allowProtected && world.isProtected(bot, block.position))) return false
   if (bot.entity?.position && typeof bot.blockAt === 'function') {
     const headBlock = bot.blockAt(bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0).floored())
     if (world.isWater(headBlock)) {

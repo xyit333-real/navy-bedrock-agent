@@ -55,7 +55,8 @@ function findSite (bot, size, { radius = 24, avoid = () => false } = {}) {
           const h = groundAt(x, z)
           if (h === null) { bad = true; break }
           const below = bot.blockAt(new Vec3(x, h - 1, z))
-          if (!below || world.isLiquid(below) || world.isLiquid(bot.blockAt(new Vec3(x, h, z)))) bad = true
+          const atFloor = new Vec3(x, h, z)
+          if (!below || world.isLiquid(below) || world.isLiquid(bot.blockAt(atFloor)) || world.isProtected(bot, atFloor) || navigate.isStructureBlock(below.name)) bad = true
           hs.push(h)
         }
       }
@@ -71,17 +72,21 @@ function findSite (bot, size, { radius = 24, avoid = () => false } = {}) {
       if (y0 === null) continue
       const origin = new Vec3(x0, y0, z0)
       if (avoid(origin)) continue
-      // things in the volume to dig (trees, tall plants are passable and cheap)
-      for (let x = x0; x < x0 + size.x; x++) {
-        for (let z = z0; z < z0 + size.z; z++) {
+      // things in the volume to dig (trees, tall plants are passable and cheap; never overlap existing builds or protected zones)
+      for (let x = x0; x < x0 + size.x && !bad; x++) {
+        for (let z = z0; z < z0 + size.z && !bad; z++) {
           for (let y = y0; y < y0 + size.y + 1; y++) {
-            const b = bot.blockAt(new Vec3(x, y, z))
+            const vp = new Vec3(x, y, z)
+            if (world.isProtected(bot, vp)) { bad = true; break }
+            const b = bot.blockAt(vp)
             if (!b) { cost += 50; continue }
+            if (navigate.isStructureBlock(b.name) || world.isProtectedBlock(b.name)) { bad = true; break }
             if (!world.isPassable(b)) cost += /_log$/.test(b.name) ? 6 : 2
             if (world.isLiquid(b)) cost += 100
           }
         }
       }
+      if (bad) continue
       cost += Math.hypot(dx, dz) * 0.3
       if (!best || cost < best.cost) best = { origin, cost }
     }
@@ -151,7 +156,7 @@ async function outOfDip (bot, compiled, signal) {
   const exclude = compiled.materials.flatMap((m) => m.names)
   log(bot, `build: in a dip under the floor at ${navigate.fmt(feet)}; pillaring out`)
   for (let i = 0; i < 3 && bot.entity.position.y < compiled.bounds.min.y - 0.5; i++) {
-    await survive.pillarStep(bot, signal, { exclude }).catch((err) => { if (isAbort(err)) throw err; log(bot, `build: ${err.message}`) })
+    await survive.pillarStep(bot, signal, { exclude, allowProtected: true }).catch((err) => { if (isAbort(err)) throw err; log(bot, `build: ${err.message}`) })
   }
 }
 
@@ -300,7 +305,7 @@ async function digOut (bot, block, compiled, signal) {
   }
   const current = bot.blockAt(block.position)
   if (!current || replaceable(current) || !current.diggable) return
-  await navigate.digSafe(bot, current, signal, { passable: true })
+  await navigate.digSafe(bot, current, signal, { passable: true, allowProtected: true })
   heartbeat(bot)
 }
 
@@ -437,82 +442,95 @@ async function build (bot, args) {
   const probe = compile(bp, { x: 0, y: 0, z: 0 })
   const agent = agentOf(bot)
   const home = args.origin ? new Vec3(args.origin.x, args.origin.y, args.origin.z) : bot.entity.position.floored()
+  const curDim = bot.game?.dimension || 'overworld'
   // a site given up front is protected right away (obtaining materials must not dig its ground)
   const early = args.origin ? compile(bp, home) : null
-  const zone = early ? { name: early.name, min: early.bounds.min, max: early.bounds.max } : null
+  const zone = early ? { name: early.name, dimension: curDim, min: early.bounds.min, max: early.bounds.max } : null
   if (agent && zone) agent.state.protectedZones.push(zone)
-
-  // 1. materials first (the site is picked afterwards, so no station placed while crafting ends up inside it)
-  if (args.obtain !== false) {
-    // crafted pieces (chest, door, table) first: crafting them eats planks the roof needs; then re-check everything
-    const order = probe.materials.slice().sort((a, b) => a.count - b.count)
-    const short = () => order.filter((m) => m.names.reduce((n, name) => n + inventory.count(bot, name), 0) < m.count)
-    for (let pass = 0; pass < 3 && short().length; pass++) {
-      for (const m of order) await obtainAny(bot, m.names, m.count, { signal })
-    }
-    if (short().length) throw new SkillError(`materials still missing: ${short().map((m) => m.item).join(', ')}`, { code: 'MISSING' })
-  }
-  // 2. back to where the build was asked for (obtaining may have taken the bot far away), pick the site there
-  await navigate.goto(bot, new (goals().GoalNear)(home.x, home.y, home.z, 3), { signal, timeout: 180000 })
-  let origin = args.origin ? home : null
-  if (!origin) {
-    origin = findSite(bot, probe.size, { radius: args.radius ?? 24 })
-    if (!origin) throw new SkillError(`no site for ${bp.name} within ${args.radius ?? 24} blocks`, { code: 'NOT_FOUND' })
-  }
-  const compiled = compile(bp, origin)
-  progress(bot, 'build-site', { blueprint: compiled.name, origin: { x: origin.x, y: origin.y, z: origin.z } })
-  // our structure is off limits for every later dig (mine / gather / pathfinder through the Agent's movements)
-  if (agent && !zone) agent.state.protectedZones.push({ name: compiled.name, min: compiled.bounds.min, max: compiled.bounds.max })
-
-  // 3. clear the volume, fill dips under the floor, place, verify
-  const cleared = await clearVolume(bot, compiled, { signal })
-  await fillUnder(bot, compiled, { signal })
+  let activeZone = zone
   let placed = 0
-  const placeAll = async () => {
-    for (const p of compiled.placements) {
-      const before = bot.blockAt(p.pos)
-      if (before && p.names.includes(before.name)) continue
-      try {
-        if (await placeCell(bot, p, compiled, { signal })) placed++
-        else log(bot, `build: ${p.names[0]} at ${navigate.fmt(p.pos)} not placed`)
-      } catch (err) {
-        if (isAbort(err) || err.code === 'MISSING' || err.code === 'DIED') throw err
-        log(bot, `build: ${p.names[0]} at ${navigate.fmt(p.pos)}: ${err.message}`)
+
+  try {
+    // 1. materials first (the site is picked afterwards, so no station placed while crafting ends up inside it)
+    if (args.obtain !== false) {
+      // crafted pieces (chest, door, table) first: crafting them eats planks the roof needs; then re-check everything
+      const order = probe.materials.slice().sort((a, b) => a.count - b.count)
+      const short = () => order.filter((m) => m.names.reduce((n, name) => n + inventory.count(bot, name), 0) < m.count)
+      for (let pass = 0; pass < 3 && short().length; pass++) {
+        for (const m of order) await obtainAny(bot, m.names, m.count, { signal })
+      }
+      if (short().length) throw new SkillError(`materials still missing: ${short().map((m) => m.item).join(', ')}`, { code: 'MISSING' })
+    }
+    // 2. back to where the build was asked for (obtaining may have taken the bot far away), pick the site there
+    await navigate.goto(bot, new (goals().GoalNear)(home.x, home.y, home.z, 3), { signal, timeout: 180000 })
+    let origin = args.origin ? home : null
+    if (!origin) {
+      origin = findSite(bot, probe.size, { radius: args.radius ?? 24 })
+      if (!origin) throw new SkillError(`no site for ${bp.name} within ${args.radius ?? 24} blocks`, { code: 'NOT_FOUND' })
+    }
+    const compiled = compile(bp, origin)
+    progress(bot, 'build-site', { blueprint: compiled.name, origin: { x: origin.x, y: origin.y, z: origin.z } })
+    // our structure is off limits for every later dig (mine / gather / pathfinder through the Agent's movements)
+    if (agent && !activeZone) {
+      activeZone = { name: compiled.name, dimension: bot.game?.dimension || 'overworld', min: compiled.bounds.min, max: compiled.bounds.max }
+      agent.state.protectedZones.push(activeZone)
+    }
+
+    // 3. clear the volume, fill dips under the floor, place, verify
+    const cleared = await clearVolume(bot, compiled, { signal })
+    await fillUnder(bot, compiled, { signal })
+    const placeAll = async () => {
+      for (const p of compiled.placements) {
+        const before = bot.blockAt(p.pos)
+        if (before && p.names.includes(before.name)) continue
+        try {
+          if (await placeCell(bot, p, compiled, { signal })) placed++
+          else log(bot, `build: ${p.names[0]} at ${navigate.fmt(p.pos)} not placed`)
+        } catch (err) {
+          if (isAbort(err) || err.code === 'MISSING' || err.code === 'DIED') throw err
+          log(bot, `build: ${p.names[0]} at ${navigate.fmt(p.pos)}: ${err.message}`)
+        }
       }
     }
+    await placeAll()
+    let v = verify(compiled, (pos) => bot.blockAt(pos))
+    // repair: block by block, until the structure verifies (≤ 3 rounds, within repairMs)
+    const repairs = []
+    const repairUntil = Date.now() + (args.repairMs ?? 180000)
+    for (let round = 1; !v.ok && round <= 3 && Date.now() < repairUntil; round++) {
+      log(bot, `build: ${v.mismatches.length} mismatch(es), repair round ${round}: ${v.mismatches.map((m) => `${m.actual ?? '?'} for ${m.expected[0]} at ${navigate.fmt(m.pos)}`).join(', ')}`)
+      await repair(bot, compiled, v.mismatches, { signal, round, deadline: repairUntil })
+      v = verify(compiled, (pos) => bot.blockAt(pos))
+      repairs.push(v.mismatches.length)
+    }
+    progress(bot, 'build-verified', { ok: v.ok, checked: v.checked, mismatches: v.mismatches.length, repairs })
+    // a house (a structure with a door): the Agent's shelter for the night when it has no bed (skills/rest.js)
+    const door = compiled.placements.find((pl) => pl.tall)
+    if (agent && v.ok && door) {
+      const inside = door.pos.minus(outward(compiled, door.pos))
+      agent.state.home = { name: compiled.name, door: { x: door.pos.x, y: door.pos.y, z: door.pos.z }, inside: { x: inside.x, y: inside.y, z: inside.z } }
+    }
+    await leave(bot, compiled, { signal })
+    const result = {
+      blueprint: compiled.name,
+      origin: { x: origin.x, y: origin.y, z: origin.z },
+      placed,
+      cleared,
+      verified: v.ok,
+      checked: v.checked,
+      mismatches: v.mismatches.map((m) => ({ pos: { x: m.pos.x, y: m.pos.y, z: m.pos.z }, expected: m.expected, actual: m.actual })),
+      repairs,
+      ms: Date.now() - started
+    }
+    if (!v.ok) throw new SkillError(`${compiled.name}: ${v.mismatches.length} block(s) wrong after ${repairs.length} repair round(s): ${result.mismatches.map((m) => `${m.actual ?? '?'} for ${m.expected[0]} at (${m.pos.x}, ${m.pos.y}, ${m.pos.z})`).join(', ')}`, { code: 'FAILED', details: result })
+    return result
+  } catch (err) {
+    if (agent && activeZone && placed === 0 && Array.isArray(agent.state?.protectedZones)) {
+      const idx = agent.state.protectedZones.indexOf(activeZone)
+      if (idx !== -1) agent.state.protectedZones.splice(idx, 1)
+    }
+    throw err
   }
-  await placeAll()
-  let v = verify(compiled, (pos) => bot.blockAt(pos))
-  // repair: block by block, until the structure verifies (≤ 3 rounds, within repairMs)
-  const repairs = []
-  const repairUntil = Date.now() + (args.repairMs ?? 180000)
-  for (let round = 1; !v.ok && round <= 3 && Date.now() < repairUntil; round++) {
-    log(bot, `build: ${v.mismatches.length} mismatch(es), repair round ${round}: ${v.mismatches.map((m) => `${m.actual ?? '?'} for ${m.expected[0]} at ${navigate.fmt(m.pos)}`).join(', ')}`)
-    await repair(bot, compiled, v.mismatches, { signal, round, deadline: repairUntil })
-    v = verify(compiled, (pos) => bot.blockAt(pos))
-    repairs.push(v.mismatches.length)
-  }
-  progress(bot, 'build-verified', { ok: v.ok, checked: v.checked, mismatches: v.mismatches.length, repairs })
-  // a house (a structure with a door): the Agent's shelter for the night when it has no bed (skills/rest.js)
-  const door = compiled.placements.find((pl) => pl.tall)
-  if (agent && v.ok && door) {
-    const inside = door.pos.minus(outward(compiled, door.pos))
-    agent.state.home = { name: compiled.name, door: { x: door.pos.x, y: door.pos.y, z: door.pos.z }, inside: { x: inside.x, y: inside.y, z: inside.z } }
-  }
-  await leave(bot, compiled, { signal })
-  const result = {
-    blueprint: compiled.name,
-    origin: { x: origin.x, y: origin.y, z: origin.z },
-    placed,
-    cleared,
-    verified: v.ok,
-    checked: v.checked,
-    mismatches: v.mismatches.map((m) => ({ pos: { x: m.pos.x, y: m.pos.y, z: m.pos.z }, expected: m.expected, actual: m.actual })),
-    repairs,
-    ms: Date.now() - started
-  }
-  if (!v.ok) throw new SkillError(`${compiled.name}: ${v.mismatches.length} block(s) wrong after ${repairs.length} repair round(s): ${result.mismatches.map((m) => `${m.actual ?? '?'} for ${m.expected[0]} at (${m.pos.x}, ${m.pos.y}, ${m.pos.z})`).join(', ')}`, { code: 'FAILED', details: result })
-  return result
 }
 
 /**

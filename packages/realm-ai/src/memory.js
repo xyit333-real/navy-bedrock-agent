@@ -28,7 +28,12 @@ function cloneStorage (s = {}) {
     dumpChestId: s.dumpChestId || null,
     customCategories: { ...(s.customCategories || {}) },
     chests: Object.fromEntries(
-      Object.entries(s.chests || {}).map(([k, v]) => [k, { ...v, items: { ...(v.items || {}) } }])
+      Object.entries(s.chests || {}).map(([k, v]) => [k, {
+        ...v,
+        ...(v.at ? { at: { ...v.at } } : {}),
+        ...(Array.isArray(v.positions) ? { positions: v.positions.map(p => ({ ...p })) } : {}),
+        items: { ...(v.items || {}) }
+      }])
     ),
     updatedAt: s.updatedAt || null
   }
@@ -37,6 +42,9 @@ function cloneStorage (s = {}) {
 class MemoryStore {
   constructor (filePath = DEFAULT_MEMORY_PATH) {
     this.filePath = filePath
+    this._saveTimer = null
+    this._dirty = false
+    this._lastLocSaveAt = 0
     this.data = {
       nicknames: {},
       notes: { ...DEFAULT_NOTES },
@@ -50,36 +58,96 @@ class MemoryStore {
     this.load()
   }
 
+  _readParsedFile (targetPath) {
+    if (!fs.existsSync(targetPath)) return null
+    const raw = fs.readFileSync(targetPath, 'utf8')
+    if (!raw || !raw.trim()) return null
+    return JSON.parse(raw)
+  }
+
   load () {
+    const bakPath = `${this.filePath}.bak`
+    if (!fs.existsSync(this.filePath) && !fs.existsSync(bakPath)) {
+      this.save()
+      return
+    }
+    let parsed = null
     try {
-      if (!fs.existsSync(this.filePath)) {
-        this.save()
-        return
+      parsed = this._readParsedFile(this.filePath)
+    } catch (err) {
+      console.warn(`[memory] Primary memory file corrupted (${err.message}); attempting backup recovery`)
+    }
+    if (!parsed) {
+      try {
+        parsed = this._readParsedFile(bakPath)
+      } catch (err) {
+        console.warn(`[memory] Backup memory file unreadable (${err.message})`)
       }
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'))
-      if (parsed && typeof parsed === 'object') {
-        const hadRules = Boolean(parsed.rules && typeof parsed.rules === 'object')
-        this.data = {
-          nicknames: { ...(parsed.nicknames || {}) },
-          notes: { ...DEFAULT_NOTES, ...(parsed.notes || {}) },
-          rules: { ...DEFAULT_RULES, ...(parsed.rules || {}) },
-          playerLocations: { ...(parsed.playerLocations || {}) },
-          lastBed: parsed.lastBed && Number.isFinite(parsed.lastBed.x) ? { ...parsed.lastBed } : null,
-          mineEntrance: parsed.mineEntrance && Number.isFinite(parsed.mineEntrance.x) ? { ...parsed.mineEntrance } : null,
-          protectedZones: Array.isArray(parsed.protectedZones)
-            ? parsed.protectedZones.filter(z => z && z.name && z.min && z.max).map(z => ({ ...z, min: { ...z.min }, max: { ...z.max }, ...(z.center ? { center: { ...z.center } } : {}) }))
-            : [],
-          storage: cloneStorage(parsed.storage || DEFAULT_STORAGE)
+    }
+    if (parsed && typeof parsed === 'object') {
+      const hadRules = Boolean(parsed.rules && typeof parsed.rules === 'object')
+      const cleanRules = { ...DEFAULT_RULES }
+      if (parsed.rules && typeof parsed.rules === 'object') {
+        if (typeof parsed.rules.stayNearPlayers === 'boolean') cleanRules.stayNearPlayers = parsed.rules.stayNearPlayers
+        if (Number.isFinite(Number(parsed.rules.maxWanderRadius)) && Number(parsed.rules.maxWanderRadius) >= 12) {
+          cleanRules.maxWanderRadius = Math.round(Number(parsed.rules.maxWanderRadius))
         }
-        if (!hadRules) this.save()
       }
-    } catch {}
+      this.data = {
+        nicknames: { ...(parsed.nicknames || {}) },
+        notes: { ...DEFAULT_NOTES, ...(parsed.notes || {}) },
+        rules: cleanRules,
+        playerLocations: { ...(parsed.playerLocations || {}) },
+        lastBed: parsed.lastBed && Number.isFinite(parsed.lastBed.x) ? { ...parsed.lastBed } : null,
+        mineEntrance: parsed.mineEntrance && Number.isFinite(parsed.mineEntrance.x) ? { ...parsed.mineEntrance } : null,
+        protectedZones: Array.isArray(parsed.protectedZones)
+          ? parsed.protectedZones.filter(z => z && z.name && z.min && z.max).map(z => ({ ...z, min: { ...z.min }, max: { ...z.max }, ...(z.center ? { center: { ...z.center } } : {}) }))
+          : [],
+        storage: cloneStorage(parsed.storage || DEFAULT_STORAGE)
+      }
+      if (!hadRules) this.save()
+    }
   }
 
   save () {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer)
+      this._saveTimer = null
+    }
+    this._dirty = false
+    const payload = JSON.stringify(this.data, null, 2)
+    const tmpPath = `${this.filePath}.tmp`
+    const bakPath = `${this.filePath}.bak`
     try {
-      fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2))
-    } catch {}
+      fs.mkdirSync(path.dirname(this.filePath), { recursive: true })
+      fs.writeFileSync(tmpPath, payload, 'utf8')
+      if (fs.existsSync(this.filePath)) {
+        try { fs.copyFileSync(this.filePath, bakPath) } catch {}
+      }
+      try {
+        fs.renameSync(tmpPath, this.filePath)
+      } catch {
+        // Windows fallback if rename races an indexer/AV handle
+        fs.writeFileSync(this.filePath, payload, 'utf8')
+        try { fs.rmSync(tmpPath, { force: true }) } catch {}
+      }
+    } catch (err) {
+      console.warn(`[memory] Failed to save ${this.filePath}: ${err.message}`)
+    }
+  }
+
+  scheduleSave (delayMs = 2000) {
+    this._dirty = true
+    if (this._saveTimer) return
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null
+      if (this._dirty) this.save()
+    }, delayMs)
+    this._saveTimer.unref?.()
+  }
+
+  flush () {
+    if (this._saveTimer || this._dirty) this.save()
   }
 
   setNickname (username, nickname) {
@@ -88,28 +156,45 @@ class MemoryStore {
     this.save()
   }
 
-  setPlayerLocation (username, { x, y, z, dimension = 'overworld', source = 'chat' } = {}) {
+  setPlayerLocation (username, { x, y, z, dimension = 'overworld', source = 'chat', immediate = false } = {}) {
     if (!username || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return
     this.data.playerLocations ||= {}
-    this.data.playerLocations[String(username)] = {
+    const cleanName = String(username).trim()
+    const lower = cleanName.toLowerCase()
+    for (const existingKey of Object.keys(this.data.playerLocations)) {
+      if (existingKey !== cleanName && existingKey.toLowerCase() === lower) {
+        delete this.data.playerLocations[existingKey]
+      }
+    }
+    const now = Date.now()
+    this.data.playerLocations[cleanName] = {
       x: Math.round(x * 10) / 10,
       y: Math.round(y * 10) / 10,
       z: Math.round(z * 10) / 10,
       dimension: dimension || 'overworld',
       source: source || 'chat',
-      updatedAt: Date.now()
+      updatedAt: now
     }
-    this.save()
+    if (immediate || source === 'chat' || now - this._lastLocSaveAt >= 2000) {
+      this._lastLocSaveAt = now
+      this.save()
+    } else {
+      this.scheduleSave(2000)
+    }
   }
 
   getPlayerLocation (username) {
     if (!username) return null
     const map = this.data.playerLocations || {}
     if (map[username]) return { username, ...map[username] }
-    const lower = String(username).toLowerCase()
+    const lower = String(username).trim().toLowerCase()
+    if (!lower) return null
     for (const [k, v] of Object.entries(map)) {
-      if (k.toLowerCase() === lower || k.toLowerCase().includes(lower)) {
-        return { username: k, ...v }
+      if (k.toLowerCase() === lower) return { username: k, ...v }
+    }
+    if (lower.length >= 3) {
+      for (const [k, v] of Object.entries(map)) {
+        if (k.toLowerCase().includes(lower)) return { username: k, ...v }
       }
     }
     return null
@@ -254,13 +339,14 @@ class MemoryStore {
     if (!key) return
     if (key === 'stayNearPlayers') {
       this.data.rules.stayNearPlayers = /^(1|true|yes|on)$/i.test(String(value).trim()) || value === true
+      this.save()
     } else if (key === 'maxWanderRadius') {
       const n = Number(value)
-      if (Number.isFinite(n) && n >= 12) this.data.rules.maxWanderRadius = Math.round(n)
-    } else {
-      this.data.rules[String(key)] = value
+      if (Number.isFinite(n) && n >= 12) {
+        this.data.rules.maxWanderRadius = Math.round(n)
+        this.save()
+      }
     }
-    this.save()
   }
 
   getRules () {
@@ -272,20 +358,20 @@ class MemoryStore {
   }
 
   updateStorage (patch = {}) {
-    const cur = this.getStorage()
+    const cur = this.data.storage || DEFAULT_STORAGE
     const next = {
       ...cur,
       ...(patch.schemaVersion !== undefined ? { schemaVersion: Number(patch.schemaVersion) } : {}),
       ...(patch.roomCenter !== undefined ? { roomCenter: patch.roomCenter ? { ...patch.roomCenter } : null } : {}),
       ...(patch.radius !== undefined ? { radius: Number(patch.radius) || 12 } : {}),
       ...(patch.dumpChestId !== undefined ? { dumpChestId: patch.dumpChestId || null } : {}),
-      ...(patch.customCategories ? { customCategories: { ...cur.customCategories, ...patch.customCategories } } : {}),
+      ...(patch.customCategories ? { customCategories: { ...(cur.customCategories || {}), ...patch.customCategories } } : {}),
       ...(patch.chests ? { chests: patch.chests } : {}),
       updatedAt: patch.updatedAt || Date.now()
     }
     this.data.storage = cloneStorage(next)
     this.save()
-    return this.getStorage()
+    return cloneStorage(this.data.storage)
   }
 
   setDumpChest (id, meta = null) {
@@ -329,17 +415,18 @@ class MemoryStore {
   }
 
   storageSummary () {
-    const st = this.getStorage()
+    const st = this.data.storage || DEFAULT_STORAGE
     const chestEntries = Object.values(st.chests || {})
     const categories = {}
     for (const c of chestEntries) {
+      if (c.role === 'unreachable' || c.unreachable) continue
       const cat = c.role === 'dump'
         ? 'dump'
-        : (c.role === 'group' ? (c.label || 'group') : (c.category || 'misc'))
+        : (c.role === 'group' || c.role === 'pattern' ? (c.label || c.patternId || 'group') : (c.category || 'misc'))
       categories[cat] = (categories[cat] || 0) + 1
     }
     return {
-      roomCenter: st.roomCenter,
+      roomCenter: st.roomCenter ? { ...st.roomCenter } : null,
       chestCount: chestEntries.length,
       dumpChestId: st.dumpChestId,
       categories,

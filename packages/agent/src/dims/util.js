@@ -179,6 +179,13 @@ function ensurePathfinder (bot, opts = {}) {
     if (['portal', 'end_portal', 'end_gateway', 'magma', 'fire', 'soul_fire', 'campfire', 'soul_campfire', 'sweet_berry_bush', 'wither_rose', 'powder_snow'].includes(name)) movements.blocksToAvoid.add(b.id)
     if (['portal', 'end_portal', 'end_portal_frame', 'end_gateway', 'obsidian', 'bedrock'].includes(name)) movements.blocksCantBreak.add(b.id)
   }
+  const world = require('../world')
+  const navigate = require('../skills/navigate')
+  for (const b of Object.values(bot.registry.blocksByName || {})) {
+    if (b && navigate.isStructureBlock(b.name)) movements.blocksCantBreak.add(b.id)
+  }
+  movements.exclusionAreasBreak.push((block) => world.isProtected(bot, block.position) ? 1000 : 0)
+  movements.exclusionAreasPlace.push((block) => world.isProtected(bot, block.position) ? 1000 : 0)
   // under the End's island (its arrival platform) every tower step fails; elsewhere (gravel shafts, …) the bot is
   // usually centred well enough to tower out
   if (bot.game?.dimension === 'the_end') bedrockTowers(movements)

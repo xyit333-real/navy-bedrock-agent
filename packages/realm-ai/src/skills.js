@@ -61,7 +61,14 @@ function hasCarriedBedItem (bot) {
   return bot.inventory.items().some(i => i && i.count > 0 && (i.name === 'bed' || /_bed$/.test(i.name)))
 }
 
-function findThreatNearEscort (bot, playerEntity, { protectRadius = 12, selfRadius = 8 } = {}) {
+async function runCombatUnderSafety (agent, fn) {
+  if (typeof agent?.safety?.runExclusive === 'function') {
+    return agent.safety.runExclusive('fight', fn)
+  }
+  return fn()
+}
+
+function findThreatNearEscort (bot, playerEntity, { centerPos = null, protectRadius = 12, selfRadius = 8 } = {}) {
   const pos = bot?.entity?.position
   if (!pos || !bot?.entities) return null
   const dead = typeof bot.on === 'function' && typeof combat.deadEntities === 'function' ? combat.deadEntities(bot) : new Set()
@@ -70,6 +77,7 @@ function findThreatNearEscort (bot, playerEntity, { protectRadius = 12, selfRadi
     : (bot.inventory?.items?.() || []).reduce((s, i) => s + (i?.name === name ? (i.count || 0) : 0), 0)
   const hasBow = countItem('bow') > 0 && countItem('arrow') > 0
   const nearBuild = typeof bot.blockAt === 'function' ? dig.nearStructure(bot) : false
+  const refPos = centerPos || playerEntity?.position || null
   let best = null
   let bestScore = Infinity
   for (const e of Object.values(bot.entities)) {
@@ -79,10 +87,10 @@ function findThreatNearEscort (bot, playerEntity, { protectRadius = 12, selfRadi
     if (!combat.isHostile(e)) continue
     if (e.name === 'creeper' && nearBuild && !hasBow) continue
     const botDist = e.position.distanceTo(pos)
-    const playerDist = playerEntity?.position ? e.position.distanceTo(playerEntity.position) : Infinity
-    if (playerDist > protectRadius && botDist > selfRadius) continue
-    if (playerEntity?.position && pos.distanceTo(playerEntity.position) > 22 && playerDist > 6) continue
-    const score = Math.min(playerDist, botDist)
+    const refDist = refPos ? e.position.distanceTo(refPos) : Infinity
+    if (refDist > protectRadius && botDist > selfRadius) continue
+    if (playerEntity?.position && !centerPos && pos.distanceTo(playerEntity.position) > 22 && refDist > 6) continue
+    const score = Math.min(refDist, botDist)
     if (score < bestScore) {
       bestScore = score
       best = e
@@ -97,6 +105,10 @@ function findThreatNearEscort (bot, playerEntity, { protectRadius = 12, selfRadi
 async function claimNearbyBed (agent, { x, y, z, radius = 16, memory = null, stayAsleepAtNight = false, signal } = {}) {
   const bot = agent?.bot
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
+  const curDim = bot.game?.dimension || 'overworld'
+  if (curDim !== 'overworld') {
+    return { ok: false, error: `Cannot claim or use a bed in ${curDim} (beds explode outside the Overworld).` }
+  }
   const isBed = (b) => Boolean(b && (bot.isABed?.(b) || b.name === 'bed' || /_bed$/.test(b.name || '')))
   const isOccupied = (b) => Boolean(bot.parseBedMetadata?.(b)?.occupied)
 
@@ -331,14 +343,16 @@ async function followPlayer (agent, {
           }
           activeEntity = null
           activeMode = null
-          await combat.equipForCombat(bot, { armor: true, shield: true }).catch(() => {})
-          await combat.fight(bot, threat, {
-            safe: true,
-            eat: true,
-            maxChase: Math.max(10, protectRadius + 2),
-            timeout: 15000,
-            signal
-          }).catch(() => {})
+          await runCombatUnderSafety(agent, async () => {
+            await combat.equipForCombat(bot, { armor: true, shield: true }).catch(() => {})
+            await combat.fight(bot, threat, {
+              safe: true,
+              eat: true,
+              maxChase: Math.max(10, protectRadius + 2),
+              timeout: 15000,
+              signal
+            }).catch(() => {})
+          })
           lastMovedAt = Date.now()
           continue
         }
@@ -506,27 +520,47 @@ async function followPlayer (agent, {
  */
 async function guardArea (agent, { username, radius = 14, signal }) {
   const bot = agent.bot
+  if (!bot?.entity?.position) return { ok: false, error: 'Bot is not spawned.' }
   navigate.ensurePathfinder(bot)
   const moves = createWalkMovements(bot)
   const anchor = bot.entity.position.clone()
-  await combat.equipForCombat(bot, { shield: true }).catch(() => {})
+  let lastKnownCenter = anchor.clone()
+  await combat.equipForCombat(bot, { armor: true, shield: true }).catch(() => {})
   let lastGoalPos = null
 
   try {
     while (!signal?.aborted) {
+      if (!bot.entity?.position) {
+        await sleep(500, signal)
+        continue
+      }
       if (agent.safety?.busy) {
         lastGoalPos = null
         await agent.safety.idle(signal).catch(() => {})
         continue
       }
-      const targetPlayer = username ? findPlayer(bot, username)?.entity : null
-      const center = targetPlayer ? targetPlayer.position : anchor
-      const hostile = combat.nearestHostile(bot, { radius: radius + 4 })
-      if (hostile && hostile.position.distanceTo(center) <= radius + 6) {
+      if (bot.vehicle) {
         lastGoalPos = null
-        bot.pathfinder.setGoal(null)
-        await combat.equipForCombat(bot, { shield: true }).catch(() => {})
-        await combat.fight(bot, hostile, { safe: true, eat: true, maxChase: radius + 8, timeout: 20000, signal }).catch(() => {})
+        await sleep(600, signal)
+        continue
+      }
+      const targetPlayer = username ? findPlayer(bot, username)?.entity : null
+      if (targetPlayer?.position) {
+        lastKnownCenter = targetPlayer.position.clone()
+      }
+      const center = username ? lastKnownCenter : anchor
+      const hostile = findThreatNearEscort(bot, targetPlayer, {
+        centerPos: center,
+        protectRadius: radius + 2,
+        selfRadius: Math.min(radius, 10)
+      })
+      if (hostile) {
+        lastGoalPos = null
+        try { bot.pathfinder.setGoal(null) } catch {}
+        await runCombatUnderSafety(agent, async () => {
+          await combat.equipForCombat(bot, { armor: true, shield: true }).catch(() => {})
+          await combat.fight(bot, hostile, { safe: true, eat: true, maxChase: radius + 8, timeout: 20000, signal }).catch(() => {})
+        })
         continue
       }
       if (bot.entity.position.distanceTo(center) > 4) {
@@ -537,7 +571,7 @@ async function guardArea (agent, { username, radius = 14, signal }) {
         }
       } else if (lastGoalPos !== null) {
         lastGoalPos = null
-        bot.pathfinder.setGoal(null)
+        try { bot.pathfinder.setGoal(null) } catch {}
       }
       await sleep(600, signal)
       if (bot._autoLight && !agent.safety?.busy && !bot.vehicle) {

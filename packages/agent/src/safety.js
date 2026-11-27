@@ -65,10 +65,12 @@ class Safety extends EventEmitter {
     this.guards = [] // option sets of skills running under combat.guardFor()
     this.lastBusyEnd = 0
     this.log = opts.log ?? (() => {})
-    this.busy = null // { type, since }
+    this.busy = null // { type, since, token }
     this.interventions = []
     this.lastHurt = 0
     this.enabled = false
+    this.combatPaused = false
+    this._claimSeq = 0
     this._tick = 0
     this._waiters = []
     this._listeners = []
@@ -162,9 +164,26 @@ class Safety extends EventEmitter {
 
   claim (type) {
     if (this.busy) return false
-    this.busy = { type, since: Date.now() }
+    const token = ++this._claimSeq
+    this.busy = { type, since: Date.now(), token }
     this.emit('busy', type)
     return true
+  }
+
+  /**
+   * Run an external skill's combat/rescue action under Safety's exclusive lock and meal suppression
+   * so background `Safety#onTick` never launches a second concurrent fight.
+   */
+  async runExclusive (type, fn) {
+    if (!this.claim(type)) return null
+    const token = this.busy.token
+    const releaseMeals = this.suppressMeals()
+    try {
+      return await fn()
+    } finally {
+      releaseMeals()
+      this.release(type, token)
+    }
   }
 
   /** whether a behaviour that takes the controls (a fight, lava, drowning — not a meal) ran within the last `ms` */
@@ -177,8 +196,9 @@ class Safety extends EventEmitter {
     return !!this.busy || Date.now() - this.lastBusyEnd < ms
   }
 
-  release (type) {
+  release (type, token) {
     if (!this.busy || (type && this.busy.type !== type)) return
+    if (token !== undefined && this.busy.token !== token) return
     this.busy = null
     this.lastBusyEnd = Date.now()
     this.emit('idle')
@@ -341,11 +361,13 @@ class Safety extends EventEmitter {
     // (not again and again where it found no way out moments ago: each time it stopped the task digging its way up
     // through the ceiling over the water — the only way out — until the bot drowned in a default-chain run; again
     // once the bot moved, or after 30 s)
-    const noAir = this._noAir && Date.now() - this._noAir.at < 30000 && this._noAir.pos.distanceTo(bot.entity.position) < 1.5
-    if ((bot.oxygenLevel ?? 20) < 8 && !noAir && (bot.entity.isInWater || this.headWet())) {
+    const air = bot.oxygenLevel ?? 20
+    const noAir = air > 4 && this._noAir && Date.now() - this._noAir.at < 5000 && this._noAir.pos.distanceTo(bot.entity.position) < 1.5
+    if (air < 8 && !noAir && (bot.entity.isInWater || this.headWet())) {
       this.run('drowning', () => this.swimUp())
       return
     }
+    if (this.combatPaused) return
     const eff = this.effective()
     if (eff.deflect) {
       const fireball = this.fireball()
@@ -380,6 +402,7 @@ class Safety extends EventEmitter {
 
   run (type, fn, target) {
     if (!this.claim(type)) return
+    const token = this.busy.token
     const bot = this.bot
     const started = Date.now()
     const record = { type, target: target?.name, at: posOf(bot), startedAt: new Date(started).toISOString() }
@@ -400,8 +423,10 @@ class Safety extends EventEmitter {
       record.ms = Date.now() - started
       this.lastInterventionEnd = Date.now()
       this.interventions.push(record)
-      try { bot.clearControlStates() } catch {}
-      this.release(type)
+      if (this.busy?.token === token) {
+        try { bot.clearControlStates() } catch {}
+        this.release(type, token)
+      }
     })
   }
 
@@ -466,6 +491,7 @@ class Safety extends EventEmitter {
     if (combat.nearestHostile(bot, { radius: 4 }) || [...this.attackers.keys()].some(near)) return null
     const util = require('./dims/util')
     try { bot.clearControlStates() } catch {}
+    let timedOut = false
     const meal = async () => {
       const food = await util.eatIfNeeded(bot, { minFood: 20, minHealth: 20 })
       if (food || bot.health > 8 || bot.food >= 18) return food
@@ -476,12 +502,23 @@ class Safety extends EventEmitter {
         await bot.consume()
         return 'rotten_flesh'
       } finally {
-        await combat.equipForCombat(bot, { shield: true }).catch(() => {})
+        if (!timedOut && this.busy?.type === 'fight') {
+          await combat.equipForCombat(bot, { shield: true }).catch(() => {})
+        }
       }
     }
     let timer
-    const food = await Promise.race([meal(), new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error('meal timed out')), 6000) })])
-      .finally(() => clearTimeout(timer))
+    const food = await Promise.race([
+      meal(),
+      new Promise((resolve, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          try { bot.deactivateItem?.() } catch {}
+          reject(new Error('meal timed out'))
+        }, 6000)
+        timer.unref?.()
+      })
+    ]).finally(() => clearTimeout(timer))
     if (food) this.log(`safety: ate ${food} between fights (${bot.health.toFixed(1)} hp, food ${bot.food})`)
     return food
   }
@@ -610,15 +647,19 @@ class Safety extends EventEmitter {
     const bot = this.bot
     const here = bot.entity.position.floored()
     let best = null
-    for (let dx = -4; dx <= 4; dx++) {
-      for (let dz = -4; dz <= 4; dz++) {
-        for (let dy = -1; dy <= 2; dy++) {
-          const p = here.offset(dx, dy, dz)
-          if (!world.standable(bot, p) || world.isLava(bot.blockAt(p))) continue
-          const d = Math.hypot(dx, dz) + Math.abs(dy)
-          if (!best || d < best.d) best = { p, d }
+    for (const maxR of [4, 8]) {
+      for (let dx = -maxR; dx <= maxR; dx++) {
+        for (let dz = -maxR; dz <= maxR; dz++) {
+          if (maxR > 4 && Math.abs(dx) <= 4 && Math.abs(dz) <= 4) continue
+          for (let dy = -1; dy <= 1; dy++) {
+            const p = here.offset(dx, dy, dz)
+            if (!world.standable(bot, p) || world.isLava(bot.blockAt(p))) continue
+            const d = Math.hypot(dx, dz) + Math.abs(dy)
+            if (!best || d < best.d) best = { p, d }
+          }
         }
       }
+      if (best) break
     }
     for (let i = 0; i < 60 && bot.health > 0; i++) {
       const feet = bot.blockAt(bot.entity.position.floored())
@@ -634,17 +675,22 @@ class Safety extends EventEmitter {
 
   async swimUp () {
     const bot = this.bot
-    // centred in the cell: rubbing on the wall of a 1×1 water shaft keeps the bot down
-    await require('./skills/navigate').stepTo(bot, bot.entity.position.floored(), undefined, { tolerance: 0.15, ticks: 20 }).catch(() => {})
     let lastY = bot.entity.position.y
     let still = 0
-    for (let i = 0; i < 80 && bot.health > 0; i++) {
+    let centered = false
+    for (let i = 0; i < 160 && bot.health > 0; i++) {
       const head = bot.blockAt(bot.entity.position.offset(0, 1.62, 0).floored())
       if (!world.isWater(head) && (bot.oxygenLevel ?? 20) >= 15) break
       bot.setControlState('jump', true)
       await bot.waitForTicks(1).catch(() => {})
       still = bot.entity.position.y > lastY + 0.01 ? 0 : still + 1
       lastY = bot.entity.position.y
+      // Only center horizontally if rubbing on a 1×1 shaft wall prevents rising (never sink first!)
+      if (still === 5 && !centered) {
+        centered = true
+        await require('./skills/navigate').stepTo(bot, bot.entity.position.floored(), undefined, { tolerance: 0.15, ticks: 8 }).catch(() => {})
+        bot.setControlState('jump', true)
+      }
       if (still > 10) break // a ceiling over the water (flooded cave)
     }
     bot.clearControlStates()
@@ -685,6 +731,7 @@ class Safety extends EventEmitter {
   async digUp ({ maxDigMs = 6000 } = {}) {
     const bot = this.bot
     const navigate = require('./skills/navigate')
+    const inventory = require('./inventory')
     for (let i = 0; i < 2; i++) {
       // the first solid block over the head, through the water (and the plants in it) above it (≤ 3 up)
       const top = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0).floored()
@@ -696,8 +743,10 @@ class Safety extends EventEmitter {
         if (b.diggable && !world.isLiquid(b)) cell = b
         break
       }
-      if (!cell || world.isProtected(bot, cell.position) || world.isFalling(bot.blockAt(cell.position.offset(0, 1, 0)))) return false
+      if (!cell || world.isProtected(bot, cell.position) || navigate.isStructureBlock(cell.name) || world.isFalling(bot.blockAt(cell.position.offset(0, 1, 0)))) return false
       if (world.FACES.some((f) => world.isLava(bot.blockAt(cell.position.plus(f))))) return false
+      const bestTool = inventory.bestToolFor(bot, cell)
+      if (bestTool) await inventory.equip(bot, bestTool).catch(() => {})
       if (typeof bot.digTime === 'function' && bot.digTime(cell) > maxDigMs) return false
       try {
         await navigate.digSafe(bot, cell)

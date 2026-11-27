@@ -3615,4 +3615,245 @@ describe('@bedboo/realm-ai', () => {
       navigateMod.goto = origGoto
     }
   })
+
+  it('hardens Phase 1 LLM headers/retries, atomic memory recovery, Nether bed guard, ref-counted tool-break suppression, locator self-ID guard, and fallback/ack safety', async () => {
+    const { Vec3 } = require('vec3')
+    const { LLMClient, callGemini, modelCooldowns } = require('../src/llm')
+    const { PlayerLocator } = require('../src/locator')
+    const { claimNearbyBed } = require('../src/skills')
+
+    const origFetch = globalThis.fetch
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'realm-ai-phase1-'))
+    try {
+      // 1. Gemini sends API key in x-goog-api-key header (never URL query), fails fast on HTTP 400, and fails over on HTTP 500 / 404
+      const seenRequests = []
+      let callCount = 0
+      modelCooldowns.clear()
+      globalThis.fetch = async (url, init) => {
+        callCount++
+        seenRequests.push({ url: String(url), headers: init?.headers || {} })
+        if (callCount === 1) {
+          return { ok: false, status: 404, text: async () => 'model deprecated' }
+        }
+        if (callCount === 2) {
+          return { ok: false, status: 500, text: async () => 'internal error' }
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: 'Nominal.' }] }, finishReason: 'STOP' }]
+          })
+        }
+      }
+      const gemRes = await callGemini({
+        apiKey: 'secret-test-key-999',
+        model: 'gemini-3.5-flash-lite',
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'ping' }],
+        tools: []
+      })
+      assert.strictEqual(gemRes.text, 'Nominal.')
+      assert.strictEqual(callCount, 3)
+      for (const req of seenRequests) {
+        assert.ok(!req.url.includes('secret-test-key-999'), 'API key must not appear in request URL')
+        assert.strictEqual(req.headers['x-goog-api-key'], 'secret-test-key-999')
+      }
+      // 404 gets 1h cooldown (> 30m), 500 gets 5m cooldown
+      assert.ok((modelCooldowns.get('gemini-3.5-flash-lite') || 0) > Date.now() + 30 * 60 * 1000)
+
+      // Non-retryable HTTP 400 on OpenAI fails immediately on attempt 1 + malformed JSON tool args are skipped
+      let oaiCalls = 0
+      globalThis.fetch = async () => {
+        oaiCalls++
+        return { ok: false, status: 400, text: async () => 'bad schema' }
+      }
+      const oaiClient = new LLMClient({ provider: 'openai', apiKey: 'sk-test', model: 'gpt-4o-mini' })
+      await assert.rejects(
+        () => oaiClient.complete({ systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }], tools: [] }),
+        /LLM HTTP 400/
+      )
+      assert.strictEqual(oaiCalls, 1, 'HTTP 400 must not retry')
+
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{
+            message: {
+              content: 'ok',
+              tool_calls: [
+                { id: 'bad', function: { name: 'go_to_position', arguments: '{broken json' } },
+                { id: 'good', function: { name: 'say', arguments: '{"message":"hello"}' } }
+              ]
+            }
+          }]
+        })
+      })
+      const parsedOai = await oaiClient.complete({ systemPrompt: 'sys', messages: [{ role: 'user', content: 'hi' }], tools: [] })
+      assert.strictEqual(parsedOai.calls.length, 1)
+      assert.strictEqual(parsedOai.calls[0].name, 'say')
+
+      // 2. MemoryStore .bak corruption recovery, rules allowlist, and deep-cloned storage positions
+      const memFile = path.join(tmpDir, 'mem.json')
+      const m1 = new MemoryStore(memFile)
+      m1.setNickname('vinifishy', 'Captain')
+      m1.setRule('maxWanderRadius', 64)
+      m1.setRule('arbitraryInjectedKey', 'evil')
+      m1.updateStorage({
+        schemaVersion: 2,
+        roomCenter: { x: 1, y: 64, z: 1 },
+        chests: {
+          '1,64,1': { id: '1,64,1', at: { x: 1, y: 64, z: 1 }, positions: [{ x: 1, y: 64, z: 1 }], items: { oak_log: 16 } }
+        }
+      })
+      // Second save writes valid .bak before updating primary
+      m1.setNote('base', '100, 64, 100')
+      assert.strictEqual(m1.getRules().arbitraryInjectedKey, undefined)
+      assert.strictEqual(m1.getRules().maxWanderRadius, 64)
+      const snapSt = m1.getStorage()
+      snapSt.chests['1,64,1'].at.x = 9999
+      snapSt.chests['1,64,1'].positions[0].x = 9999
+      assert.strictEqual(m1.getStorage().chests['1,64,1'].at.x, 1)
+      assert.strictEqual(m1.getStorage().chests['1,64,1'].positions[0].x, 1)
+
+      // Corrupt primary JSON -> load() recovers from .bak
+      fs.writeFileSync(memFile, '{corrupted-truncated-json', 'utf8')
+      const recovered = new MemoryStore(memFile)
+      assert.strictEqual(recovered.snapshot().nicknames.vinifishy, 'Captain')
+      assert.strictEqual(recovered.getRules().maxWanderRadius, 64)
+
+      // 3. claimNearbyBed refuses Nether/End dimensions so beds never explode
+      let netherActivated = false
+      const netherBedRes = await claimNearbyBed({
+        bot: {
+          game: { dimension: 'the_nether' },
+          entity: { position: new Vec3(0, 64, 0) },
+          activateBlock: async () => { netherActivated = true }
+        }
+      }, { x: 1, y: 64, z: 0 })
+      assert.strictEqual(netherBedRes.ok, false)
+      assert.strictEqual(netherActivated, false)
+      assert.match(netherBedRes.error, /explode/i)
+
+      // 4. PlayerLocator ignores bot's own entity.uniqueId when 1 human player is online and clears state on detach()
+      const locClient = new EventEmitter()
+      const locBot = Object.assign(new EventEmitter(), {
+        username: 'NavyBench6484',
+        _client: locClient,
+        game: { dimension: 'overworld' },
+        entity: { uniqueId: 777n, position: new Vec3(10, 64, 10) },
+        players: {
+          NavyBench6484: { username: 'NavyBench6484', uuid: 'uuid-self' },
+          vinifishy: { username: 'vinifishy', uuid: 'uuid-vini' }
+        },
+        entities: {}
+      })
+      const loc = new PlayerLocator({ log: () => {} })
+      loc.attach(locBot)
+      locClient.emit('player_location', {
+        type: 'coordinates',
+        entity_unique_id: 777n,
+        position: { x: 10, y: 64, z: 10 }
+      })
+      assert.strictEqual(loc.getLocation('vinifishy'), null, 'self uniqueId must not be attributed to sole human player')
+      loc.detach()
+      assert.strictEqual(loc.uuidToName.size, 0)
+
+      // 5. RealmBrain: ref-counted withSuppressedToolBreak, leading-slash saySafe guard, non-owner chat filter,
+      //    destination coords not overwriting player coords, auto-ack preserving step-1 text, and fallback stop clearing activeOrder
+      const spoken = []
+      let botItems = [{ name: 'iron_pickaxe', count: 1 }]
+      const bBot = Object.assign(new EventEmitter(), {
+        username: 'NavyBench6484',
+        health: 20,
+        food: 20,
+        game: { dimension: 'overworld' },
+        time: { timeOfDay: 1000 },
+        entity: { position: new Vec3(0, 64, 0) },
+        entities: {},
+        players: { vinifishy: { username: 'vinifishy' } },
+        inventory: { items: () => botItems, slots: [], emptySlotCount: () => 30 },
+        registry: { blocksByName: {}, itemsByName: {} },
+        pathfinder: { setGoal: () => {} },
+        clearControlStates: () => {},
+        chat: (m) => spoken.push(m)
+      })
+      let stepIdx = 0
+      const p1Brain = new RealmBrain({
+        agent: { bot: bBot, _abortTask: () => {} },
+        llm: {
+          configured: true,
+          provider: 'gemini',
+          model: 'gemini-3.5-flash-lite',
+          complete: async () => {
+            stepIdx++
+            if (stepIdx === 1) {
+              return { text: '', calls: [{ id: 'g1', name: 'go_to_player', args: { username: 'vinifishy' } }] }
+            }
+            return { text: 'Player vinifishy is out of range. Please share your coordinates.', calls: [] }
+          }
+        },
+        memory: new MemoryStore(path.join(tmpDir, 'brain.json')),
+        config: {
+          autonomousPlay: false,
+          joinGreeting: false,
+          botTrigger: 'navy',
+          owners: ['vinifishy']
+        },
+        log: () => {}
+      })
+      p1Brain.start()
+
+      // Leading slash is neutralized
+      p1Brain.saySafe('/kill @e')
+      assert.strictEqual(spoken[spoken.length - 1], '.kill @e')
+
+      // Non-owner chat is excluded from chatHistory and manual coords; owner destination/chest coords don't overwrite owner's position
+      bBot.emit('chat', 'griefer99', 'I am at 999, 64, 999')
+      assert.strictEqual(p1Brain.chatHistory.some(l => l.includes('griefer99')), false)
+      assert.strictEqual(p1Brain.locator.getLocation('griefer99'), null)
+
+      bBot.emit('chat', 'vinifishy', 'I am at 120, 65, 240')
+      assert.strictEqual(p1Brain.locator.getLocation('vinifishy')?.x, 120)
+      bBot.emit('chat', 'vinifishy', 'go to 500, 70, 500')
+      bBot.emit('chat', 'vinifishy', 'my chest is at 300, 64, 300')
+      assert.strictEqual(p1Brain.locator.getLocation('vinifishy')?.x, 120, 'destination/chest coords must not overwrite player position')
+
+      // Ref-counted withSuppressedToolBreak suppresses tool-break chat even past +10s clock jump while operation is still open
+      p1Brain.syncInventoryDiff(bBot, 1000)
+      spoken.length = 0
+      await p1Brain.withSuppressedToolBreak(async () => {
+        botItems = [] // pickaxe deposited into chest
+        p1Brain.syncInventoryDiff(bBot, 25000) // 24s later while still inside chest flow!
+      })
+      assert.strictEqual(spoken.length, 0, 'expected zero false tool-break messages while withSuppressedToolBreak is active')
+
+      // Auto-ack on go_to_player still allows step-1 plain-text outcome to be spoken
+      spoken.length = 0
+      const origExec = p1Brain.executeTool.bind(p1Brain)
+      p1Brain.executeTool = async (name, args, ctx) => {
+        if (name === 'go_to_player') return { ok: false, needsCoordinates: true, error: 'not tracked' }
+        return origExec(name, args, ctx)
+      }
+      await p1Brain.executeCommand('vinifishy', 'come here')
+      assert.ok(spoken.some(s => /Affirmative\. En route to vinifishy/i.test(s)), 'expected pre-action Affirmative')
+      assert.ok(spoken.some(s => /Please share your coordinates/i.test(s)), 'expected step-1 plain-text outcome after auto-ack')
+
+      // Fallback stop_current_task clears activeOrder and pauses autonomous play for >=100s
+      p1Brain.executeTool = origExec
+      p1Brain.llm = { configured: false }
+      p1Brain.activeOrder = { item: 'raw_iron', targetCount: 64, totalDeposited: 0 }
+      await p1Brain.executeCommand('vinifishy', 'stop')
+      assert.strictEqual(p1Brain.activeOrder, null)
+      assert.strictEqual(p1Brain._holdPosition, true)
+      assert.ok(p1Brain._idlePausedUntil >= Date.now() + 100000)
+
+      p1Brain.stop()
+    } finally {
+      globalThis.fetch = origFetch
+      modelCooldowns.clear()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

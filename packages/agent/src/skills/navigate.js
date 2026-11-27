@@ -104,7 +104,7 @@ const STRUCTURE_BLOCKS = new Set([
   'powered_comparator', 'redstone_torch', 'redstone_block', 'lever', 'slime', 'honey_block', 'crafter'
 ])
 
-const STRUCTURE_BLOCK_RE = /(?:^|_)(?:planks|glass|glass_pane|stairs|slab|double_slab|fence|fence_gate|wall|trapdoor|door|bricks|concrete|wool|carpet|banner|sign|copper_chest|tiles|pillar|glazed_terracotta|button|pressure_plate)$|^(?:stripped_.*(?:_log|_wood|_stem|_hyphae)|(?:polished|chiseled|cut|mossy)_.*)$/
+const STRUCTURE_BLOCK_RE = /(?:^|_)(?:planks|glass|glass_pane|stairs|slab|double_slab|fence|fence_gate|wall|trapdoor|door|bricks|concrete|wool|carpet|banner|sign|copper_chest|shulker_box|tiles|pillar|glazed_terracotta|button|pressure_plate)$|^(?:stripped_.*(?:_log|_wood|_stem|_hyphae)|(?:polished|chiseled|cut|mossy)_.*)$/
 
 /**
  * True for player-built home, station, and architectural blocks that pathfinding/unstick should not smash through.
@@ -227,7 +227,7 @@ async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movemen
         await survive.surface(bot, { signal, timeout: Math.min(180000, timeout / 2) }).catch((err) => { if (isAbort(err)) throw err; log(bot, `goto: could not surface first: ${err.message}`) })
       }
     }
-    await travel(bot, center, { signal, timeout: timeout * 0.8, movements: moves })
+    await travel(bot, center, { signal, timeout: timeout * 0.8, movements: moves, escape, allowUnstick })
   }
   let failures = 0
   let shortOfGoal = 0
@@ -259,7 +259,7 @@ async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movemen
       if (err.name === 'GotoTimeout') continue // out of time: the loop head reports it
       if (err.name === 'Timeout' && center && distXZ(center, bot.entity.position) > LEG / 2) {
         // pathfinder's A* ran out of think time: get closer in legs, then search again
-        await travel(bot, center, { signal, timeout: Math.max(10000, timeout - (Date.now() - started)) * 0.8, movements: moves, leg: LEG / 2 })
+        await travel(bot, center, { signal, timeout: Math.max(10000, timeout - (Date.now() - started)) * 0.8, movements: moves, leg: LEG / 2, escape, allowUnstick })
           .catch((e) => { if (isAbort(e)) throw e })
         continue
       }
@@ -308,7 +308,7 @@ const distXZ = (a, b) => Math.hypot(a.x - b.x, a.z - b.z)
  * Walk towards `target` (x, z) in legs of `leg` blocks (GoalNearXZ: pathfinder picks the height), until within
  * `leg` of it. A leg that fails is retried once 16 blocks to the side (around a lake / a cliff).
  */
-async function travel (bot, target, { signal, timeout = 120000, movements: moves, leg = LEG } = {}) {
+async function travel (bot, target, { signal, timeout = 120000, movements: moves, leg = LEG, escape = true, allowUnstick = true } = {}) {
   const { goals } = pf()
   const started = Date.now()
   let sideways = 0
@@ -323,7 +323,7 @@ async function travel (bot, target, { signal, timeout = 120000, movements: moves
     const wp = dryNear(bot, { x: here.x + dir.x * leg - dir.z * side, z: here.z + dir.z * leg + dir.x * side }) ??
       { x: here.x + dir.x * leg - dir.z * side, z: here.z + dir.z * leg + dir.x * side }
     try {
-      await goto(bot, new goals.GoalNearXZ(wp.x, wp.z, 4), { signal, timeout: Math.min(60000, timeout - (Date.now() - started)), attempts: 1, movements: moves, legs: false, escape: true })
+      await goto(bot, new goals.GoalNearXZ(wp.x, wp.z, 4), { signal, timeout: Math.min(60000, timeout - (Date.now() - started)), attempts: 1, movements: moves, legs: false, escape, allowUnstick })
       sideways = 0
     } catch (err) {
       if (isAbort(err)) throw err
@@ -386,7 +386,10 @@ function runOnce (bot, goal, { ms, signal, stuckMs, noProgressMs = 30000 }) {
     let lastMove = Date.now()
     // progress towards the goal: moving around (swimming in place, a path that keeps resetting) is not progress
     const center = goalCenter(goal)
-    const distance = () => center ? bot.entity.position.distanceTo(center) : 0
+    const xzOnlyGoal = goal.y === undefined && goal.pos === undefined
+    const distance = () => center
+      ? (xzOnlyGoal ? distXZ(bot.entity.position, center) : bot.entity.position.distanceTo(center))
+      : 0
     let best = distance()
     let lastProgress = Date.now()
     const finish = (err) => {
@@ -401,6 +404,7 @@ function runOnce (bot, goal, { ms, signal, stuckMs, noProgressMs = 30000 }) {
     const onAbort = () => { stopPathfinder(bot); finish(new SkillError('aborted', { code: 'ABORTED' })) }
     const timer = setTimeout(() => { stopPathfinder(bot); finish(Object.assign(new Error(`pathfinder did not finish within ${ms} ms`), { name: 'GotoTimeout' })) }, ms)
     const watch = setInterval(() => {
+      if (!bot.entity?.position) return
       const pos = bot.entity.position
       const busy = bot.pathfinder.isMining?.() || bot.pathfinder.isBuilding?.()
       if (pos.distanceTo(lastPos) > 0.5) {
@@ -581,7 +585,10 @@ async function throughDoor (bot, pos, signal, toward) {
     if (!landing) continue
     if (toward && world.distXZ(landing, toward) >= world.distXZ(pos, toward)) continue // leads away from the goal
     try {
-      if (!door.getProperties?.().open_bit) await bot.activateBlock(door)
+      const props = door.getProperties?.() || {}
+      const isUpper = props.upper_block_bit === 1 || props.upper_block_bit === true
+      const stateDoor = isUpper ? (bot.blockAt(cell.offset(0, -1, 0)) || door) : door
+      if (!stateDoor.getProperties?.()?.open_bit) await bot.activateBlock(stateDoor)
       await waitTicks(bot, 5, signal)
       if (!(await stepTo(bot, cell, signal, { ticks: 25 })) || !(await stepTo(bot, landing, signal, { ticks: 25 }))) {
         log(bot, `unstick: could not get through the ${door.name} at ${fmt(cell)}`)
@@ -603,11 +610,14 @@ function isDoorName (name) {
 }
 
 /** dig `block` with the best tool (no-op when it is gone) */
-async function digSafe (bot, block, signal, { passable = false } = {}) {
+async function digSafe (bot, block, signal, { passable = false, allowProtected = false } = {}) {
   checkAbort(signal)
   const current = bot.blockAt(block.position)
   // passable blocks (plants, torches) are walked through: dug only with `passable` (never air or a liquid)
   if (!current || world.isAir(current) || world.isLiquid(current) || (world.isPassable(current) && !passable)) return
+  if (world.isProtectedBlock(current.name) || (!allowProtected && world.isProtected(bot, current.position))) {
+    throw new SkillError(`refusing to dig protected block ${current.name} at ${fmt(current.position)}`, { code: 'UNSAFE' })
+  }
   const tool = inventory.bestToolFor(bot, current)
   if (tool) await inventory.equip(bot, tool)
   await bot.dig(current, true)

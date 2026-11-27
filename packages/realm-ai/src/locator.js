@@ -76,6 +76,7 @@ class PlayerLocator {
     this.uuidToName = new Map()
     this.groupHandleToName = new Map()
     this.locations = new Map()
+    this._selfUniqueIds = new Set()
     this._lastSavedAt = new Map()
     this._lastSavedPos = new Map()
     this._loggedLocks = new Set()
@@ -88,13 +89,34 @@ class PlayerLocator {
     this.bot = bot
     if (!bot) return
 
+    const selfUuid = (bot.username && bot.players?.[bot.username]?.uuid) || bot._client?.uuid || null
+    if (selfUuid && bot.username) {
+      this.uuidToName.set(String(selfUuid), String(bot.username))
+    }
+    const registerSelfUnique = (rawId) => {
+      if (rawId === undefined || rawId === null) return
+      try {
+        const uid = BigInt(rawId)
+        this._selfUniqueIds.add(uid)
+        if (selfUuid) this.uniqueToUuid.set(uid, String(selfUuid))
+      } catch {}
+    }
+    registerSelfUnique(bot.entity?.uniqueId)
+    registerSelfUnique(bot.entity?.entityUniqueId)
+    registerSelfUnique(bot.username && bot.players?.[bot.username]?.entityUniqueId)
+    registerSelfUnique(bot._client?.entityId)
+
     for (const [uuid, name] of Object.entries(bot.uuidToUsername || {})) {
       if (uuid && name) this.uuidToName.set(String(uuid), String(name))
     }
     for (const p of Object.values(bot.players || {})) {
       if (p?.uuid && p?.username) this.uuidToName.set(String(p.uuid), String(p.username))
       if (p?.entityUniqueId !== undefined && p?.entityUniqueId !== null && p?.uuid) {
-        try { this.uniqueToUuid.set(BigInt(p.entityUniqueId), String(p.uuid)) } catch {}
+        try {
+          const uid = BigInt(p.entityUniqueId)
+          this.uniqueToUuid.set(uid, String(p.uuid))
+          if (this._isSelf(p.username)) this._selfUniqueIds.add(uid)
+        } catch {}
       }
     }
     const saved = this.memory?.getAllPlayerLocations?.() || {}
@@ -144,10 +166,38 @@ class PlayerLocator {
       }
     }
     this._listeners = []
+    this.uniqueToUuid.clear()
+    this.uuidToName.clear()
+    this.groupHandleToName.clear()
+    this.locations.clear()
+    this._selfUniqueIds.clear()
+    this._loggedLocks.clear()
+    this._loggedUnmapped = false
     if (this.bot && this.bot._playerLocator === this) {
       delete this.bot._playerLocator
     }
     this.bot = null
+  }
+
+  _isSelfUniqueId (rawId) {
+    if (rawId === undefined || rawId === null) return false
+    let key
+    try { key = BigInt(rawId) } catch { return false }
+    if (this._selfUniqueIds.has(key)) return true
+    const bEnt = this.bot?.entity
+    if (bEnt) {
+      for (const cand of [bEnt.uniqueId, bEnt.entityUniqueId]) {
+        if (cand !== undefined && cand !== null) {
+          try {
+            if (BigInt(cand) === key) {
+              this._selfUniqueIds.add(key)
+              return true
+            }
+          } catch {}
+        }
+      }
+    }
+    return false
   }
 
   _resolveUsernameByUniqueId (rawId) {
@@ -237,13 +287,18 @@ class PlayerLocator {
         const uuid = String(r.uuid)
         if (r.username) this.uuidToName.set(uuid, String(r.username))
         if (r.entity_unique_id !== undefined && r.entity_unique_id !== null) {
-          try { this.uniqueToUuid.set(BigInt(r.entity_unique_id), uuid) } catch {}
+          try {
+            const uid = BigInt(r.entity_unique_id)
+            this.uniqueToUuid.set(uid, uuid)
+            if (r.username && this._isSelf(r.username)) this._selfUniqueIds.add(uid)
+          } catch {}
         }
       }
     }
   }
 
   _onPlayerLocation (packet) {
+    if (this._isSelfUniqueId(packet?.entity_unique_id)) return
     let username = this._resolveUsernameByUniqueId(packet?.entity_unique_id)
     if (!username) {
       const sole = this._soleOtherOnlinePlayer()
@@ -290,6 +345,7 @@ class PlayerLocator {
       }
       if (action !== 'add' && action !== 'update') continue
       const wp = entry?.waypoint
+      if (this._isSelfUniqueId(wp?.actor_unique_id)) continue
       const worldPos = wp?.world_position
       const pos = worldPos?.position
 

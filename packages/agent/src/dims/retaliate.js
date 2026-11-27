@@ -47,7 +47,7 @@ function retaliate (bot, guard, { reach = 3.5, exclude } = {}) {
     if (stopped || e !== bot.entity || bot.health <= 0) return
     // the safety's own hurt check (hostiles) goes first: it runs on the same event
     setImmediate(() => {
-      if (stopped || safety.busy || !safety.enabled || !bot.entity || bot.health <= 0) return
+      if (stopped || safety.busy || !safety.enabled || safety.combatPaused || !bot.entity || bot.health <= 0) return
       let attacker = combat.likelyAttacker(bot, { swings, exclude })
       if (attacker && !combat.NEUTRAL_MOBS.has(attacker.name)) return // a hostile: the safety's business
       if (!attacker && Date.now() - fall.landedAt > 1000) attacker = neutralInReach(bot, combat, reach, exclude)

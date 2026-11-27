@@ -371,3 +371,223 @@ describe('end skill: a death ends the phase', () => {
     w2.done()
   })
 })
+
+describe('phase 1 safety and world hardening', () => {
+  const worldMod = require('../src/world')
+  const navigate = require('../src/skills/navigate')
+  const combat = require('../src/skills/combat')
+  const { Safety } = require('../src/safety')
+  const { setContext } = require('../src/skill')
+  const { retaliate } = require('../src/dims/retaliate')
+
+  it('world hazards and protected zones block passability, standing, and digging', () => {
+    for (const h of ['fire', 'soul_fire', 'powder_snow', 'sweet_berry_bush', 'cobweb', 'portal']) {
+      assert.strictEqual(worldMod.isPassable({ name: h, boundingBox: 'empty' }), false, `expected ${h} not passable`)
+    }
+    assert.strictEqual(worldMod.isPassable({ name: 'tall_grass', boundingBox: 'empty' }), true)
+
+    for (const p of ['chest', 'ender_chest', 'shulker_box', 'undyed_shulker_box', 'cyan_shulker_box']) {
+      assert.strictEqual(worldMod.isProtectedBlock(p), true, `expected ${p} protected`)
+    }
+
+    const blocks = {
+      '0,63,0': 'magma',
+      '1,63,0': 'stone',
+      '5,64,5': 'torch',
+      '6,64,5': 'red_shulker_box'
+    }
+    const bot = {
+      game: { dimension: 'overworld' },
+      blockAt: (pos) => {
+        const f = pos.floored()
+        const name = blocks[`${f.x},${f.y},${f.z}`] ?? (f.y < 63 ? 'stone' : 'air')
+        const empty = name === 'air' || name === 'torch'
+        return { name, position: f, boundingBox: empty ? 'empty' : 'block', diggable: name !== 'air' }
+      }
+    }
+    setContext(bot, {
+      agent: {
+        state: {
+          protectedZones: [{ name: 'home', dimension: 'overworld', min: { x: 4, y: 60, z: 4 }, max: { x: 8, y: 70, z: 8 } }]
+        }
+      }
+    })
+    assert.strictEqual(worldMod.standable(bot, new Vec3(0, 64, 0)), false, 'magma floor is not standable')
+    assert.strictEqual(worldMod.standable(bot, new Vec3(1, 64, 0)), true, 'stone floor is standable')
+    assert.strictEqual(worldMod.safeToDig(bot, new Vec3(5, 64, 5)), false, 'passable torch inside protected zone is not safeToDig')
+    assert.strictEqual(worldMod.safeToDig(bot, new Vec3(6, 64, 5)), false, 'shulker box is never safeToDig')
+  })
+
+  it('throughDoor activates lower half on Bedrock upper doors, and digSafe enforces allowProtected', async () => {
+    const activated = []
+    let lowerOpen = 0
+    const bot = {
+      game: { dimension: 'overworld' },
+      entity: { position: new Vec3(0.5, 65, 0.5), onGround: true, eyeHeight: 1.62 },
+      inventory: { items: () => [], slots: [] },
+      registry: { itemsByName: {}, blocksByName: {} },
+      blockAt: (pos) => {
+        const f = pos.floored()
+        if (f.x === 1 && f.y === 65 && f.z === 0) {
+          return { name: 'oak_door', position: f, boundingBox: 'block', diggable: true, getProperties: () => ({ upper_block_bit: 1, open_bit: 0 }) }
+        }
+        if (f.x === 1 && f.y === 64 && f.z === 0) {
+          return { name: 'oak_door', position: f, boundingBox: 'block', diggable: true, getProperties: () => ({ upper_block_bit: 0, open_bit: lowerOpen }) }
+        }
+        const solid = f.y <= 64
+        return { name: solid ? 'stone' : 'air', position: f, boundingBox: solid ? 'block' : 'empty', diggable: solid }
+      },
+      activateBlock: async (blk) => {
+        activated.push(blk.position)
+        if (blk.position.y === 64) lowerOpen = 1
+      },
+      lookAt: async () => {},
+      setControlState: (ctrl, val) => {
+        if (ctrl === 'forward' && val) {
+          bot.entity.position = bot.entity.position.offset(1, 0, 0)
+        }
+      },
+      waitForTicks: async () => {},
+      dig: async () => {}
+    }
+    setContext(bot, {
+      agent: {
+        state: {
+          protectedZones: [{ name: 'build', dimension: 'overworld', min: { x: 10, y: 60, z: 10 }, max: { x: 15, y: 70, z: 15 } }]
+        }
+      },
+      log: () => {}
+    })
+
+    const opened = await navigate.throughDoor(bot, new Vec3(0, 65, 0))
+    assert.strictEqual(opened, true)
+    assert.strictEqual(activated.length, 1)
+    assert.deepStrictEqual({ x: activated[0].x, y: activated[0].y, z: activated[0].z }, { x: 1, y: 64, z: 0 })
+
+    const protStone = { name: 'stone', position: new Vec3(12, 63, 12), boundingBox: 'block', diggable: true }
+    const origBlockAt = bot.blockAt
+    bot.blockAt = (p) => p.floored().equals(protStone.position) ? protStone : origBlockAt(p)
+    await assert.rejects(() => navigate.digSafe(bot, protStone), /refusing to dig protected block/)
+    await navigate.digSafe(bot, protStone, undefined, { allowProtected: true })
+  })
+
+  it('Safety#digUp equips best pickaxe before checking digTime and refuses structure ceilings', async () => {
+    const pick = { name: 'iron_pickaxe', type: 257, slot: 36 }
+    let ceiling = 'stone'
+    const bot = new EventEmitter()
+    bot.health = 20
+    bot.oxygenLevel = 4
+    bot.heldItem = null
+    bot.entity = { position: new Vec3(0.5, 60, 0.5), eyeHeight: 1.62 }
+    bot.inventory = { items: () => [pick], slots: [] }
+    bot.registry = {
+      items: { 257: { id: 257, name: 'iron_pickaxe', harvestTools: {} } },
+      blocksByName: { stone: { id: 1, harvestTools: { 257: true }, material: 'mineable/pickaxe' } }
+    }
+    bot.equip = async (item) => { bot.heldItem = item }
+    bot.digTime = () => (bot.heldItem?.name === 'iron_pickaxe' ? 900 : 15000)
+    bot.dig = async () => { ceiling = 'air' }
+    bot.setControlState = () => {}
+    bot.waitForTicks = async () => {
+      if (ceiling === 'air') bot.entity.position = new Vec3(0.5, 62, 0.5)
+    }
+    bot.blockAt = (p) => {
+      const f = p.floored()
+      if (f.y === 62) {
+        return {
+          name: ceiling,
+          type: 1,
+          material: 'mineable/pickaxe',
+          harvestTools: { 257: true },
+          position: f,
+          boundingBox: ceiling === 'air' ? 'empty' : 'block',
+          diggable: ceiling !== 'air'
+        }
+      }
+      if (f.y >= 63) return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+      return { name: 'water', position: f, boundingBox: 'empty', diggable: false }
+    }
+
+    const safety = new Safety(bot)
+    // Structure ceiling (oak_planks) is refused
+    ceiling = 'oak_planks'
+    assert.strictEqual(await safety.digUp(), false)
+
+    // Natural stone ceiling equips pickaxe BEFORE digTime check (900ms <= 6000ms) and digs out
+    ceiling = 'stone'
+    bot.heldItem = null
+    assert.strictEqual(await safety.digUp(), true)
+    assert.strictEqual(bot.heldItem?.name, 'iron_pickaxe')
+  })
+
+  it('Safety#runExclusive serializes external fights with token release and retaliate respects combatPaused', async () => {
+    const bot = new EventEmitter()
+    bot.entity = { id: 0, position: new Vec3(0.5, 64, 0.5), onGround: true, height: 1.8, width: 0.6, type: 'player' }
+    const enderman = { id: 2, name: 'enderman', type: 'mob', position: new Vec3(2.0, 64, 0.5), height: 2.9, width: 0.6 }
+    bot.entities = { 0: bot.entity, 2: enderman }
+    bot.health = 20
+    bot.food = 20
+    bot.blockAt = (p) => ({ name: p.y < 64 ? 'stone' : 'air', boundingBox: p.y < 64 ? 'block' : 'empty', position: p.floored() })
+
+    const safety = new Safety(bot)
+    safety.enabled = true
+    let ConcurrentRan = false
+    const res = await safety.runExclusive('fight', async () => {
+      assert.strictEqual(safety.busy?.type, 'fight')
+      // Stale token cannot release active fight lock
+      safety.release('fight', 999999)
+      assert.strictEqual(safety.busy?.type, 'fight')
+      const nested = await safety.runExclusive('fight', async () => { ConcurrentRan = true; return 'nested' })
+      assert.strictEqual(nested, null)
+      return 'won'
+    })
+    assert.strictEqual(res, 'won')
+    assert.strictEqual(ConcurrentRan, false)
+    assert.strictEqual(safety.busy, null)
+
+    // retaliate does not trigger when safety.combatPaused is true
+    let retaliated = 0
+    safety.run = () => { retaliated++ }
+    safety.fight = async () => 'killed'
+    safety.combatPaused = true
+    const stop = retaliate(bot, { delegated: true, safety })
+    bot.emit('entityHurt', bot.entity)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.strictEqual(retaliated, 0)
+    stop()
+  })
+
+  it('combat.fight does not deadlock in finally if an in-flight eat promise hangs', async () => {
+    const origEat = u.eatIfNeeded
+    let deactivated = 0
+    u.eatIfNeeded = () => new Promise(() => {}) // hangs forever
+    try {
+      const bot = new EventEmitter()
+      bot.health = 4
+      bot.food = 10
+      bot.controlState = {}
+      bot.heldItem = { name: 'iron_sword' }
+      bot.entity = { id: 0, position: new Vec3(0, 64, 0), eyeHeight: 1.62, onGround: true, isCollidedHorizontally: false, height: 1.8, width: 0.6 }
+      const zombie = { id: 5, name: 'zombie', type: 'hostile', position: new Vec3(8, 64, 0), height: 1.95, width: 0.6 }
+      bot.entities = { 0: bot.entity, 5: zombie }
+      bot.inventory = { items: () => [{ name: 'iron_sword' }], slots: new Array(46).fill(null) }
+      bot.blockAt = (p) => ({ name: p.y < 64 ? 'stone' : 'air', boundingBox: p.y < 64 ? 'block' : 'empty', position: p.floored() })
+      bot.lookAt = async () => {}
+      bot.setControlState = () => {}
+      bot.clearControlStates = () => {}
+      bot.deactivateItem = () => { deactivated++ }
+      let ticks = 0
+      bot.waitForTicks = async () => {
+        if (++ticks >= 2) bot.emit('entityDead', zombie)
+      }
+
+      const t0 = Date.now()
+      const res = await combat.fight(bot, zombie, { eat: true, retreatHealth: 8, safe: false, timeout: 5000 })
+      assert.strictEqual(res.outcome, 'killed')
+      assert.ok(deactivated >= 1, 'deactivateItem called to cancel hung meal')
+      assert.ok(Date.now() - t0 < 2500, 'fight resolved promptly without hanging')
+    } finally {
+      u.eatIfNeeded = origEat
+    }
+  })
+})

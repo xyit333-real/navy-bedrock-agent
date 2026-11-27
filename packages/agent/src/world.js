@@ -9,14 +9,17 @@ const HORIZONTAL = [new Vec3(1, 0, 0), new Vec3(0, 0, 1), new Vec3(-1, 0, 0), ne
 const LAVA = new Set(['lava', 'flowing_lava'])
 const WATER = new Set(['water', 'flowing_water', 'bubble_column'])
 const FALLING = new Set(['sand', 'red_sand', 'gravel', 'suspicious_sand', 'suspicious_gravel', 'pointed_dripstone', 'anvil', 'concrete_powder'])
-const PROTECTED = new Set(['bedrock', 'chest', 'trapped_chest', 'barrel', 'spawner', 'mob_spawner', 'end_portal_frame', 'portal', 'end_portal', 'reinforced_deepslate'])
+const PROTECTED = new Set(['bedrock', 'chest', 'trapped_chest', 'ender_chest', 'barrel', 'shulker_box', 'undyed_shulker_box', 'spawner', 'mob_spawner', 'end_portal_frame', 'portal', 'end_portal', 'reinforced_deepslate'])
+const HAZARD_EMPTY = new Set(['fire', 'soul_fire', 'portal', 'end_portal', 'end_gateway', 'web', 'cobweb', 'powder_snow', 'sweet_berry_bush', 'wither_rose'])
+const HAZARD_SOLID = new Set(['magma', 'campfire', 'soul_campfire', 'cactus'])
 
+const isProtectedBlock = (name) => !!name && (PROTECTED.has(name) || /_shulker_box$/.test(name))
 const isLava = (b) => !!b && LAVA.has(b.name)
 const isWater = (b) => !!b && (WATER.has(b.name) || b.isWaterlogged === true)
 const isLiquid = (b) => isLava(b) || isWater(b)
 const isAir = (b) => !!b && (b.name === 'air' || b.name === 'cave_air' || b.name === 'void_air')
-/** walk-through: no collision box and no liquid (air, grass, flowers, torches, …) */
-const isPassable = (b) => !!b && b.boundingBox === 'empty' && !isLiquid(b)
+/** walk-through: no collision box, no liquid, and not a passable hazard (fire, cobweb, portal, powder snow) */
+const isPassable = (b) => !!b && b.boundingBox === 'empty' && !isLiquid(b) && !HAZARD_EMPTY.has(b.name)
 /** something to stand on */
 const isSolid = (b) => !!b && b.boundingBox === 'block' && !isLiquid(b)
 const isFalling = (b) => !!b && (FALLING.has(b.name) || /concrete_powder$/.test(b.name))
@@ -69,17 +72,19 @@ function exposesLiquid (bot, pos, { ignore = [] } = {}) {
 function safeToDig (bot, pos, opts = {}) {
   const block = bot.blockAt(pos)
   if (!block) return false
-  if (isAir(block) || isPassable(block)) return true
-  if (!block.diggable || PROTECTED.has(block.name) || isLiquid(block)) return false
-  if (isProtected(bot, pos)) return false
+  if (isAir(block)) return true
+  if (isProtected(bot, pos) || isProtectedBlock(block.name)) return false
+  if (isPassable(block) && !HAZARD_EMPTY.has(block.name)) return true
+  if (!block.diggable || isLiquid(block)) return false
   if (exposesLiquid(bot, pos, opts)) return false
   if (isLava(bot.blockAt(pos.offset(0, -1, 0)))) return false
   return true
 }
 
-/** whether the bot can stand at `pos` (feet): solid below, the feet and head cells passable */
+/** whether the bot can stand at `pos` (feet): non-hazard solid below, the feet and head cells passable */
 function standable (bot, pos) {
-  return isSolid(bot.blockAt(pos.offset(0, -1, 0))) && isPassable(bot.blockAt(pos)) && isPassable(bot.blockAt(pos.offset(0, 1, 0)))
+  const floor = bot.blockAt(pos.offset(0, -1, 0))
+  return isSolid(floor) && !HAZARD_SOLID.has(floor.name) && isPassable(bot.blockAt(pos)) && isPassable(bot.blockAt(pos.offset(0, 1, 0)))
 }
 
 /** y of the highest standable cell (feet) of column x, z between `top` and `bottom`, or null */
@@ -172,6 +177,9 @@ module.exports = {
   WATER,
   FALLING,
   PROTECTED,
+  HAZARD_EMPTY,
+  HAZARD_SOLID,
+  isProtectedBlock,
   isLava,
   isWater,
   isLiquid,

@@ -131,7 +131,7 @@ async function digBedRoom (bot, signal) {
     if (!floor.every((c) => world.isSolid(bot.blockAt(c.offset(0, -1, 0))))) continue
     // the bed's cells and the room above them
     const cells = floor.flatMap((c) => [c, c.offset(0, 1, 0)])
-    if (!cells.every((c) => world.safeToDig(bot, c) && !world.exposesLiquid(bot, c) && !world.lavaAround(bot, c))) continue
+    if (!cells.every((c) => world.safeToDig(bot, c) && !navigate.isStructureBlock(bot.blockAt(c)?.name) && !world.exposesLiquid(bot, c) && !world.lavaAround(bot, c))) continue
     try {
       for (const c of cells) {
         const b = bot.blockAt(c)
@@ -159,15 +159,18 @@ async function sleepIn (bot, bed, { signal, deadline }) {
       await navigate.goto(bot, new goals.GoalNear(bed.position.x, bed.position.y, bed.position.z, 2), { signal, timeout: 30000, attempts: 3, legs: false })
         .catch((err) => { if (isAbort(err)) throw err })
     }
+    let onWake = null
+    let timer = null
     try {
-      const woke = new Promise((resolve) => bot.once('wake', resolve))
+      const woke = new Promise((resolve) => {
+        onWake = resolve
+        bot.once('wake', onWake)
+      })
       await bot.sleep(bot.blockAt(bed.position))
       progress(bot, 'slept', { at: { x: bed.position.x, y: bed.position.y, z: bed.position.z }, timeOfDay: bot.time?.timeOfDay })
       log(bot, `rest: asleep at ${navigate.fmt(bed.position)} (time ${bot.time?.timeOfDay})`)
       // BDS ends the sleep after 100 ticks and skips the night
-      let timer
-      await Promise.race([woke, new Promise((resolve) => { timer = setTimeout(resolve, 20000) })])
-      clearTimeout(timer)
+      await Promise.race([woke, new Promise((resolve) => { timer = setTimeout(resolve, 20000); timer.unref?.() })])
       if (bot.isSleeping) await bot.wake().catch(() => {})
       await sleep(1000, signal)
       return true
@@ -182,6 +185,9 @@ async function sleepIn (bot, bed, { signal, deadline }) {
         continue
       }
       await sleep(1500, signal)
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (onWake) bot.removeListener('wake', onWake)
     }
   }
   return false
@@ -213,6 +219,7 @@ async function dugShelter (bot, { signal, deadline }) {
   const dig = require('../dig')
   const survive = require('./survive')
   const top = bot.entity.position.floored()
+  if (world.isProtected(bot, top) || dig.nearStructure(bot)) return false
   await dig.digDown(bot, top.y - 3, { signal })
   const feet = bot.entity.position.floored()
   if (feet.y > top.y - 3) return false

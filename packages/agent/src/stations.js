@@ -136,8 +136,8 @@ async function digRoom (bot, signal, avoid = () => false) {
       const p = feet.plus(d).offset(0, dy, 0)
       const b = bot.blockAt(p)
       if (!b || world.isPassable(b) || avoid(p) || !world.safeToDig(bot, p) || world.exposesLiquid(bot, p)) continue
-      // something quick to dig (no obsidian by hand), and nobody's furnace / chest
-      if (isInteractive(bot, b) || !(b.hardness >= 0 && b.hardness <= 5) || !inventory.canHarvest(bot, b)) continue
+      // something quick to dig (no obsidian by hand), and nobody's furnace / chest / structure wall
+      if (isInteractive(bot, b) || navigate.isStructureBlock(b.name) || !(b.hardness >= 0 && b.hardness <= 5) || !inventory.canHarvest(bot, b)) continue
       try {
         await navigate.digSafe(bot, b, signal)
         log(bot, `made room for a station at ${navigate.fmt(p)}`)

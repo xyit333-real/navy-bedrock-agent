@@ -36,12 +36,29 @@ function toAnthropicTools (tools) {
 const DEFAULT_REQUEST_TIMEOUT_MS = 12000
 const GEMINI_TOTAL_DEADLINE_MS = 24000
 const MODEL_COOLDOWN_MS = 300000
+const MODEL_NOT_FOUND_COOLDOWN_MS = 3600000
 const modelCooldowns = new Map()
 
 function buildRequestSignal (signal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
   const timeoutSignal = AbortSignal.timeout(timeoutMs)
   if (!signal) return timeoutSignal
   return typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeoutSignal]) : signal
+}
+
+function sleepBackoff (ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason || new Error('aborted'))
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    function onAbort () {
+      clearTimeout(timer)
+      reject(signal.reason || new Error('aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 async function fetchWithRetry (url, init, { retries = 2, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, signal } = {}) {
@@ -52,16 +69,19 @@ async function fetchWithRetry (url, init, { retries = 2, timeoutMs = DEFAULT_REQ
       const res = await fetch(url, { ...init, signal: reqSignal })
       if (res.ok) return await res.json()
       const body = await res.text().catch(() => '')
-      const retryable = res.status === 503 || (res.status >= 500 && res.status !== 501)
+      const retryable = res.status === 429 || res.status === 503 || (res.status >= 500 && res.status !== 501)
       if (!retryable || attempt === retries) {
-        throw new Error(`LLM HTTP ${res.status}: ${body.slice(0, 300)}`)
+        const err = new Error(`LLM HTTP ${res.status}: ${body.slice(0, 300)}`)
+        err.status = res.status
+        err.retryable = retryable
+        throw err
       }
-      await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)))
+      await sleepBackoff(1000 * (attempt + 1), signal)
     } catch (err) {
       if (signal?.aborted) throw err
       lastErr = err
-      if (attempt === retries) throw err
-      await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)))
+      if (err?.retryable === false || attempt === retries) throw err
+      await sleepBackoff(1000 * (attempt + 1), signal)
     }
   }
   throw lastErr
@@ -113,10 +133,13 @@ async function callGeminiOnce ({ apiKey, model, thinkingLevel, systemPrompt, mes
     generationConfig.thinkingConfig = { thinkingLevel }
   }
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
   const data = await fetchWithRetry(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey
+    },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: systemPrompt }] },
       contents,
@@ -160,7 +183,7 @@ async function callGemini (payload) {
   const candidates = rankGeminiCandidates(payload.model)
   const deadline = Date.now() + (payload.totalDeadlineMs ?? GEMINI_TOTAL_DEADLINE_MS)
   let timeoutCount = 0
-  let lastErr
+  let lastErr = new Error('Gemini request deadline exceeded')
   for (const model of candidates) {
     const remaining = deadline - Date.now()
     if (remaining <= 500) break
@@ -179,16 +202,17 @@ async function callGemini (payload) {
       }
       lastErr = wrapped
       const msg = String(err?.message || '')
-      const recoverable = /LLM HTTP (?:404|429|503)/.test(msg) || timedOut
+      const is404 = /LLM HTTP 404\b/.test(msg)
+      const recoverable = is404 || /LLM HTTP (?:429|500|502|503|504)\b/.test(msg) || /ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed/i.test(msg) || timedOut
       if (!recoverable) throw wrapped
-      modelCooldowns.set(model, Date.now() + MODEL_COOLDOWN_MS)
+      modelCooldowns.set(model, Date.now() + (is404 ? MODEL_NOT_FOUND_COOLDOWN_MS : MODEL_COOLDOWN_MS))
       if (timeoutCount >= 2 || Date.now() >= deadline) break
     }
   }
   throw lastErr
 }
 
-async function callOpenAI ({ apiKey, model, systemPrompt, messages, tools, signal }) {
+async function callOpenAI ({ apiKey, model, systemPrompt, messages, tools, signal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }) {
   const mapped = [{ role: 'system', content: systemPrompt }]
   for (const m of messages) {
     if (m.role === 'assistant_calls') {
@@ -226,18 +250,27 @@ async function callOpenAI ({ apiKey, model, systemPrompt, messages, tools, signa
       tools: tools.length ? toOpenAITools(tools) : undefined,
       temperature: 0.3
     })
-  }, { signal })
+  }, { signal, timeoutMs })
 
   const msg = data?.choices?.[0]?.message || {}
-  const calls = (msg.tool_calls || []).map(tc => {
+  const calls = []
+  for (const tc of (msg.tool_calls || [])) {
     let args = {}
-    try { args = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {} } catch {}
-    return { id: tc.id, name: tc.function?.name, args }
-  })
+    if (tc.function?.arguments) {
+      try {
+        args = JSON.parse(tc.function.arguments)
+      } catch {
+        continue
+      }
+    }
+    if (tc.function?.name) {
+      calls.push({ id: tc.id, name: tc.function.name, args: args && typeof args === 'object' ? args : {} })
+    }
+  }
   return { text: (msg.content || '').trim(), calls }
 }
 
-async function callAnthropic ({ apiKey, model, systemPrompt, messages, tools, signal }) {
+async function callAnthropic ({ apiKey, model, systemPrompt, messages, tools, signal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }) {
   const mapped = []
   for (const m of messages) {
     if (m.role === 'assistant_calls') {
@@ -276,7 +309,7 @@ async function callAnthropic ({ apiKey, model, systemPrompt, messages, tools, si
       tools: tools.length ? toAnthropicTools(tools) : undefined,
       temperature: 0.3
     })
-  }, { signal })
+  }, { signal, timeoutMs })
 
   const blocks = data?.content || []
   const calls = []

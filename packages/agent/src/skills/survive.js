@@ -584,7 +584,9 @@ async function clearCell (bot, pos, signal) {
     const b = bot.blockAt(pos)
     if (!b || world.isPassable(b) || world.isWater(b)) return
     const lavaNear = world.FACES.some((f) => f.y !== -1 && world.isLava(bot.blockAt(pos.plus(f))))
-    if (!b.diggable || world.isLava(b) || lavaNear || world.isProtected(bot, pos)) throw new SkillError(`unsafe to dig ${b.name} at ${navigate.fmt(pos)}`, { code: 'UNSAFE' })
+    if (!b.diggable || world.isLava(b) || lavaNear || world.isProtected(bot, pos) || world.isProtectedBlock(b.name) || navigate.isStructureBlock(b.name)) {
+      throw new SkillError(`unsafe to dig ${b.name} at ${navigate.fmt(pos)}`, { code: 'UNSAFE' })
+    }
     await navigate.digSafe(bot, b, signal)
     await waitTicks(bot, 2, signal)
   }
@@ -627,8 +629,11 @@ async function pillarStep (bot, signal, opts = {}) {
   return require('../skill').withoutMeals(bot, () => pillarStepOnce(bot, signal, opts))
 }
 
-async function pillarStepOnce (bot, signal, { exclude = [] } = {}) {
+async function pillarStepOnce (bot, signal, { exclude = [], allowProtected = false } = {}) {
   const feet = bot.entity.position.floored()
+  if (!allowProtected && world.isProtected(bot, feet)) {
+    throw new SkillError(`cannot pillar inside protected zone at ${navigate.fmt(feet)}`, { code: 'UNSAFE' })
+  }
   await clearCell(bot, feet.offset(0, 2, 0), signal)
   const fill = inventory.FILLER.filter((n) => !exclude.includes(n)).map((n) => inventory.find(bot, n)).find(Boolean) ?? null
   if (!fill) throw new SkillError('no blocks to pillar with', { code: 'MISSING' })

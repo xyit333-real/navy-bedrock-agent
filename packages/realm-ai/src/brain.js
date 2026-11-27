@@ -628,7 +628,10 @@ class RealmBrain {
     this._lastErrorMsg = ''
     this._lastDeathChatAt = 0
     this._suppressToolBreakUntil = 0
+    this._suppressToolBreakDepth = 0
     this._lastToolBreakChatAt = 0
+    this._respawnTimer = null
+    this._phobiaPending = false
     this.locator = null
     this.soak = null
     this.health = {
@@ -667,6 +670,17 @@ class RealmBrain {
     return (counts.iron_ingot || 0) >= needIngots || stoneMat >= needIngots
   }
 
+  async withSuppressedToolBreak (fn, tailMs = 3000) {
+    this._suppressToolBreakDepth++
+    this._suppressToolBreakUntil = Math.max(this._suppressToolBreakUntil, Date.now() + 5000)
+    try {
+      return await fn()
+    } finally {
+      this._suppressToolBreakDepth = Math.max(0, this._suppressToolBreakDepth - 1)
+      this._suppressToolBreakUntil = Math.max(this._suppressToolBreakUntil, Date.now() + tailMs)
+    }
+  }
+
   syncInventoryDiff (bot = this.agent?.bot, now = Date.now()) {
     if (!bot?.inventory || typeof bot.inventory.items !== 'function') return
     if ((bot.health ?? 20) <= 0) return
@@ -675,7 +689,7 @@ class RealmBrain {
       this._lastInventory = current
       return
     }
-    if (this._running && now >= this._suppressToolBreakUntil && (!this._lastToolBreakChatAt || now - this._lastToolBreakChatAt > 30000)) {
+    if (this._running && this._suppressToolBreakDepth === 0 && now >= this._suppressToolBreakUntil && (!this._lastToolBreakChatAt || now - this._lastToolBreakChatAt > 30000)) {
       for (const [prevName, prevCount] of Object.entries(this._lastInventory)) {
         if (prevCount <= 0 || (current[prevName] || 0) > 0) continue
         const m = prevName.match(/_(pickaxe|sword|axe|shovel)$/)
@@ -758,7 +772,7 @@ class RealmBrain {
     if (this.locator?.locations instanceof Map) {
       for (const [, entry] of this.locator.locations.entries()) {
         if (!entry?.username || !entry.updatedAt) continue
-        if (entry.source !== 'player_location' && entry.source !== 'locator') continue
+        if (entry.source !== 'player_location' && entry.source !== 'locator' && entry.source !== 'locator_bar') continue
         if (this._startedAt > 0 && entry.updatedAt < this._startedAt) continue
         if (now - entry.updatedAt <= 20000) addName(entry.username)
       }
@@ -914,10 +928,15 @@ class RealmBrain {
       this._awaitingRespawn = true
       this._suppressToolBreakUntil = Date.now() + 15000
       this._lastInventory = null
+      if (this._respawnTimer) {
+        clearTimeout(this._respawnTimer)
+        this._respawnTimer = null
+      }
       this.soak?.recordDeath()
       const p = bot.entity?.position
       const coords = p ? `(${Math.round(p.x)}, ${Math.round(p.y)}, ${Math.round(p.z)})` : 'unknown coordinates'
       if (this.soak) {
+        this.abortCurrentTask('died')
         this.log(`[death] Died at ${coords}`)
         return
       }
@@ -963,11 +982,15 @@ class RealmBrain {
       if (!needRecover && !needRestock) return
 
       this._idlePausedUntil = 0
-      const timer = setTimeout(() => {
-        if (!this._running || this.soak) return
+      const respawnSeq = this._commandSeq
+      if (this._respawnTimer) clearTimeout(this._respawnTimer)
+      this._respawnTimer = setTimeout(() => {
+        this._respawnTimer = null
+        if (!this._running || this.soak || respawnSeq !== this._commandSeq) return
         this._commandQueue = this._commandQueue.then(async () => {
-          if (!this._running || this.soak || this._holdPosition) return
+          if (!this._running || this.soak || this._holdPosition || respawnSeq !== this._commandSeq) return
           if (this._taskPromise) await this._taskPromise.catch(() => {})
+          if (!this._running || this.soak || this._holdPosition || respawnSeq !== this._commandSeq) return
           await this.runForeground('post-death recovery', 'idle', async (signal) => {
             if (needRecover && typeof this.agent?.recover === 'function' && !this.agent._recovering) {
               this.log('[death] Running item recovery for foreground task death')
@@ -998,7 +1021,7 @@ class RealmBrain {
           }
         }).catch(() => {})
       }, 1200)
-      timer.unref?.()
+      this._respawnTimer.unref?.()
     }
     bot.on('death', this._onDeath)
     bot.on('spawn', this._onRespawn)
@@ -1074,11 +1097,13 @@ class RealmBrain {
     this._watchdogTimer.unref?.()
 
     this._onChat = (username, message) => {
-      this.chatHistory.push(`${username}: ${message}`)
-      if (this.chatHistory.length > 15) this.chatHistory.shift()
-      if (username && (!bot.username || username.toLowerCase() !== bot.username.toLowerCase())) {
-        const coords = extractCoordsFromText(message)
-        if (coords) this.locator?.recordManualCoords(username, coords, 'chat')
+      const isSelf = Boolean(bot.username && username?.toLowerCase() === bot.username.toLowerCase())
+      if (isSelf || this._isAllowedChatSender(username)) {
+        this.chatHistory.push(`${username}: ${message}`)
+        if (this.chatHistory.length > 15) this.chatHistory.shift()
+      }
+      if (!isSelf && this._isAllowedChatSender(username)) {
+        this._maybeRecordChatCoords(username, message)
       }
 
       const addressed = shouldRespondToChat({
@@ -1098,7 +1123,7 @@ class RealmBrain {
       }
 
       this.log(`[chat] Command from ${username}: ${message}`)
-      this.handlePlayerCommand(username, message)
+      this.handlePlayerCommand(username, message, { fromChatEvent: true })
     }
 
     this._onWhisper = (username, message) => {
@@ -1225,6 +1250,9 @@ class RealmBrain {
     this._idleTimer = null
     if (this._joinTimer) clearTimeout(this._joinTimer)
     this._joinTimer = null
+    if (this._respawnTimer) clearTimeout(this._respawnTimer)
+    this._respawnTimer = null
+    this._phobiaPending = false
     if (this._watchdogTimer) clearInterval(this._watchdogTimer)
     this._watchdogTimer = null
     if (this._onChat) this.agent.bot?.removeListener('chat', this._onChat)
@@ -1240,20 +1268,27 @@ class RealmBrain {
   }
 
   triggerPhobiaEscape (phobia) {
-    if (!this._running || this.mode === 'phobia') return
+    if (!this._running || this.mode === 'phobia' || this._phobiaPending) return
     if (this._idleTimer) {
       clearTimeout(this._idleTimer)
       this._idleTimer = null
     }
+    this._phobiaPending = true
+    const fleeSeq = this._commandSeq
     this.abortCurrentTask(`phobia:${phobia.kind}`)
     this._commandQueue = this._commandQueue.then(async () => {
-      if (!this._running) return
-      if (this._taskPromise) await this._taskPromise.catch(() => {})
-      await this.runForeground(`flee ${phobia.kind}`, 'phobia', (signal) =>
-        fleeFromEntity(this.agent, phobia.entity, { safeDistance: 13, signal })
-      ).catch(() => {})
-      if (this._running && this.config.autonomousPlay && this.mode === 'idle') {
-        this.scheduleIdle(3000)
+      try {
+        if (!this._running || fleeSeq !== this._commandSeq) return
+        if (this._taskPromise) await this._taskPromise.catch(() => {})
+        if (!this._running || fleeSeq !== this._commandSeq) return
+        await this.runForeground(`flee ${phobia.kind}`, 'phobia', (signal) =>
+          fleeFromEntity(this.agent, phobia.entity, { safeDistance: 13, signal })
+        ).catch(() => {})
+        if (this._running && fleeSeq === this._commandSeq && this.config.autonomousPlay && this.mode === 'idle') {
+          this.scheduleIdle(3000)
+        }
+      } finally {
+        this._phobiaPending = false
       }
     }).catch(() => {})
   }
@@ -1264,14 +1299,37 @@ class RealmBrain {
   }
 
   saySafe (message) {
-    const clean = String(message || '').replace(/\s+/g, ' ').trim().slice(0, 200)
+    let clean = String(message || '').replace(/\s+/g, ' ').trim().slice(0, 200)
     if (!clean) return
+    if (clean.startsWith('/')) clean = '.' + clean.slice(1)
     try {
       this.agent.bot?.chat(clean)
       this.log(`[say] ${clean}`)
     } catch (err) {
       this.log(`[chat] send error: ${err.message}`)
     }
+  }
+
+  _isAllowedChatSender (username) {
+    const bot = this.agent?.bot
+    if (!username) return false
+    if (bot?.username && username.toLowerCase() === bot.username.toLowerCase()) return false
+    if (this.config.owners?.length && !this.config.owners.some(o => o.toLowerCase() === username.toLowerCase())) return false
+    return true
+  }
+
+  _maybeRecordChatCoords (username, rawMessage) {
+    if (!this._isAllowedChatSender(username)) return
+    const text = String(rawMessage || '')
+    const coords = extractCoordsFromText(text)
+    if (!coords) return
+    const nonPlayerNouns = /^(?:he|she|it|my|me|here|that|this|base|home|chest|barrel|shulker|bed|spawn|mine|entrance|shaft|zone|area|farm|portal|fortress|village|house|location|spot|coords|coordinates|there)$/i
+    const otherMatch = text.match(/\b([a-z0-9_]{3,20})\s+is\s+at\b/i)
+    const namedOther = otherMatch && !nonPlayerNouns.test(otherMatch[1]) ? otherMatch[1] : null
+    const explicitSelf = /\b(?:i\s*am\s+at|i'?m\s+at|my\s+(?:coords?|coordinates?|location|position|spot)|meet\s+(?:me\s+)?at|come\s+to\s+me\s+at)\b/i.test(text)
+    const isStructureOrDest = /\b(?:chest|barrel|shulker|bed|spawn|mine\s*(?:entrance|shaft)|zone|no[\s-]?dig|protect|go\s+to|head\s+to|walk\s+to|travel\s+to|move\s+to|navigate\s+to|row\s+to|flatten|terraform|clear|excavate|tunnel|fill)\b/i.test(text)
+    if (isStructureOrDest && !explicitSelf && !namedOther) return
+    this.locator?.recordManualCoords(namedOther || username, coords, 'chat')
   }
 
   abortCurrentTask (reason = 'preempted') {
@@ -1294,15 +1352,10 @@ class RealmBrain {
     this._idleTimer.unref?.()
   }
 
-  handlePlayerCommand (username, rawMessage) {
+  handlePlayerCommand (username, rawMessage, { fromChatEvent = false } = {}) {
     this._lastCommandAt = Date.now()
-    const coords = extractCoordsFromText(rawMessage)
-    if (coords) {
-      const otherMatch = rawMessage.match(/\b([a-z0-9_]{3,20})\s+is\s+at\b/i)
-      const coordOwner = otherMatch && !/^(?:he|she|it|my|me|here|that|this|base|home|chest|location)$/i.test(otherMatch[1])
-        ? otherMatch[1]
-        : username
-      this.locator?.recordManualCoords(coordOwner, coords, 'chat')
+    if (!fromChatEvent) {
+      this._maybeRecordChatCoords(username, rawMessage)
     }
     if (this._joinTimer) {
       clearTimeout(this._joinTimer)
@@ -1594,18 +1647,13 @@ class RealmBrain {
       case 'surface':
         return runAgentSkill(agent, 'surface', {}, { signal, timeout: 120000 })
       case 'drop_items':
-        this._suppressToolBreakUntil = Date.now() + 5000
-        try {
-          return await dropItems(agent, {
-            item: args.item,
-            items: args.items,
-            count: args.count ?? (Array.isArray(args.items) ? 0 : 1),
-            toPlayer: args.toPlayer || sender,
-            signal
-          })
-        } finally {
-          this._suppressToolBreakUntil = Date.now() + 3000
-        }
+        return this.withSuppressedToolBreak(() => dropItems(agent, {
+          item: args.item,
+          items: args.items,
+          count: args.count ?? (Array.isArray(args.items) ? 0 : 1),
+          toPlayer: args.toPlayer || sender,
+          signal
+        }))
       case 'farm_crops':
         if (args.till) {
           await ensureTaskSupplies(agent, {
@@ -1630,8 +1678,7 @@ class RealmBrain {
           signal
         })
       case 'chest_interact': {
-        this._suppressToolBreakUntil = Date.now() + 5000
-        try {
+        return this.withSuppressedToolBreak(async () => {
           let tx = args.x
           let ty = args.y
           let tz = args.z
@@ -1655,9 +1702,7 @@ class RealmBrain {
           })
           if (sender && res?.ok !== false && bot?.entity?.position) this.soak?.setAnchor(bot.entity.position, 'chest_interact')
           return res
-        } finally {
-          this._suppressToolBreakUntil = Date.now() + 3000
-        }
+        })
       }
       case 'use_boat': {
         const res = await boatAction(agent, {
@@ -1728,9 +1773,8 @@ class RealmBrain {
           signal
         })
       case 'storage_manage': {
-        this._suppressToolBreakUntil = Date.now() + 5000
         const act = String(args.action || 'scan').trim().toLowerCase()
-        try {
+        return this.withSuppressedToolBreak(async () => {
           if (['unload', 'deposit', 'sort', 'file_dump', 'scan', 'set_dump', 'set_category', 'label_signs'].includes(act) && !Number.isFinite(args.x)) {
             const searchRadius = args.radius ?? 14
             let nearby = discoverStorageContainers(bot, { radius: searchRadius })
@@ -1822,9 +1866,7 @@ class RealmBrain {
             this.soak?.setAnchor(bot.entity.position, `storage:${act}`)
           }
           return res
-        } finally {
-          this._suppressToolBreakUntil = Date.now() + 3000
-        }
+        })
       }
       case 'remember': {
         if (args.kind === 'nickname') {
@@ -2010,6 +2052,44 @@ class RealmBrain {
     return promise
   }
 
+  async _applyFallbackAction (action, username, controller, tag = 'fallback') {
+    if (action.name === 'stop_current_task') {
+      await this.executeTool('stop_current_task', {}, { sender: username, signal: controller.signal })
+      this.saySafe('Stopped. Awaiting instructions.')
+      return { ranStopTask: true, pendingContinuous: null }
+    }
+    if (action.name === 'resume_autonomous') {
+      this._holdPosition = false
+      this._idlePausedUntil = 0
+      this.saySafe('Resuming autonomous operations.')
+      return { ranStopTask: false, pendingContinuous: null }
+    }
+    if (action.name === 'say') {
+      this.saySafe(action.args.message)
+      return { ranStopTask: false, pendingContinuous: null }
+    }
+    this._holdPosition = false
+    if (!this.preferredFollowTarget || !this.resolveOnlinePlayer(this.preferredFollowTarget)) {
+      this.preferredFollowTarget = username
+    }
+    if (CONTINUOUS_TOOLS.has(action.name)) {
+      if (action.name === 'follow_player') this.preferredFollowTarget = action.args?.username || username
+      this.standingEscort = { name: action.name, args: { ...(action.args || {}) }, sender: username }
+      this.saySafe(`Affirmative. Executing ${action.name.replace(/_/g, ' ')}.`)
+      return { ranStopTask: false, pendingContinuous: action }
+    }
+    this.saySafe(`Affirmative. Executing ${action.name.replace(/_/g, ' ')}.`)
+    const res = await this.executeTool(action.name, action.args, { sender: username, signal: controller.signal })
+    const summary = tag === 'cmd'
+      ? `cmd:${action.name} -> ${JSON.stringify(res).slice(0, 120)}`
+      : `${tag}:${action.name} -> ${res?.ok === false ? res.error : 'ok'}`
+    this.recordAction(summary)
+    if (!controller.signal.aborted) {
+      this.saySafe(summarizeFallbackResult(action.name, res))
+    }
+    return { ranStopTask: false, pendingContinuous: null }
+  }
+
   async executeCommand (username, command) {
     const controller = new AbortController()
     this._taskAbort = controller
@@ -2046,42 +2126,9 @@ class RealmBrain {
           this.saySafe('Set LLM_API_KEY in .env for full AI chat, or say: come, follow, guard, mine iron, gather wood, build house, sleep, stop.')
           return
         }
-        if (action.name === 'stop_current_task') {
-          ranStopTask = true
-          this._holdPosition = true
-          this.standingEscort = null
-          this.resumableTask = null
-          this._idlePausedUntil = Date.now() + 60000
-          this.saySafe('Stopped. Awaiting instructions.')
-          return
-        }
-        if (action.name === 'resume_autonomous') {
-          this._holdPosition = false
-          this._idlePausedUntil = 0
-          this.saySafe('Resuming autonomous operations.')
-          return
-        }
-        if (action.name === 'say') {
-          this.saySafe(action.args.message)
-          return
-        }
-        this._holdPosition = false
-        if (!this.preferredFollowTarget || !this.resolveOnlinePlayer(this.preferredFollowTarget)) {
-          this.preferredFollowTarget = username
-        }
-        if (CONTINUOUS_TOOLS.has(action.name)) {
-          if (action.name === 'follow_player') this.preferredFollowTarget = action.args?.username || username
-          this.standingEscort = { name: action.name, args: { ...(action.args || {}) }, sender: username }
-          this.saySafe(`Affirmative. Executing ${action.name.replace(/_/g, ' ')}.`)
-          pendingContinuous = action
-          return
-        }
-        this.saySafe(`Affirmative. Executing ${action.name.replace(/_/g, ' ')}.`)
-        const res = await this.executeTool(action.name, action.args, { sender: username, signal: controller.signal })
-        this.recordAction(`cmd:${action.name} -> ${JSON.stringify(res).slice(0, 120)}`)
-        if (!controller.signal.aborted) {
-          this.saySafe(summarizeFallbackResult(action.name, res))
-        }
+        const fbOut = await this._applyFallbackAction(action, username, controller, 'cmd')
+        if (fbOut.ranStopTask) ranStopTask = true
+        if (fbOut.pendingContinuous) pendingContinuous = fbOut.pendingContinuous
         return
       }
 
@@ -2121,42 +2168,9 @@ class RealmBrain {
             const fallback = parseFallbackCommand(command, username, this.agent.bot)
             if (fallback) {
               this.log(`[command] LLM error (${llmErr.message}), using fallback: ${fallback.name}`)
-              if (fallback.name === 'stop_current_task') {
-                ranStopTask = true
-                this._holdPosition = true
-                this.standingEscort = null
-                this.resumableTask = null
-                this._idlePausedUntil = Date.now() + 60000
-                this.saySafe('Stopped. Awaiting instructions.')
-                return
-              }
-              if (fallback.name === 'resume_autonomous') {
-                this._holdPosition = false
-                this._idlePausedUntil = 0
-                this.saySafe('Resuming autonomous operations.')
-                return
-              }
-              if (fallback.name === 'say') {
-                this.saySafe(fallback.args.message)
-                return
-              }
-              this._holdPosition = false
-              if (!this.preferredFollowTarget || !this.resolveOnlinePlayer(this.preferredFollowTarget)) {
-                this.preferredFollowTarget = username
-              }
-              if (CONTINUOUS_TOOLS.has(fallback.name)) {
-                if (fallback.name === 'follow_player') this.preferredFollowTarget = fallback.args?.username || username
-                this.standingEscort = { name: fallback.name, args: { ...(fallback.args || {}) }, sender: username }
-                this.saySafe(`Affirmative. Executing ${fallback.name.replace(/_/g, ' ')}.`)
-                pendingContinuous = fallback
-                return
-              }
-              this.saySafe(`Affirmative. Executing ${fallback.name.replace(/_/g, ' ')}.`)
-              const res = await this.executeTool(fallback.name, fallback.args, { sender: username, signal: controller.signal })
-              this.recordAction(`fallback:${fallback.name} -> ${res?.ok === false ? res.error : 'ok'}`)
-              if (!controller.signal.aborted) {
-                this.saySafe(summarizeFallbackResult(fallback.name, res))
-              }
+              const fbOut = await this._applyFallbackAction(fallback, username, controller, 'fallback')
+              if (fbOut.ranStopTask) ranStopTask = true
+              if (fbOut.pendingContinuous) pendingContinuous = fbOut.pendingContinuous
               return
             }
           }
@@ -2171,42 +2185,9 @@ class RealmBrain {
             const fallback = parseFallbackCommand(command, username, this.agent.bot)
             this.log(`[command] Empty LLM reply${reply.finishReason ? ` (${reply.finishReason})` : ''}${fallback ? `, using fallback: ${fallback.name}` : ''}`)
             if (fallback) {
-              if (fallback.name === 'stop_current_task') {
-                ranStopTask = true
-                this._holdPosition = true
-                this.standingEscort = null
-                this.resumableTask = null
-                this._idlePausedUntil = Date.now() + 60000
-                this.saySafe('Stopped. Awaiting instructions.')
-                return
-              }
-              if (fallback.name === 'resume_autonomous') {
-                this._holdPosition = false
-                this._idlePausedUntil = 0
-                this.saySafe('Resuming autonomous operations.')
-                return
-              }
-              if (fallback.name === 'say') {
-                this.saySafe(fallback.args.message)
-                return
-              }
-              this._holdPosition = false
-              if (!this.preferredFollowTarget || !this.resolveOnlinePlayer(this.preferredFollowTarget)) {
-                this.preferredFollowTarget = username
-              }
-              if (CONTINUOUS_TOOLS.has(fallback.name)) {
-                if (fallback.name === 'follow_player') this.preferredFollowTarget = fallback.args?.username || username
-                this.standingEscort = { name: fallback.name, args: { ...(fallback.args || {}) }, sender: username }
-                this.saySafe(`Affirmative. Executing ${fallback.name.replace(/_/g, ' ')}.`)
-                pendingContinuous = fallback
-                return
-              }
-              this.saySafe(`Affirmative. Executing ${fallback.name.replace(/_/g, ' ')}.`)
-              const res = await this.executeTool(fallback.name, fallback.args, { sender: username, signal: controller.signal })
-              this.recordAction(`fallback:${fallback.name} -> ${res?.ok === false ? res.error : 'ok'}`)
-              if (!controller.signal.aborted) {
-                this.saySafe(summarizeFallbackResult(fallback.name, res))
-              }
+              const fbOut = await this._applyFallbackAction(fallback, username, controller, 'fallback')
+              if (fbOut.ranStopTask) ranStopTask = true
+              if (fbOut.pendingContinuous) pendingContinuous = fbOut.pendingContinuous
               return
             }
             this.saySafe('My cognitive relay returned an empty response. Please repeat your instruction.')
@@ -2311,6 +2292,7 @@ class RealmBrain {
               this.resumableTask = null
             }
           }
+          saidSinceLastAction = false
           this.recordAction(`${call.name} -> ${output?.ok === false ? output.error : 'ok'}`)
           results.push({ id: call.id, name: call.name, output })
         }
@@ -2412,8 +2394,8 @@ class RealmBrain {
             this.scheduleIdle()
           }
         }
-      } else if (this._running && this.config.autonomousPlay && this.mode === 'idle') {
-        if (!controller.signal.aborted && !this.activeOrder && !this.soak && ranStopTask) {
+      } else if (this._running && !controller.signal.aborted && this.config.autonomousPlay && this.mode === 'idle') {
+        if (!this.activeOrder && !this.soak && ranStopTask) {
           this._idlePausedUntil = Math.max(this._idlePausedUntil, Date.now() + 60000)
         }
         this.scheduleIdle()
@@ -2483,7 +2465,43 @@ class RealmBrain {
         const progress = order.totalDeposited + carried
         if (progress >= order.targetCount) {
           if (order.depositChest && carried > 0) {
-            this._suppressToolBreakUntil = Date.now() + 5000
+            await this.withSuppressedToolBreak(async () => {
+              const dep = await containerAction(this.agent, {
+                action: 'deposit',
+                item: depositItemKey,
+                x: order.depositChest.x,
+                y: order.depositChest.y,
+                z: order.depositChest.z,
+                signal
+              }).catch(() => null)
+              order.totalDeposited += sumOrderDeposited(dep?.deposited, order.item)
+              if (order.depositSurplus) {
+                await containerAction(this.agent, {
+                  action: 'deposit',
+                  item: 'surplus',
+                  x: order.depositChest.x,
+                  y: order.depositChest.y,
+                  z: order.depositChest.z,
+                  signal
+                }).catch(() => null)
+              }
+            })
+          }
+          this.activeOrder = null
+          const returnTo = !this.soak ? this.findEscortTarget(order.owner) : null
+          if (returnTo) {
+            this._idlePausedUntil = 0
+            hadIdleWork = true
+            this.saySafe(`Work order complete: ${progress}/${order.targetCount} ${order.item} obtained. Returning to ${returnTo}.`)
+          } else {
+            this._idlePausedUntil = Date.now() + 120000
+            this.saySafe(`Work order complete: ${progress}/${order.targetCount} ${order.item} obtained. Standing by.`)
+          }
+          return
+        }
+        if (freeNow <= 3 && order.depositChest) {
+          hadIdleWork = true
+          await this.withSuppressedToolBreak(async () => {
             const dep = await containerAction(this.agent, {
               action: 'deposit',
               item: depositItemKey,
@@ -2503,43 +2521,7 @@ class RealmBrain {
                 signal
               }).catch(() => null)
             }
-            this._suppressToolBreakUntil = Date.now() + 3000
-          }
-          this.activeOrder = null
-          const returnTo = !this.soak ? this.findEscortTarget(order.owner) : null
-          if (returnTo) {
-            this._idlePausedUntil = 0
-            hadIdleWork = true
-            this.saySafe(`Work order complete: ${progress}/${order.targetCount} ${order.item} obtained. Returning to ${returnTo}.`)
-          } else {
-            this._idlePausedUntil = Date.now() + 120000
-            this.saySafe(`Work order complete: ${progress}/${order.targetCount} ${order.item} obtained. Standing by.`)
-          }
-          return
-        }
-        if (freeNow <= 3 && order.depositChest) {
-          hadIdleWork = true
-          this._suppressToolBreakUntil = Date.now() + 5000
-          const dep = await containerAction(this.agent, {
-            action: 'deposit',
-            item: depositItemKey,
-            x: order.depositChest.x,
-            y: order.depositChest.y,
-            z: order.depositChest.z,
-            signal
-          }).catch(() => null)
-          order.totalDeposited += sumOrderDeposited(dep?.deposited, order.item)
-          if (order.depositSurplus) {
-            await containerAction(this.agent, {
-              action: 'deposit',
-              item: 'surplus',
-              x: order.depositChest.x,
-              y: order.depositChest.y,
-              z: order.depositChest.z,
-              signal
-            }).catch(() => null)
-          }
-          this._suppressToolBreakUntil = Date.now() + 3000
+          })
           return
         }
         hadIdleWork = true
@@ -2609,9 +2591,7 @@ class RealmBrain {
 
       if (Date.now() >= this._declutterCooldownUntil && freeNow <= 3) {
         this._declutterCooldownUntil = Date.now() + 20000
-        this._suppressToolBreakUntil = Date.now() + 5000
-        const tidy = await tidyInventory(this.agent, { minFree: 6, signal }).catch(() => null)
-        this._suppressToolBreakUntil = Date.now() + 3000
+        const tidy = await this.withSuppressedToolBreak(() => tidyInventory(this.agent, { minFree: 6, signal }).catch(() => null))
         if (tidy && (tidy.after > tidy.before || Object.keys(tidy.tossed || {}).length > 0)) {
           this.health.declutters++
           this.log(`[idle] Tidied inventory (freeSlots ${tidy.before} -> ${tidy.after}, tossed: ${JSON.stringify(tidy.tossed || {})})`)

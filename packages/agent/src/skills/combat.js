@@ -379,6 +379,7 @@ async function fight (bot, target, opts = {}) {
   let equipRetryTick = 0
 
   const anchor = bot.entity.position.clone()
+  const maxChaseLimit = Math.max(maxChase, anchor.distanceTo(target.position) + 8)
   const setControls = (controls) => {
     // never step into lava / fire / off a ledge higher than 3 blocks (or the void) while fighting
     if (safe && (controls.forward || controls.back || controls.left || controls.right) && hazardAhead(bot, controls)) {
@@ -391,7 +392,7 @@ async function fight (bot, target, opts = {}) {
     }
   }
   const aimPoint = () => target.position.offset(0, hitboxSize(target).height * (isCreeper ? 0.5 : 0.6), 0)
-  const escaped = () => target.position.distanceTo(anchor) > maxChase
+  const escaped = () => target.position.distanceTo(anchor) > maxChaseLimit
   // unreachable (across lava, up a wall): no hit and no closer for `giveUpMs`
   const progress = { best: Infinity, at: Date.now(), hits: 0 }
   const unreachable = () => {
@@ -576,7 +577,16 @@ async function fight (bot, target, opts = {}) {
     }
   } finally {
     if (usingBow) bot.deactivateItem()
-    if (eating) await eating
+    if (eating) {
+      try { bot.deactivateItem?.() } catch {}
+      await Promise.race([
+        eating.catch(() => {}),
+        new Promise((resolve) => {
+          const t = setTimeout(resolve, 1500)
+          t.unref?.()
+        })
+      ])
+    }
     bot.removeListener('entityHurt', onHurt)
     bot.removeListener('entityDead', onDead)
     bot.removeListener('entityGone', onGone)
@@ -607,12 +617,19 @@ async function fightAll (bot, opts = {}) {
   const { names, radius = 16, includeNeutral = false, settleMs = 1500, timeout = 120000, fightTimeout = 60000, signal } = opts
   const started = Date.now()
   deadEntities(bot)
+  const failedTargets = new Map()
   const result = { killed: {}, fights: [], outcome: 'cleared' }
   let quietSince = null
   while (true) {
     if (signal?.aborted) { result.outcome = 'aborted'; break }
     if (Date.now() - started > timeout) { result.outcome = 'timeout'; break }
-    const target = nearestHostile(bot, { radius, names, includeNeutral })
+    const now = Date.now()
+    const target = nearestHostile(bot, {
+      radius,
+      names,
+      includeNeutral,
+      exclude: (e) => (failedTargets.get(e.id) ?? 0) > now || (opts.exclude ? opts.exclude(e) : false)
+    })
     if (!target) {
       quietSince ??= Date.now()
       if (Date.now() - quietSince >= settleMs) break
@@ -623,6 +640,7 @@ async function fightAll (bot, opts = {}) {
     const r = await fight(bot, target, { ...opts, timeout: Math.min(fightTimeout, timeout - (Date.now() - started)) })
     result.fights.push(r)
     if (r.outcome === 'killed') result.killed[r.name] = (result.killed[r.name] ?? 0) + 1
+    else if (['unreachable', 'escaped', 'timeout'].includes(r.outcome)) failedTargets.set(target.id, Date.now() + 30000)
     if (r.outcome === 'died') { result.outcome = 'died'; break }
   }
   return result
@@ -741,7 +759,8 @@ class Guard extends EventEmitter {
     this.bot.on('entityHurt', this._onHurt)
     this.bot.on('entitySwingArm', this._onSwing)
     this.bot.on('death', this._onDeath)
-    this.opts.signal?.addEventListener('abort', () => this.stop(), { once: true })
+    this._onExternalAbort = () => this.stop()
+    this.opts.signal?.addEventListener('abort', this._onExternalAbort, { once: true })
     util.setGuard(this.bot, this)
     this._loop = this._run().catch((err) => {
       // never an unhandled 'error' event: the guard just stops guarding
@@ -757,6 +776,10 @@ class Guard extends EventEmitter {
     if (!this.running) return this.stats
     this.running = false
     this._abort.abort()
+    if (this._onExternalAbort) {
+      this.opts.signal?.removeEventListener('abort', this._onExternalAbort)
+      this._onExternalAbort = null
+    }
     this.bot.removeListener('entityHurt', this._onHurt)
     this.bot.removeListener('entitySwingArm', this._onSwing)
     this.bot.removeListener('death', this._onDeath)
@@ -924,11 +947,16 @@ class SafetyGuard extends EventEmitter {
     safety.on('busy', this._onBusy)
     safety.on('idle', this._onIdle)
     const { signal, onEngage, fight, interval, ...guardOpts } = opts
+    this._signal = signal ?? null
+    this._onAbort = null
     this._token = typeof safety.pushGuard === 'function' ? safety.pushGuard(guardOpts) : null
     util.setGuard(bot, this)
     if (signal) {
       if (signal.aborted) this.stop()
-      else signal.addEventListener('abort', () => { this.stop() }, { once: true })
+      else {
+        this._onAbort = () => { this.stop() }
+        signal.addEventListener('abort', this._onAbort, { once: true })
+      }
     }
   }
 
@@ -936,13 +964,13 @@ class SafetyGuard extends EventEmitter {
   idle () { return this.safety.idle() }
   pause () {
     if (this._paused !== null) return
-    this._paused = this.safety.enabled
-    this.safety.enabled = false
+    this._paused = Boolean(this.safety.combatPaused)
+    this.safety.combatPaused = true
   }
 
   resume () {
     if (this._paused === null) return
-    this.safety.enabled = this._paused
+    this.safety.combatPaused = this._paused
     this._paused = null
   }
 
@@ -950,6 +978,10 @@ class SafetyGuard extends EventEmitter {
     this.resume()
     if (!this._stopped) {
       this._stopped = true
+      if (this._onAbort && this._signal) {
+        this._signal.removeEventListener('abort', this._onAbort)
+        this._onAbort = null
+      }
       if (this._token) this.safety.popGuard(this._token)
       this.safety.removeListener('busy', this._onBusy)
       this.safety.removeListener('idle', this._onIdle)
@@ -1086,10 +1118,10 @@ async function survive (bot, { durationMs = 180000, radius = 16, signal, post, .
   await equipForCombat(bot)
   const { goals } = util.ensurePathfinder(bot)
   const home = post ? util.vec(post) : bot.entity.position.floored()
-  // standing guard is this skill's own job: an Agent's safety behaviours step back meanwhile
+  // standing guard is this skill's own job: pause only Safety's auto-combat so lava/drowning/suffocation stay active
   const agentSafety = require('../skill').agentOf(bot)?.safety
-  const safetyWas = agentSafety?.enabled
-  if (agentSafety) agentSafety.enabled = false
+  const combatWasPaused = Boolean(agentSafety?.combatPaused)
+  if (agentSafety) agentSafety.combatPaused = true
   // the bow for mobs 10+ blocks away, melee (shield when cornered) closer
   const guard = defend(bot, { radius, retaliate: true, ...guardOpts, fight: { bowRange: [10, 40], ...guardOpts.fight } })
   const started = Date.now()
@@ -1107,7 +1139,7 @@ async function survive (bot, { durationMs = 180000, radius = 16, signal, post, .
   } finally {
     bot.removeListener('death', onDeath)
     await guard.stop()
-    if (agentSafety) agentSafety.enabled = safetyWas
+    if (agentSafety) agentSafety.combatPaused = combatWasPaused
   }
   return { survived: !state.died, stats: guard.stats, ms: Date.now() - started }
 }
@@ -1142,16 +1174,16 @@ async function combatSkill (bot, args) {
     return { mode, survived: r.survived, killed: r.stats.killed, stats: r.stats, ms: r.ms }
   }
   if (mode === 'nearby') {
-    // fightAll fights every hostile itself: an Agent's safety must not start a second fight on the same mob
+    // fightAll fights every hostile itself: pause only Safety's auto-combat so lava/drowning/suffocation stay active
     const agentSafety = require('../skill').agentOf(bot)?.safety
-    const safetyWas = agentSafety?.enabled
-    if (agentSafety) agentSafety.enabled = false
+    const combatWasPaused = Boolean(agentSafety?.combatPaused)
+    if (agentSafety) agentSafety.combatPaused = true
     try {
       const r = await fightNearby(bot, args)
       if (r.outcome === 'died') throw new Error('the bot died fighting')
       return { mode, ...r }
     } finally {
-      if (agentSafety) agentSafety.enabled = safetyWas
+      if (agentSafety) agentSafety.combatPaused = combatWasPaused
     }
   }
   throw new Error(`unknown combat mode ${mode}`)
