@@ -1156,11 +1156,25 @@ class RealmBrain {
         if (!hadNonSayTool && saidSomething) {
           if (step === 0) {
             const saidText = reply.calls.filter(c => c.name === 'say').map(c => c.args?.message || '').join(' ')
-            const promisesAction = /\b(?:heading|en route|on my way|going to|coming to|following|guarding|starting|mining|gathering|chopping|farming|sorting|unloading|depositing|fetching|restocking|withdrawing|registering|saving|recording|acknowledged)\b/i.test(saidText)
-            const fb = promisesAction ? parseFallbackCommand(command, username, this.agent.bot) : null
-            if (fb && fb.name !== 'say' && fb.name !== 'stop_current_task' && fb.name !== 'resume_autonomous') {
+            const promisesAction = /\b(?:heading|en route|on my way|going to|coming to|following|guarding|starting|mining|gathering|chopping|farming|sorting|unloading|depositing|fetching|restocking|withdrawing|registering|saving|recording|acknowledged|halting|stopping|pausing|standing by|holding)\b/i.test(saidText)
+            const fbRaw = parseFallbackCommand(command, username, this.agent.bot)
+            const fb = (fbRaw?.name === 'stop_current_task' || promisesAction) ? fbRaw : null
+            if (fb && fb.name !== 'say') {
               this.log(`[brain] Say-only action promise detected; executing fallback ${fb.name}(${JSON.stringify(fb.args)})`)
-              if (CONTINUOUS_TOOLS.has(fb.name)) {
+              if (fb.name === 'stop_current_task') {
+                ranStopTask = true
+                replacedResumable = true
+                this._holdPosition = true
+                this.standingEscort = null
+                this.resumableTask = null
+                saidForStop = true
+                const fbRes = await this.executeTool('stop_current_task', {}, { sender: username, signal: controller.signal })
+                this.recordAction(`say-fallback:stop_current_task -> ${fbRes?.ok === false ? fbRes.error : 'ok'}`)
+              } else if (fb.name === 'resume_autonomous') {
+                this._holdPosition = false
+                const fbRes = await this.executeTool('resume_autonomous', {}, { sender: username, signal: controller.signal })
+                this.recordAction(`say-fallback:resume_autonomous -> ${fbRes?.ok === false ? fbRes.error : 'ok'}`)
+              } else if (CONTINUOUS_TOOLS.has(fb.name)) {
                 startedResumableInTurn = true
                 if (fb.name === 'follow_player') this.preferredFollowTarget = fb.args?.username || username
                 this.standingEscort = { name: fb.name, args: { ...(fb.args || {}) }, sender: username }

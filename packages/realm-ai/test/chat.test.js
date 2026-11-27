@@ -922,4 +922,64 @@ describe('@bedboo/realm-ai chat, config & LLM', () => {
       fs.rmSync(memPath, { force: true })
     }
   })
+
+  it('executes stop_current_task and clears standing escort when halt receives a say-only LLM reply', async () => {
+    const { Vec3 } = require('vec3')
+    const bot = Object.assign(new EventEmitter(), {
+      username: 'NavyBench6484',
+      health: 20,
+      food: 20,
+      game: { dimension: 'overworld' },
+      time: { timeOfDay: 1000 },
+      entity: { position: new Vec3(1660, 74, 1785) },
+      entities: {},
+      players: { vinifishy: { username: 'vinifishy', entity: { position: new Vec3(1662, 74, 1785) } } },
+      inventory: { items: () => [], slots: [], emptySlotCount: () => 36 },
+      registry: { blocksByName: {} },
+      findBlocks: () => [],
+      blockAt: () => null,
+      pathfinder: { setGoal: () => {} },
+      clearControlStates: () => {},
+      chat: () => {}
+    })
+    const memPath = path.join(os.tmpdir(), `realm-ai-halt-escort-${Date.now()}.json`)
+    try {
+      const mem = new MemoryStore(memPath)
+      const toolCalls = []
+      const brain = new RealmBrain({
+        agent: { bot, _abortTask: () => {} },
+        llm: {
+          configured: true,
+          complete: async () => ({
+            text: '',
+            calls: [{ id: 's-halt', name: 'say', args: { message: 'Affirmative. Halting all operations.' } }]
+          })
+        },
+        memory: mem,
+        config: { autonomousPlay: true, joinGreeting: false, botTrigger: 'navy', owners: [] },
+        log: () => {}
+      })
+      const origExec = brain.executeTool.bind(brain)
+      brain.executeTool = async (name, args, ctx) => {
+        toolCalls.push({ name, args })
+        if (name === 'follow_player') return { ok: true }
+        return origExec(name, args, ctx)
+      }
+      brain.start()
+      brain.standingEscort = { name: 'follow_player', args: { username: 'vinifishy' }, sender: 'vinifishy' }
+      brain.resumableTask = { name: 'strip_mine', args: { ore: 'any' }, sender: 'vinifishy' }
+
+      await brain.executeCommand('vinifishy', 'halt and do not operate until you are given another directive')
+      await new Promise(r => setTimeout(r, 25))
+
+      assert.ok(toolCalls.some(c => c.name === 'stop_current_task'), 'say-only halt must still execute stop_current_task')
+      assert.strictEqual(brain._holdPosition, true, '_holdPosition must be true after halt')
+      assert.strictEqual(brain.standingEscort, null, 'standingEscort must be cleared on halt')
+      assert.strictEqual(brain.resumableTask, null, 'resumableTask must be cleared on halt')
+      assert.strictEqual(toolCalls.some(c => c.name === 'follow_player'), false, 'must not resume follow_player after halt')
+      brain.stop()
+    } finally {
+      fs.rmSync(memPath, { force: true })
+    }
+  })
 })

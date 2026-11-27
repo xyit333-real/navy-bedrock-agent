@@ -866,4 +866,65 @@ describe('@bedboo/realm-ai Hybrid Quartermaster storage', () => {
       fs.rmSync(memPath, { force: true })
     }
   })
+
+  it('skips a failing withdraw stack in a copper dump chest and still sorts and files remaining items', async () => {
+    const navigate = require('@bedboo/agent/src/skills/navigate')
+    const origMovements = navigate.movements
+    navigate.movements = () => ({})
+    const memPath = path.join(os.tmpdir(), `realm-ai-copper-skip-${Date.now()}.json`)
+    try {
+      const mem = new MemoryStore(memPath)
+      const chestContents = {
+        '0,64,1': {
+          capacity: 27,
+          stacks: [
+            { type: 9999, name: 'poplar_fence', metadata: 0, count: 1 },
+            { type: ITEM_IDS.cobblestone, name: 'cobblestone', metadata: 0, count: 12 },
+            { type: ITEM_IDS.oak_log, name: 'oak_log', metadata: 0, count: 8 }
+          ]
+        },
+        '1,64,0': { capacity: 27, stacks: [] },
+        '-1,64,0': { capacity: 27, stacks: [] }
+      }
+      const harness = makeRoomHarness({
+        blocks: {
+          '0,64,1': { name: 'oxidized_copper_chest' },
+          '1,64,0': { name: 'chest' },
+          '1,65,0': { name: 'oak_wall_sign', signText: 'Stone' },
+          '-1,64,0': { name: 'chest' },
+          '-1,65,0': { name: 'oak_wall_sign', signText: 'Wood' }
+        },
+        chestContents,
+        botInventory: [{ name: 'iron_pickaxe', count: 1 }]
+      })
+      const origOpen = harness.bot.openContainer.bind(harness.bot)
+      harness.bot.openContainer = async (block) => {
+        const win = await origOpen(block)
+        const origWithdraw = win.withdraw.bind(win)
+        win.withdraw = async (itemType, metadata, count, nbt) => {
+          if (itemType === 9999) throw new Error('Simulated custom add-on item withdraw failure')
+          return origWithdraw(itemType, metadata, count, nbt)
+        }
+        return win
+      }
+
+      const sortRes = await sortStorageRoom(harness.agent, { memory: mem, radius: 6 })
+      assert.strictEqual(sortRes.ok, true)
+      assert.ok(chestContents['1,64,0'].stacks.some(s => s.name === 'cobblestone' && s.count === 12), 'cobblestone should be sorted into Stone chest despite slot-0 failure')
+      assert.ok(chestContents['-1,64,0'].stacks.some(s => s.name === 'oak_log' && s.count === 8), 'oak_log should be sorted into Wood chest despite slot-0 failure')
+      assert.strictEqual(chestContents['0,64,1'].stacks.length, 1, 'only the failing stack should remain in the copper chest')
+      assert.strictEqual(chestContents['0,64,1'].stacks[0].name, 'poplar_fence')
+
+      // Refill dump chest with another failing stack at slot 0 + a valid stack, and verify fileDumpChest also skips slot 0
+      chestContents['0,64,1'].stacks.push({ type: ITEM_IDS.dirt, name: 'dirt', metadata: 0, count: 6 })
+      const fileRes = await fileDumpChest(harness.agent, { memory: mem, radius: 6 })
+      assert.strictEqual(fileRes.ok, true)
+      assert.strictEqual(fileRes.moved, 6)
+      assert.ok(chestContents['1,64,0'].stacks.some(s => s.name === 'dirt' && s.count === 6), 'dirt should be filed from dump chest despite failing slot 0')
+      assert.strictEqual(chestContents['0,64,1'].stacks.length, 1)
+    } finally {
+      navigate.movements = origMovements
+      fs.rmSync(memPath, { force: true })
+    }
+  })
 })

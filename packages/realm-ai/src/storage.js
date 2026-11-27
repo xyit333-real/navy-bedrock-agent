@@ -354,13 +354,15 @@ function countCarriedMatching (bot, entry) {
   return total
 }
 
-async function withdrawMatchingToShuttle (win, bot, shuttle, wantFn, signal) {
+async function withdrawMatchingToShuttle (win, bot, shuttle, wantFn, signal, skippedSigs = null) {
   let movedStacks = 0
   let movedItems = 0
   const stacks = (win.containerItems?.() || []).filter(Boolean)
   for (const stack of stacks) {
     if (signal?.aborted) break
     if (emptyInventorySlots(bot) <= 1) break
+    const sig = itemSig(stack)
+    if (skippedSigs?.has(sig)) continue
     if (!wantFn(stack)) continue
     const wantCount = stack.count || 1
     try {
@@ -368,8 +370,12 @@ async function withdrawMatchingToShuttle (win, bot, shuttle, wantFn, signal) {
       shuttle.add(stack, wantCount)
       movedStacks++
       movedItems += wantCount
-    } catch {
-      break
+    } catch (err) {
+      if (signal?.aborted || emptyInventorySlots(bot) <= 1 || /inventory is full/i.test(err?.message || '')) {
+        break
+      }
+      skippedSigs?.add(sig)
+      continue
     }
   }
   return { movedStacks, movedItems }
@@ -393,7 +399,7 @@ async function depositShuttleMatching (win, bot, shuttle, filterFn, signal) {
       shuttle.remove(entry.sig, put)
       depositedItems += put
       depositedStacks++
-    } catch {
+    } catch (err) {
       const afterCarried = countCarriedMatching(bot, entry)
       const actualMoved = Math.max(0, beforeCarried - afterCarried)
       if (actualMoved > 0) {
@@ -404,8 +410,10 @@ async function depositShuttleMatching (win, bot, shuttle, filterFn, signal) {
       if (afterCarried <= 0) {
         shuttle.remove(entry.sig, entry.count)
       }
-      // Container likely full; leave remainder in shuttle so another destination can accept it
-      break
+      if (signal?.aborted || (typeof win.emptySlotCount === 'function' && win.emptySlotCount() === 0) || /full/i.test(err?.message || '')) {
+        break
+      }
+      continue
     }
   }
   return { depositedItems, depositedStacks }
@@ -1033,6 +1041,7 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
   const containersById = new Map(containers.map(c => [c.id, c]))
   const shuttle = createShuttleBag()
   const fullSet = new Set(containers.filter(c => c.live?.unreachable).map(c => c.id))
+  const skippedWithdrawByChest = new Map()
   const deadline = Date.now() + 240000
   let itemsMoved = 0
   let stacksMoved = 0
@@ -1045,7 +1054,12 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
       if (signal?.aborted || Date.now() >= deadline) break
       if (src.live?.unreachable) continue
       if (emptyInventorySlots(bot) <= 1) break
-      const misplaced = (src.live?.stacks || []).filter(s => !stackBelongsInChest(s, src.id, assignments, customCategories, fullSet))
+      let skippedSet = skippedWithdrawByChest.get(src.id)
+      if (!skippedSet) {
+        skippedSet = new Set()
+        skippedWithdrawByChest.set(src.id, skippedSet)
+      }
+      const misplaced = (src.live?.stacks || []).filter(s => !skippedSet.has(itemSig(s)) && !stackBelongsInChest(s, src.id, assignments, customCategories, fullSet))
       if (!misplaced.length) continue
 
       const touched = await withContainer(agent, src, async (win) => {
@@ -1054,7 +1068,8 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
           bot,
           shuttle,
           (stack) => !stackBelongsInChest(stack, src.id, assignments, customCategories, fullSet),
-          signal
+          signal,
+          skippedSet
         )
         src.live = inspectWindow(win)
         return res
@@ -1221,13 +1236,14 @@ async function fileDumpChest (agent, { memory, x, y, z, radius = 14, signal } = 
   const destinations = containers.filter(c => c.id !== dump.id)
   const needsDestScan = destinations.some(c => !(st.chests?.[c.id] && Array.isArray(st.chests[c.id].positions) && st.chests[c.id].items))
   const shuttle = createShuttleBag()
+  const skippedDumpSigs = new Set()
   let batch0Picked = null
 
   // Fast open-first check on dump chest (also pulls batch 0 right away when destinations are already cached)
   dump.live = await withContainer(agent, dump, async (win) => {
     const inspected = inspectWindow(win)
     if (inspected.stacks.length > 0 && destinations.length > 0 && !needsDestScan && emptyInventorySlots(bot) > 1) {
-      batch0Picked = await withdrawMatchingToShuttle(win, bot, shuttle, () => true, signal)
+      batch0Picked = await withdrawMatchingToShuttle(win, bot, shuttle, () => true, signal, skippedDumpSigs)
       return inspectWindow(win)
     }
     return inspected
@@ -1283,7 +1299,7 @@ async function fileDumpChest (agent, { memory, x, y, z, radius = 14, signal } = 
     } else {
       if (emptyInventorySlots(bot) <= 1) break
       picked = await withContainer(agent, dump, async (win) => {
-        const res = await withdrawMatchingToShuttle(win, bot, shuttle, () => true, signal)
+        const res = await withdrawMatchingToShuttle(win, bot, shuttle, () => true, signal, skippedDumpSigs)
         dump.live = inspectWindow(win)
         return res
       }, { signal }).catch(() => ({ movedStacks: 0, movedItems: 0 }))
@@ -1339,7 +1355,7 @@ async function fileDumpChest (agent, { memory, x, y, z, radius = 14, signal } = 
       break
     }
 
-    if (!dump.live.stacks.length) break
+    if (!dump.live.stacks.some(s => !skippedDumpSigs.has(itemSig(s)))) break
   }
 
   const serialized = serializeRoomChests(containers, assignments, { dimension })
