@@ -1444,4 +1444,109 @@ describe('@bedboo/realm-ai skills & containers', () => {
       fs.rmSync(tmpMem, { force: true })
     }
   })
+
+  it('detects Bedrock/Java spawner NBT, filters by mobType, notes other spawners, and reports back', async () => {
+    const { Vec3 } = require('vec3')
+    const {
+      normalizeSpawnerMobType,
+      readSpawnerMobType,
+      scanNearbySpawners,
+      findSpawner
+    } = require('../src/skills')
+
+    assert.strictEqual(normalizeSpawnerMobType('minecraft:skeleton'), 'skeleton')
+    assert.strictEqual(normalizeSpawnerMobType('skelton'), 'skeleton')
+    assert.strictEqual(normalizeSpawnerMobType('cave spider'), 'cave_spider')
+    assert.strictEqual(normalizeSpawnerMobType('monster'), 'any')
+
+    assert.strictEqual(readSpawnerMobType({ blockEntity: { EntityIdentifier: 'minecraft:skeleton' } }), 'skeleton')
+    assert.strictEqual(readSpawnerMobType({ entity: { value: { EntityIdentifier: { value: 'minecraft:zombie' } } } }), 'zombie')
+    assert.strictEqual(readSpawnerMobType({ blockEntity: { SpawnData: { id: 'minecraft:cave_spider' } } }), 'cave_spider')
+    assert.strictEqual(readSpawnerMobType({ name: 'mob_spawner' }), 'unknown')
+
+    const tmpMem = path.join(os.tmpdir(), `realm-ai-spawner-${Date.now()}.json`)
+    try {
+      const mem = new MemoryStore(tmpMem)
+      const zombiePos = new Vec3(1510, -40, 1770)
+      const skelPos = new Vec3(1520, -42, 1765)
+      const bot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(1530, -59, 1779), yaw: 0 },
+        players: {
+          lamerpy: { username: 'lamerpy', entity: { position: new Vec3(1531, -59, 1779) } }
+        },
+        entities: {},
+        registry: { blocksByName: { mob_spawner: { id: 52 } } },
+        findBlocks: ({ matching }) => (Array.isArray(matching) && matching.includes(52) ? [zombiePos, skelPos] : []),
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if (f.equals(zombiePos)) return { name: 'mob_spawner', position: f, blockEntity: { EntityIdentifier: 'minecraft:zombie' } }
+          if (f.equals(skelPos)) return { name: 'mob_spawner', position: f, blockEntity: { EntityIdentifier: 'minecraft:skeleton' } }
+          return { name: 'deepslate', position: f }
+        },
+        pathfinder: { setGoal: () => {} },
+        clearControlStates: () => {}
+      }
+
+      const scan = scanNearbySpawners(bot, { maxDistance: 56, mobType: 'skeleton' })
+      assert.strictEqual(scan.all.length, 2)
+      assert.strictEqual(scan.matches.length, 1)
+      assert.strictEqual(scan.matches[0].mobType, 'skeleton')
+      assert.deepStrictEqual(scan.matches[0].pos, { x: 1520, y: -42, z: 1765 })
+
+      const spoken = []
+      const res = await findSpawner({ bot, event: () => {} }, {
+        mobType: 'skeleton',
+        maxDistance: 56,
+        reportTo: 'lamerpy',
+        returnToPlayer: false,
+        memory: mem,
+        say: (msg) => spoken.push(msg)
+      })
+      assert.strictEqual(res.ok, true)
+      assert.strictEqual(res.found, true)
+      assert.strictEqual(res.spawner.mobType, 'skeleton')
+      assert.deepStrictEqual(res.spawner.pos, { x: 1520, y: -42, z: 1765 })
+      assert.strictEqual(res.otherSpawners.length, 1)
+      assert.strictEqual(res.otherSpawners[0].mobType, 'zombie')
+      assert.ok(spoken.some(s => /skeleton spawner at \(1520, -42, 1765\)/i.test(s)), `expected announcement, got ${JSON.stringify(spoken)}`)
+      assert.ok(mem.snapshot().notes['spawner_1520_-42_1765'], 'skeleton spawner should be saved to memory notes')
+      assert.ok(mem.snapshot().notes['spawner_1510_-40_1770'], 'zombie spawner should also be noted in memory')
+    } finally {
+      fs.rmSync(tmpMem, { force: true })
+    }
+  })
+
+  it('does not surface when both bot and target player are underground, but still surfaces for surface players', async () => {
+    const { Vec3 } = require('vec3')
+    const { surfaceIfNeededFor } = require('../src/skills/navigation')
+    const survive = require('@bedboo/agent/src/skills/survive')
+    const origUnderOpenSky = survive.underOpenSky
+    survive.underOpenSky = () => false
+    try {
+      let surfaceCalls = 0
+      const makeAgent = (pos) => ({
+        bot: { entity: { position: pos } },
+        run: async (taskName) => {
+          if (taskName === 'surface') surfaceCalls++
+          return { ok: true }
+        }
+      })
+
+      // Both underground (e.g. bot at y=-36, player at y=-59, 69 blocks away horizontally) -> must NOT surface
+      await surfaceIfNeededFor(makeAgent(new Vec3(1446, -36, 1823)), new Vec3(1508, -59, 1792))
+      assert.strictEqual(surfaceCalls, 0, 'must not surface when both bot and target are underground')
+
+      // Bot mid-shaft (y=54), target deep underground (y=-59, 65 blocks away) -> must NOT surface up to 86
+      await surfaceIfNeededFor(makeAgent(new Vec3(1446, 54, 1823)), new Vec3(1496, -59, 1781))
+      assert.strictEqual(surfaceCalls, 0, 'must not surface when target is below underground')
+
+      // Bot underground (y=-58), target on surface (y=74) -> MUST surface
+      await surfaceIfNeededFor(makeAgent(new Vec3(1595, -58, 1769)), new Vec3(1663, 74, 1785))
+      assert.strictEqual(surfaceCalls, 1, 'must surface when target is high above on the surface')
+    } finally {
+      survive.underOpenSky = origUnderOpenSky
+    }
+  })
 })

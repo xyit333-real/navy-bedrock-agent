@@ -514,8 +514,12 @@ async function guardArea (agent, { username, radius = 14, signal }) {
 async function surfaceIfNeededFor (agent, targetPos, signal) {
   const bot = agent.bot
   if (!bot?.entity || !targetPos) return
+  const myY = bot.entity.position.y
+  const hasTargetY = Number.isFinite(targetPos.y)
   const distXZ = Math.hypot((targetPos.x ?? 0) - bot.entity.position.x, (targetPos.z ?? 0) - bot.entity.position.z)
-  if ((targetPos.y - bot.entity.position.y > 10 || distXZ > 48) && !survive.underOpenSky(bot)) {
+  if (hasTargetY && targetPos.y < 40 && myY < 40 && targetPos.y - myY <= 24 && distXZ <= 128) return
+  if (hasTargetY && targetPos.y < myY - 6 && distXZ <= 96) return
+  if (((hasTargetY && targetPos.y - myY > 10) || (distXZ > 48 && (!hasTargetY || targetPos.y >= 40))) && !survive.underOpenSky(bot)) {
     await runAgentSkill(agent, 'surface', {}, { signal, timeout: 120000 }).catch(() => {})
   }
 }

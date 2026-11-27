@@ -10,7 +10,7 @@ const craftMod = require('@bedboo/agent/src/skills/craft')
 const { setPreserveOrePickaxe } = require('@bedboo/agent/src/skill')
 const { sleep, clampInt, MINED_VALUABLE_ITEMS, createWalkMovements, pickFillerItem, findPlacementRef } = require('./common')
 const { containerAction } = require('./containers')
-const { findPlayer, walkToPosition } = require('./navigation')
+const { findPlayer, walkToPosition, goToPlayer } = require('./navigation')
 const { maybeAutoPlaceTorch } = require('./lighting')
 
 function yawToCardinal (yaw = 0) {
@@ -555,7 +555,7 @@ async function maintainStripMineKit (bot, { needRank = 1, preserveIronForOre = f
 /**
  * Simple straight-line 1x2 strip-mining skill at the optimal Bedrock Y-level for any ore.
  */
-async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, direction = 'forward', targetY, mineEntrance = null, supplyChest = null, depositThreshold = 16, restockFromSupply = true, mineAllOres, signal } = {}) {
+async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, direction = 'forward', targetY, mineEntrance = null, supplyChest = null, depositThreshold = 16, restockFromSupply = true, mineAllOres, onStep = null, signal } = {}) {
   const bot = agent.bot
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
 
@@ -1134,6 +1134,14 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       if (steps > 0 && steps % 8 === 0) {
         await maybeAutoPlaceTorch(agent, { signal }).catch(() => {})
       }
+
+      if (typeof onStep === 'function' && !signal?.aborted) {
+        const stopRes = await onStep({ steps, dugSteps, oresMined, pos: bot.entity.position.floored() }).catch(() => null)
+        if (stopRes?.stop) {
+          stoppedReason = stopRes.reason || 'stopped'
+          break
+        }
+      }
     }
 
     if (bot.health <= 0) {
@@ -1162,6 +1170,240 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
   }
 }
 
+const SPAWNER_BLOCK_NAMES = ['mob_spawner', 'spawner']
+
+function unwrapNbtValue (val, depth = 0) {
+  if (val === null || val === undefined || depth > 4) return val
+  if (typeof val === 'object' && 'value' in val && Object.keys(val).length <= 2) {
+    return unwrapNbtValue(val.value, depth + 1)
+  }
+  return val
+}
+
+function normalizeSpawnerMobType (raw = 'any') {
+  const clean = String(raw || 'any')
+    .trim()
+    .toLowerCase()
+    .replace(/^minecraft:/, '')
+    .replace(/[\s-]+/g, '_')
+    .replace(/[^a-z0-9_]/g, '')
+  if (!clean || clean === 'any' || clean === 'all' || clean === 'mob' || clean === 'monster' || clean === 'dungeon') {
+    return 'any'
+  }
+  if (/^skel(?:e|a)?tons?$/.test(clean)) return 'skeleton'
+  if (/^zombies?$/.test(clean)) return 'zombie'
+  if (/^cave_?spiders?$/.test(clean)) return 'cave_spider'
+  if (/^spiders?$/.test(clean)) return 'spider'
+  if (/^blazes?$/.test(clean)) return 'blaze'
+  if (/^silverfish(?:es)?$/.test(clean)) return 'silverfish'
+  if (/^magma_?cubes?$/.test(clean)) return 'magma_cube'
+  return clean.replace(/s$/, '')
+}
+
+function readSpawnerMobType (block) {
+  const beRaw = block?.blockEntity || block?.entity
+  const be = unwrapNbtValue(beRaw)
+  if (!be || typeof be !== 'object') return 'unknown'
+  const spawnData = unwrapNbtValue(be.SpawnData ?? be.spawnData)
+  const spawnEntity = unwrapNbtValue(spawnData?.entity ?? spawnData?.Entity)
+  const raw =
+    unwrapNbtValue(be.EntityIdentifier) ??
+    unwrapNbtValue(be.entityIdentifier) ??
+    unwrapNbtValue(be.EntityId) ??
+    unwrapNbtValue(spawnData?.id) ??
+    unwrapNbtValue(spawnEntity?.id) ??
+    unwrapNbtValue(be.mobType) ??
+    null
+  if (!raw || typeof raw !== 'string') return 'unknown'
+  const norm = normalizeSpawnerMobType(raw)
+  return norm === 'any' ? 'unknown' : norm
+}
+
+function scanNearbySpawners (bot, { maxDistance = 56, mobType = 'any', count = 16 } = {}) {
+  if (!bot?.entity || typeof bot.findBlocks !== 'function') {
+    return { all: [], matches: [], unknown: [] }
+  }
+  const wantMob = normalizeSpawnerMobType(mobType)
+  const ids = SPAWNER_BLOCK_NAMES
+    .map(name => bot.registry?.blocksByName?.[name]?.id)
+    .filter(id => id !== undefined && id !== null)
+  const matching = ids.length ? ids : (b) => Boolean(b && SPAWNER_BLOCK_NAMES.includes(b.name))
+  const foundPositions = bot.findBlocks({ matching, maxDistance, count }) || []
+  const origin = bot.entity.position
+  const all = []
+  for (const p of foundPositions) {
+    const blk = bot.blockAt?.(p)
+    const bx = Math.floor(p.x)
+    const by = Math.floor(p.y)
+    const bz = Math.floor(p.z)
+    const detectedMob = readSpawnerMobType(blk)
+    const distance = Math.round(Math.hypot(bx - origin.x, by - origin.y, bz - origin.z) * 10) / 10
+    all.push({
+      pos: { x: bx, y: by, z: bz },
+      mobType: detectedMob,
+      distance,
+      blockName: blk?.name || 'mob_spawner'
+    })
+  }
+  all.sort((a, b) => a.distance - b.distance)
+  const matches = all.filter(s => wantMob === 'any' || s.mobType === wantMob)
+  const unknown = wantMob === 'any' ? [] : all.filter(s => s.mobType === 'unknown')
+  return { all, matches, unknown }
+}
+
+/**
+ * Locate a monster spawner (any or specific mob type such as skeleton/zombie/spider) by scanning loaded chunks
+ * and strip mining until one is found, then recording its coordinates and reporting back to the player.
+ */
+async function findSpawner (agent, {
+  mobType = 'any',
+  maxDistance = 56,
+  maxLength = 96,
+  targetY,
+  direction = 'forward',
+  reportTo = null,
+  returnToPlayer = true,
+  mineEntrance = null,
+  supplyChest = null,
+  memory = null,
+  say = null,
+  signal
+} = {}) {
+  const bot = agent.bot
+  if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
+
+  const wantMob = normalizeSpawnerMobType(mobType)
+  const scanDist = clampInt(maxDistance, 16, 96, 56)
+  const searchLen = clampInt(maxLength, 12, 128, 96)
+  const curDim = bot.game?.dimension || 'overworld'
+  const otherSpawners = new Map()
+  const inspectedUnknown = new Set()
+
+  const recordOther = (entry) => {
+    const key = `${entry.pos.x},${entry.pos.y},${entry.pos.z}`
+    if (!otherSpawners.has(key)) {
+      otherSpawners.set(key, entry)
+      const label = entry.mobType === 'unknown' ? 'monster' : entry.mobType.replace(/_/g, ' ')
+      agent.event?.('log', { msg: `find_spawner: spotted ${label} spawner at (${entry.pos.x}, ${entry.pos.y}, ${entry.pos.z})` })
+      memory?.setNote?.(`spawner_${entry.pos.x}_${entry.pos.y}_${entry.pos.z}`, `${label} spawner at (${entry.pos.x}, ${entry.pos.y}, ${entry.pos.z}) in ${curDim}`)
+    }
+  }
+
+  const checkForSpawner = async () => {
+    const scan = scanNearbySpawners(bot, { maxDistance: scanDist, mobType: wantMob })
+    for (const s of scan.all) {
+      if (wantMob !== 'any' && s.mobType !== wantMob) {
+        recordOther(s)
+      }
+    }
+    if (scan.matches.length > 0) return scan.matches[0]
+
+    // If a spawner block was found without hydrated block-entity NBT yet, move closer once to inspect it
+    for (const unk of scan.unknown) {
+      if (signal?.aborted) break
+      const key = `${unk.pos.x},${unk.pos.y},${unk.pos.z}`
+      if (inspectedUnknown.has(key)) continue
+      inspectedUnknown.add(key)
+      if (unk.distance > 12) {
+        await walkToPosition(agent, unk.pos, { range: 8, timeout: 30000, signal, allowDigFallback: false }).catch(() => {})
+      }
+      const blk = bot.blockAt?.(new Vec3(unk.pos.x, unk.pos.y, unk.pos.z))
+      const hydrated = readSpawnerMobType(blk)
+      const updated = { ...unk, mobType: hydrated }
+      if (hydrated === wantMob) return updated
+      recordOther(updated)
+    }
+    return null
+  }
+
+  const finalizeFound = async (found, { steps = 0, oresMined = 0 } = {}) => {
+    const label = found.mobType === 'unknown' ? 'monster' : found.mobType.replace(/_/g, ' ')
+    const coords = `(${found.pos.x}, ${found.pos.y}, ${found.pos.z})`
+    agent.event?.('log', { msg: `find_spawner: located ${label} spawner at ${coords}` })
+    memory?.setNote?.(`spawner_${found.pos.x}_${found.pos.y}_${found.pos.z}`, `${label} spawner at ${coords} in ${curDim}`)
+
+    if (typeof say === 'function' && !signal?.aborted) {
+      const targetSuffix = (returnToPlayer && reportTo) ? ` Returning to ${reportTo}.` : ''
+      say(`Located a ${label} spawner at ${coords}.${targetSuffix}`)
+    }
+
+    let returnedToPlayer = false
+    if (returnToPlayer && reportTo && !signal?.aborted) {
+      const ret = await goToPlayer(agent, { username: reportTo, range: 3, signal }).catch(() => null)
+      returnedToPlayer = Boolean(ret?.reached)
+      if (returnedToPlayer && typeof say === 'function' && !signal?.aborted) {
+        say(`Reporting back, ${reportTo}: ${label} spawner is at ${coords}.`)
+      }
+    }
+
+    return {
+      ok: true,
+      found: true,
+      mobType: wantMob,
+      spawner: found,
+      otherSpawners: [...otherSpawners.values()],
+      steps,
+      oresMined,
+      reportedTo: reportTo,
+      returnedToPlayer,
+      stoppedReason: 'spawner_found'
+    }
+  }
+
+  const immediate = await checkForSpawner()
+  if (immediate) {
+    return finalizeFound(immediate, { steps: 0, oresMined: 0 })
+  }
+
+  const searchY = Number.isFinite(Number(targetY))
+    ? Math.round(Number(targetY))
+    : (bot.entity.position.y < 40
+        ? Math.round(bot.entity.position.y)
+        : (mineEntrance?.y ?? supplyChest?.y ?? -24))
+
+  let matched = null
+  const mineRes = await stripMine(agent, {
+    ore: 'any',
+    count: 256,
+    maxLength: searchLen,
+    direction,
+    targetY: searchY,
+    mineEntrance,
+    supplyChest,
+    depositThreshold: 16,
+    restockFromSupply: true,
+    signal,
+    onStep: async ({ steps }) => {
+      if (steps % 4 !== 0) return null
+      const hit = await checkForSpawner()
+      if (hit) {
+        matched = hit
+        return { stop: true, reason: 'spawner_found' }
+      }
+      return null
+    }
+  })
+
+  if (!matched && !signal?.aborted) {
+    matched = await checkForSpawner()
+  }
+  if (matched) {
+    return finalizeFound(matched, { steps: mineRes?.steps ?? 0, oresMined: mineRes?.oresMined ?? 0 })
+  }
+
+  return {
+    ok: mineRes?.ok !== false,
+    found: false,
+    mobType: wantMob,
+    spawner: null,
+    otherSpawners: [...otherSpawners.values()],
+    steps: mineRes?.steps ?? 0,
+    oresMined: mineRes?.oresMined ?? 0,
+    stoppedReason: mineRes?.stoppedReason || 'not_found',
+    ...(mineRes?.error ? { error: mineRes.error } : {})
+  }
+}
+
 module.exports = {
   yawToCardinal,
   directionVector,
@@ -1173,5 +1415,10 @@ module.exports = {
   resolveOreStripSpec,
   bestPickaxeTierRank,
   maintainStripMineKit,
-  stripMine
+  stripMine,
+  SPAWNER_BLOCK_NAMES,
+  normalizeSpawnerMobType,
+  readSpawnerMobType,
+  scanNearbySpawners,
+  findSpawner
 }

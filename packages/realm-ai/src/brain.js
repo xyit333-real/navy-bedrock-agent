@@ -1106,6 +1106,11 @@ class RealmBrain {
               this.saySafe(`Affirmative. Strip mining ${call.args?.ore || 'ores'}.`)
               saidSomething = true
               saidSinceLastAction = true
+            } else if (call.name === 'find_spawner') {
+              const mobLabel = call.args?.mobType && call.args.mobType !== 'any' ? `${String(call.args.mobType).replace(/_/g, ' ')} ` : ''
+              this.saySafe(`Affirmative. Searching for a ${mobLabel}spawner.`)
+              saidSomething = true
+              saidSinceLastAction = true
             } else if (call.name === 'terraform_area') {
               this.saySafe(`Affirmative. Starting ${call.args?.mode || 'excavation'} operation.`)
               saidSomething = true
@@ -1156,7 +1161,7 @@ class RealmBrain {
         if (!hadNonSayTool && saidSomething) {
           if (step === 0) {
             const saidText = reply.calls.filter(c => c.name === 'say').map(c => c.args?.message || '').join(' ')
-            const promisesAction = /\b(?:heading|en route|on my way|going to|coming to|following|guarding|starting|mining|gathering|chopping|farming|sorting|unloading|depositing|fetching|restocking|withdrawing|registering|saving|recording|acknowledged|halting|stopping|pausing|standing by|holding)\b/i.test(saidText)
+            const promisesAction = /\b(?:heading|en route|on my way|going to|coming to|following|guarding|starting|mining|gathering|chopping|farming|sorting|unloading|depositing|fetching|restocking|withdrawing|registering|saving|recording|acknowledged|halting|stopping|pausing|standing by|holding|searching|scanning|locating)\b/i.test(saidText)
             const fbRaw = parseFallbackCommand(command, username, this.agent.bot)
             const fb = (fbRaw?.name === 'stop_current_task' || promisesAction) ? fbRaw : null
             if (fb && fb.name !== 'say') {

@@ -51,5 +51,9 @@ module.exports = {
   resolveOreStripSpec: mining.resolveOreStripSpec,
   maintainStripMineKit: mining.maintainStripMineKit,
   stripMine: mining.stripMine,
+  normalizeSpawnerMobType: mining.normalizeSpawnerMobType,
+  readSpawnerMobType: mining.readSpawnerMobType,
+  scanNearbySpawners: mining.scanNearbySpawners,
+  findSpawner: mining.findSpawner,
   isMatureCrop: farming.isMatureCrop
 }

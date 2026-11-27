@@ -111,6 +111,16 @@ function summarizeFallbackResult (name, res) {
     if (res?.moved !== undefined) return `Filed ${res.moved} items from dump chest.`
     if (res?.chestsScanned !== undefined) return `Scanned ${res.chestsScanned} chests.`
   }
+  if (name === 'find_spawner') {
+    if (res?.found && res.spawner?.pos) {
+      const lbl = res.spawner.mobType && res.spawner.mobType !== 'unknown' ? `${res.spawner.mobType.replace(/_/g, ' ')} ` : ''
+      return `Found ${lbl}spawner at (${res.spawner.pos.x}, ${res.spawner.pos.y}, ${res.spawner.pos.z}).`
+    }
+    const others = Array.isArray(res?.otherSpawners) && res.otherSpawners.length
+      ? ` Spotted ${res.otherSpawners.length} other spawner(s).`
+      : ''
+    return `No matching spawner found after ${res?.steps ?? 0} steps.${others}`
+  }
   return `Task complete: ${name.replace(/_/g, ' ')}.`
 }
 
@@ -123,6 +133,19 @@ function parseFallbackCommand (text, sender, bot) {
   if (/\b(?:get in|board|enter|mount|hop in|ride)\b.*\bboat\b/.test(lower)) return { name: 'use_boat', args: { action: 'board', username: sender } }
   if (/\b(?:place|put down)\b.*\bboat\b/.test(lower)) return { name: 'use_boat', args: { action: 'place_and_board', username: sender } }
   if (/\b(?:place|put)\b.*\btorch|\blight up\b|\billuminate\b/.test(lower)) return { name: 'place_torches', args: { count: 6 } }
+  const spawnerMatch = lower.match(/\b(?:find|locate|search\s+for|look\s+for|hunt\s+for|strip\s*mine\s+.*\bfind)\b[^.!?\n]*?\b(?:(skel(?:e|a)?tons?|zombies?|cave[\s_]?spiders?|spiders?|blazes?|silverfish(?:es)?|magma[\s_]?cubes?)\s+)?spawners?\b|\b(?:(skel(?:e|a)?tons?|zombies?|cave[\s_]?spiders?|spiders?|blazes?|silverfish(?:es)?|magma[\s_]?cubes?)\s+)?spawner\b.*\b(?:find|locate|search|look)\b/)
+  if (spawnerMatch) {
+    const rawMob = spawnerMatch[1] || spawnerMatch[2] || 'any'
+    const mobType = /^skel/i.test(rawMob) ? 'skeleton'
+      : /^zombie/i.test(rawMob) ? 'zombie'
+      : /^cave/i.test(rawMob) ? 'cave_spider'
+      : /^spider/i.test(rawMob) ? 'spider'
+      : /^blaze/i.test(rawMob) ? 'blaze'
+      : /^silverfish/i.test(rawMob) ? 'silverfish'
+      : /^magma/i.test(rawMob) ? 'magma_cube'
+      : 'any'
+    return { name: 'find_spawner', args: { mobType, returnToPlayer: true } }
+  }
   if (/\b(stop|halt|cancel|stay|wait|be still|hold on|pause)\b/.test(lower)) return { name: 'stop_current_task', args: {} }
   if (/\b(resume|continue|keep going|carry on)\b/.test(lower)) return { name: 'resume_autonomous', args: {} }
   if (/\b(r u there|are you there|you there|speak to me|talk to me|hello|hi|hey)\b/.test(lower)) {

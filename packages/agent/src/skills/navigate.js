@@ -228,9 +228,11 @@ async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movemen
     const survive = require('./survive')
     // (an x / z goal has no height: GoalNearXZ / GoalXZ — the surface it is; any multi-leg trip > 48m surfaces first)
     const goalY = goal.pos?.y ?? goal.y
-    const sameDeepLayer = goalY !== undefined && bot.entity.position.y < 0 && Math.abs(goalY - bot.entity.position.y) <= 10
-    const longDistance = distXZ(center, bot.entity.position) > LEG * 1.5
-    if (!sameDeepLayer && !survive.underOpenSky(bot) && (longDistance || goalY === undefined || goalY > bot.entity.position.y + 8)) {
+    const dist = distXZ(center, bot.entity.position)
+    const sameDeepLayer = goalY !== undefined && bot.entity.position.y < 40 && goalY < 40 && Math.abs(goalY - bot.entity.position.y) <= 28 && dist <= 128
+    const targetBelowUnderground = goalY !== undefined && goalY < 40 && goalY <= bot.entity.position.y - 6 && dist <= 96
+    const longDistance = dist > LEG * 1.5 && (goalY === undefined || goalY >= 40 || dist > 128)
+    if (!sameDeepLayer && !targetBelowUnderground && !survive.underOpenSky(bot) && (longDistance || goalY === undefined || goalY > bot.entity.position.y + 8)) {
       const noDig = moves?.canDig === false
       let openWayOut = false
       if (!noDig && typeof bot.pathfinder?.getPathFromTo === 'function') {

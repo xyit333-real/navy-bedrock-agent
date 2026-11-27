@@ -982,4 +982,24 @@ describe('@bedboo/realm-ai chat, config & LLM', () => {
       fs.rmSync(memPath, { force: true })
     }
   })
+
+  it('parses find_spawner directives including mob types, typos, and stay-and-mine phrasing', () => {
+    assert.deepStrictEqual(
+      parseFallbackCommand('stay down here and strip mine until you find a skeleton spawner. when you find one come back and tell me', 'lamerpy'),
+      { name: 'find_spawner', args: { mobType: 'skeleton', returnToPlayer: true } }
+    )
+    assert.deepStrictEqual(
+      parseFallbackCommand('find a skelton spawner', 'lamerpy'),
+      { name: 'find_spawner', args: { mobType: 'skeleton', returnToPlayer: true } }
+    )
+    assert.deepStrictEqual(
+      parseFallbackCommand('search for a cave spider spawner', 'lamerpy'),
+      { name: 'find_spawner', args: { mobType: 'cave_spider', returnToPlayer: true } }
+    )
+    assert.deepStrictEqual(
+      parseFallbackCommand('look for a spawner', 'lamerpy'),
+      { name: 'find_spawner', args: { mobType: 'any', returnToPlayer: true } }
+    )
+    assert.ok(TOOL_DEFINITIONS.some(t => t.name === 'find_spawner'), 'TOOL_DEFINITIONS must include find_spawner')
+  })
 })

@@ -23,7 +23,8 @@ const {
   terraformArea,
   tendAnimals,
   resolveOreStripSpec,
-  stripMine
+  stripMine,
+  findSpawner
 } = require('./skills')
 const {
   discoverStorageContainers,
@@ -74,6 +75,21 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         mineEntrance: brain.soak ? null : brain.memory?.getMineEntrance?.(),
         supplyChest: brain.soak ? null : brain.getMineSupplyChest(),
         depositThreshold: args.depositThreshold ?? 16,
+        signal
+      })
+    case 'find_spawner':
+      return findSpawner(agent, {
+        mobType: args.mobType || 'any',
+        maxDistance: args.maxDistance ?? 56,
+        maxLength: args.maxLength ?? 96,
+        direction: args.direction ?? 'forward',
+        targetY: args.targetY,
+        reportTo: sender || null,
+        returnToPlayer: args.returnToPlayer !== false,
+        mineEntrance: brain.soak ? null : brain.memory?.getMineEntrance?.(),
+        supplyChest: brain.soak ? null : brain.getMineSupplyChest(),
+        memory: brain.memory,
+        say: (msg) => brain.saySafe(msg),
         signal
       })
     case 'work_order': {

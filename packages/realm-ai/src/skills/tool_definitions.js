@@ -355,6 +355,21 @@ const TOOL_DEFINITIONS = [
     }
   },
   {
+    name: 'find_spawner',
+    description: 'Scan loaded chunks and strip mine to locate a monster spawner (any, skeleton, zombie, spider, cave_spider, blaze, silverfish), save its coordinates to memory, and report back to the player.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mobType: { type: 'string', description: 'Spawner mob type: any, skeleton, zombie, spider, cave_spider, blaze, silverfish, magma_cube (default any)' },
+        maxDistance: { type: 'integer', description: 'Loaded-chunk scan radius in blocks (default 56)' },
+        maxLength: { type: 'integer', description: 'Max strip-mine search steps if none nearby (default 96)' },
+        direction: { type: 'string', description: 'forward, north, south, east, or west' },
+        targetY: { type: 'integer', description: 'Optional Y-level override' },
+        returnToPlayer: { type: 'boolean', description: 'Return to requesting player when found (default true)' }
+      }
+    }
+  },
+  {
     name: 'work_order',
     description: 'Start, check, or cancel a persistent multi-trip resource quota with supply-chest restock & ore/gem deposits.',
     parameters: {

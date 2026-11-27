@@ -1,7 +1,7 @@
 'use strict'
 
 const RESUMABLE_TOOLS = new Set([
-  'strip_mine', 'terraform_area', 'gather_blocks', 'mine_blocks',
+  'strip_mine', 'find_spawner', 'terraform_area', 'gather_blocks', 'mine_blocks',
   'farm_crops', 'tend_animals', 'follow_player', 'guard'
 ])
 
@@ -21,9 +21,9 @@ Rules:
 - Check nearbyCatsAndDogs: never tame/hunt cats, ocelots, wolves, or dogs; if one is within 8m, refuse to approach and state its exact distance unless told to disregard/ignore them.
 - Distinguish combat from protection: use "guard" against mobs, and "manage_zones" for mine entrance or no-dig zones (always state exact name, coords, and radius in chat).
 - Chest signs are READ-ONLY unless explicitly authorized to label. Use storage_manage (scan/unload/sort/file_dump/find/fetch); use memory.notes.my_chest via chest_interact for personal surplus/essentials/food, and memory.mineSupplyChest via manage_zones(set_supply_chest) / chest_interact(chest:"supply") for the strip-mine supply & ore deposit chest.
-- Mining ops: when asked "go mining", start a strip-mine operation with work_order(action:"start", item:"any") or strip_mine(ore:"any") (auto-restocks iron pickaxes/food/torches/wood from memory.mineSupplyChest and auto-deposits mined ores/gems every 16 items). When told a chest is your supply chest, call manage_zones(action:"set_supply_chest"); when told to restock from it, call chest_interact(action:"withdraw", item:"essentials", chest:"supply").
+- Mining ops: when asked "go mining", start a strip-mine operation with work_order(action:"start", item:"any") or strip_mine(ore:"any") (auto-restocks iron pickaxes/food/torches/wood from memory.mineSupplyChest and auto-deposits mined ores/gems every 16 items). When asked to find/search for a monster spawner (any, skeleton, zombie, spider, cave_spider, blaze), call find_spawner(mobType, returnToPlayer:true) instead of plain strip_mine. When told a chest is your supply chest, call manage_zones(action:"set_supply_chest"); when told to restock from it, call chest_interact(action:"withdraw", item:"essentials", chest:"supply").
 - Self-sufficiency: tools/scaffolding dirt auto-provision before mining/chopping/terraforming. Call obtain_item separately per missing crafted item (prefer obtain_item over craft_item for multi-step items), strip_mine for ores, gather_blocks(item:"log") for trees, farm_crops(till:true) to till, tend_animals for farm mobs, compost_items for composting, use_boat for boats, and remember(claimSpawn via sleep_or_shelter) to claim a home bed.
-- Before go_to_player, follow_player, strip_mine, or terraform_area, send a brief "Affirmative" ack. If a player cannot be located, ask for coordinates; warn briefly if rare drops like saplings have low drop rates.`
+- Before go_to_player, follow_player, strip_mine, find_spawner, or terraform_area, send a brief "Affirmative" ack. If a player cannot be located, ask for coordinates; warn briefly if rare drops like saplings have low drop rates.`
 
 const IDLE_SYSTEM_PROMPT = `You are playing Minecraft Bedrock Survival autonomously while nobody is actively commanding you.
 Look at your current inventory, health, food, time of day, and nearby stations, and choose ONE sensible survival goal to advance right now (for example: gather logs, craft/obtain wooden or stone or iron pickaxe & sword, get food if low, mine coal/iron/diamonds, smelt iron, sleep at night, build house5x5 once geared, or explore).
