@@ -332,18 +332,16 @@ async function followPlayer (agent, {
       // If seated in a boat, stay seated near player or dismount when player moves far away
       if (bot.vehicle) {
         const riderDist = entity?.position ? pos.distanceTo(entity.position) : Infinity
-        if (entity?.position && riderDist <= 5) {
+        if (entity?.position && riderDist <= 8) {
           goalActive = false
           await sleep(600, signal)
           continue
         }
-        if (entity?.position && riderDist > 8) {
-          try { bot.moveVehicle?.(0, 0) } catch {}
-          try { bot.dismount?.() } catch {}
-          goalActive = false
-          await sleep(300, signal)
-          continue
-        }
+        try { bot.moveVehicle?.(0, 0) } catch {}
+        try { bot.dismount?.() } catch {}
+        goalActive = false
+        await sleep(300, signal)
+        continue
       }
 
       // Active bodyguard instinct: intercept hostiles threatening the followed player or bot
@@ -421,7 +419,7 @@ async function followPlayer (agent, {
         if ((now < foodPickupUntil || (foodPts <= 0 && hungry)) && playerDist <= 10) {
           const hasDroppedNear = Object.values(bot.entities || {}).some(e =>
             e && e !== bot.entity && e.position &&
-            (e.name === 'item' || e.type === 'object' || /item/i.test(String(e.name || e.displayName || ''))) &&
+            (e.name === 'item' || e.name === 'item_entity') &&
             e.position.distanceTo(pos) <= 6
           )
           if (hasDroppedNear) {
@@ -661,15 +659,18 @@ async function dropItems (agent, { item, items, count = 1, toPlayer, signal }) {
     return { ok: false, error: 'Specify an item or items list to drop.' }
   }
 
+  const backpack = (bot.inventory?.items?.() || []).filter(i => i && (i.slot === undefined || (i.slot >= 9 && i.slot <= 44)))
   const resolved = []
   const missing = []
   for (const spec of specs) {
-    const found = inventory.find(bot, spec.item)
-    if (!found) {
+    const queryLower = String(spec.item || '').toLowerCase()
+    const matches = backpack.filter(i => i.name.toLowerCase() === queryLower)
+    if (!matches.length) {
       missing.push(spec.item)
       continue
     }
-    const total = inventory.count(bot, found.name)
+    const found = matches[0]
+    const total = matches.reduce((s, it) => s + (it.count || 1), 0)
     const rawCount = Number(spec.count)
     const amount = !Number.isFinite(rawCount) || rawCount <= 0 ? total : Math.min(rawCount, total)
     if (amount > 0 && !resolved.some(r => r.name === found.name)) {
@@ -737,7 +738,7 @@ const CROP_SPECS = {
   beetroots: { block: 'beetroot', seed: 'beetroot_seeds' }
 }
 
-const HOE_NAMES = ['netherite_hoe', 'diamond_hoe', 'iron_hoe', 'golden_hoe', 'stone_hoe', 'wooden_hoe']
+const HOE_NAMES = ['netherite_hoe', 'diamond_hoe', 'iron_hoe', 'copper_hoe', 'stone_hoe', 'golden_hoe', 'wooden_hoe']
 const SEED_PRIORITY = ['wheat_seeds', 'carrot', 'potato', 'beetroot_seeds']
 const COMPOSTABLE_ITEMS = ['leaf_litter', 'wheat_seeds', 'beetroot_seeds', 'melon_seeds', 'pumpkin_seeds', 'poppy', 'dandelion', 'oak_sapling', 'dark_oak_sapling', 'birch_sapling', 'spruce_sapling', 'wheat', 'carrot', 'potato', 'apple', 'bread', 'sugar_cane', 'kelp']
 
@@ -795,6 +796,7 @@ async function farmCrops (agent, { crop = 'any', count = 16, radius = 32, replan
   let replanted = 0
   let planted = 0
   let tilled = 0
+  let harvestSincePickup = 0
 
   if (mode === 'both' || mode === 'harvest') {
     while (!signal?.aborted && harvested < count) {
@@ -827,6 +829,7 @@ async function farmCrops (agent, { crop = 'any', count = 16, radius = 32, replan
         const cropName = block.name
         await bot.dig(block, true)
         harvested++
+        harvestSincePickup++
         await sleep(300, signal)
 
         if (replant) {
@@ -839,9 +842,16 @@ async function farmCrops (agent, { crop = 'any', count = 16, radius = 32, replan
             await bot.placeBlock(below, new Vec3(0, 1, 0)).then(() => { replanted++ }).catch(() => {})
           }
         }
+        if (harvestSincePickup >= 3) {
+          harvestSincePickup = 0
+          await dig.pickupNear(bot, pos.offset(0.5, 0.5, 0.5), { signal, radius: 4, wait: 120, timeout: 1500 }).catch(() => {})
+        }
       } catch {
         skipped.add(k)
       }
+    }
+    if (harvestSincePickup > 0 && !signal?.aborted && bot.entity?.position) {
+      await dig.pickupNear(bot, bot.entity.position.clone(), { signal, radius: 5, wait: 150, timeout: 1500 }).catch(() => {})
     }
   }
 
@@ -856,6 +866,8 @@ async function farmCrops (agent, { crop = 'any', count = 16, radius = 32, replan
       const tillTarget = Math.min(count, 12)
       const tillSkipped = new Set()
       while (!signal?.aborted && tilled < tillTarget) {
+        const activeHoe = findHoe(bot)
+        if (!activeHoe) break
         if (agent.safety?.busy) {
           await agent.safety.idle(signal).catch(() => {})
           continue
@@ -863,6 +875,7 @@ async function farmCrops (agent, { crop = 'any', count = 16, radius = 32, replan
         const candidates = bot.findBlocks({
           matching: (b) => {
             if (!soilIds.includes(b.type)) return false
+            if (world.isProtected(bot, b.position)) return false
             const k = `${b.position.x},${b.position.y},${b.position.z}`
             if (tillSkipped.has(k)) return false
             const above = bot.blockAt(b.position.offset(0, 1, 0))
@@ -895,11 +908,13 @@ async function farmCrops (agent, { crop = 'any', count = 16, radius = 32, replan
           })
           const soil = bot.blockAt(pos)
           const above = bot.blockAt(pos.offset(0, 1, 0))
-          if (!soil || !soilIds.includes(soil.type) || above?.name !== 'air') {
+          if (!soil || !soilIds.includes(soil.type) || world.isProtected(bot, pos) || above?.name !== 'air') {
             tillSkipped.add(k)
             continue
           }
-          await bot.equip(hoe, 'hand')
+          const freshHoe = findHoe(bot)
+          if (!freshHoe) break
+          await bot.equip(freshHoe, 'hand')
           await bot.activateBlock(soil, new Vec3(0, 1, 0))
           await sleep(200, signal)
           const after = bot.blockAt(pos)
@@ -1033,6 +1048,10 @@ async function compostItems (agent, { item = 'leaf_litter', count = 16, radius =
 
 const CONTAINER_BLOCKS = [
   'chest', 'trapped_chest', 'barrel', 'ender_chest', 'shulker_box', 'undyed_shulker_box',
+  'white_shulker_box', 'orange_shulker_box', 'magenta_shulker_box', 'light_blue_shulker_box',
+  'yellow_shulker_box', 'lime_shulker_box', 'pink_shulker_box', 'gray_shulker_box',
+  'light_gray_shulker_box', 'cyan_shulker_box', 'purple_shulker_box', 'blue_shulker_box',
+  'brown_shulker_box', 'green_shulker_box', 'red_shulker_box', 'black_shulker_box',
   'copper_chest', 'exposed_copper_chest', 'weathered_copper_chest', 'oxidized_copper_chest',
   'waxed_copper_chest', 'waxed_exposed_copper_chest', 'waxed_weathered_copper_chest', 'waxed_oxidized_copper_chest'
 ]
@@ -1107,7 +1126,7 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
           const stName = st.name
           if (take <= 0) continue
           try {
-            await win.withdraw(st.type, st.metadata ?? null, take)
+            await win.withdraw(st.type, st.metadata ?? null, take, st.nbt)
             withdrewFood[stName] = (withdrewFood[stName] || 0) + take
             remainingFood -= take
             tookReady += take
@@ -1120,7 +1139,7 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
           const stName = st.name
           if (take <= 0) continue
           try {
-            await win.withdraw(st.type, st.metadata ?? null, take)
+            await win.withdraw(st.type, st.metadata ?? null, take, st.nbt)
             withdrewFood[stName] = (withdrewFood[stName] || 0) + take
             remainingFood -= take
             tookRaw += take
@@ -1133,7 +1152,7 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
             const stName = st.name
             if (take <= 0) continue
             try {
-              await win.withdraw(st.type, st.metadata ?? null, take)
+              await win.withdraw(st.type, st.metadata ?? null, take, st.nbt)
               withdrewFood[stName] = (withdrewFood[stName] || 0) + take
               break
             } catch {}
@@ -1158,16 +1177,33 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
           return idx === -1 ? 99 : idx
         }
         const carriedCounts = inventory.counts(bot)
+        const slots = bot.inventory?.slots || []
+        const wornArmor = [5, 6, 7, 8].map(idx => slots[idx]).filter(Boolean)
+        const offhandItem = slots[45] || null
         const desiredList = []
         for (const suffix of ['pickaxe', 'sword', 'axe', 'shovel', 'hoe', 'helmet', 'chestplate', 'leggings', 'boots']) {
-          const alreadyHas = Object.entries(carriedCounts).some(([k, v]) => v > 0 && k.endsWith(`_${suffix}`))
-          if (alreadyHas) continue
+          let bestCarriedRank = Infinity
+          for (const [k, v] of Object.entries(carriedCounts)) {
+            if (v > 0 && k.endsWith(`_${suffix}`)) {
+              bestCarriedRank = Math.min(bestCarriedRank, tierRank(k))
+            }
+          }
+          for (const w of wornArmor) {
+            if (w?.name?.endsWith(`_${suffix}`)) {
+              bestCarriedRank = Math.min(bestCarriedRank, tierRank(w.name))
+            }
+          }
+          if (offhandItem?.name?.endsWith(`_${suffix}`)) {
+            bestCarriedRank = Math.min(bestCarriedRank, tierRank(offhandItem.name))
+          }
           const bestInChest = contents
             .filter(it => it?.name?.endsWith(`_${suffix}`))
             .sort((a, b) => tierRank(a.name) - tierRank(b.name))[0]
-          if (bestInChest) desiredList.push({ stack: bestInChest, want: 1 })
+          if (bestInChest && tierRank(bestInChest.name) < bestCarriedRank) {
+            desiredList.push({ stack: bestInChest, want: 1 })
+          }
         }
-        if (!(carriedCounts.shield > 0)) {
+        if (!(carriedCounts.shield > 0) && offhandItem?.name !== 'shield') {
           const sh = contents.find(it => it?.name === 'shield')
           if (sh) desiredList.push({ stack: sh, want: 1 })
         }
@@ -1198,7 +1234,7 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
           if (take <= 0) continue
           const stackName = stack.name
           try {
-            await win.withdraw(stack.type, stack.metadata ?? null, take)
+            await win.withdraw(stack.type, stack.metadata ?? null, take, stack.nbt)
             withdrew[stackName] = (withdrew[stackName] || 0) + take
           } catch {}
         }
@@ -1230,7 +1266,7 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
         if (bot.inventory.emptySlotCount() === 0) break
         const take = Math.min(stack.count, remainingBudget)
         try {
-          await win.withdraw(stack.type, stack.metadata ?? null, take)
+          await win.withdraw(stack.type, stack.metadata ?? null, take, stack.nbt)
           withdrew[stack.name] = (withdrew[stack.name] || 0) + take
           remainingBudget -= take
         } catch (err) {
@@ -1273,13 +1309,19 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
           const idx = m ? tierOrder.indexOf(m[1]) : -1
           return idx === -1 ? 99 : idx
         }
-        // Keep the single best carried item in each gear slot; deposit extras & lower-tier spares
+        const slots = bot.inventory?.slots || []
+        const wornArmor = [5, 6, 7, 8].map(idx => slots[idx]).filter(Boolean)
+        const offhandItem = slots[45] || null
+        // Keep the single best carried item in each gear slot (unless equal/better is already worn); deposit extras & lower-tier spares
         const keepBestGear = new Set()
         for (const suffix of ['pickaxe', 'sword', 'axe', 'shovel', 'hoe', 'helmet', 'chestplate', 'leggings', 'boots']) {
+          const bestWornRank = wornArmor
+            .filter(w => w?.name?.endsWith(`_${suffix}`))
+            .reduce((m, w) => Math.min(m, gearRank(w.name)), Infinity)
           const best = allCarried
             .filter(it => it.name.endsWith(`_${suffix}`))
             .sort((a, b) => gearRank(a.name) - gearRank(b.name))[0]
-          if (best) keepBestGear.add(best)
+          if (best && gearRank(best.name) < bestWornRank) keepBestGear.add(best)
         }
         const keepBudget = {
           log: 8,
@@ -1288,11 +1330,11 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
           coal: 8,
           crafting_table: 1,
           furnace: 1,
-          shield: 1,
+          shield: offhandItem?.name === 'shield' ? 0 : 1,
           bow: 1,
           bed: 1
         }
-        const alwaysKeepRe = /(?:^arrow$|^torch$|^soul_torch$|^cooked_|^bread$|^apple$|^baked_potato$|^golden_carrot$)/
+        const alwaysKeepRe = /(?:^arrow$|^torch$|^soul_torch$|^copper_torch$|^cooked_|^bread$|^apple$|^baked_potato$|^golden_carrot$)/
         const isGear = (n) => /_(?:pickaxe|sword|axe|shovel|hoe|helmet|chestplate|leggings|boots)$/.test(n)
         for (const st of allCarried) {
           const n = st.name
@@ -1334,7 +1376,7 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
         if (put <= 0) continue
         const stackName = stack.name
         try {
-          await win.deposit(stack.type, stack.metadata ?? null, put)
+          await win.deposit(stack.type, stack.metadata ?? null, put, stack.nbt)
           deposited[stackName] = (deposited[stackName] || 0) + put
           remainingBudget -= put
         } catch {
@@ -1404,8 +1446,10 @@ async function boatAction (agent, { action = 'board', username, x, y, z, signal 
     return { ok: !bot.vehicle, status: bot.vehicle ? 'dismount_pending' : 'dismounted' }
   }
 
+  let placedBoat = null
+  let placedAt = null
   if (act === 'place' || act === 'place_and_board') {
-    const boatItem = (bot.inventory?.items?.() || []).find(i => /_boat$|_raft$/i.test(i.name || ''))
+    const boatItem = (bot.inventory?.items?.() || []).find(i => /_boat$|_raft$|^boat$/i.test(i.name || ''))
     if (!boatItem) return { ok: false, error: 'No boat item in inventory. Craft one first (e.g. oak_boat).' }
 
     let refBlock = null
@@ -1434,13 +1478,14 @@ async function boatAction (agent, { action = 'board', username, x, y, z, signal 
     }
     if (!refBlock) return { ok: false, error: 'Could not find clear water or flat ground nearby to place a boat.' }
 
+    placedAt = refBlock.position
     if (refBlock.position.distanceTo(bot.entity.position) > 4) {
       await walkToPosition(agent, refBlock.position, { range: 2.5, goal: 'near', timeout: 15000, signal, allowDigFallback: false }).catch(() => {})
     }
     await bot.equip?.(boatItem, 'hand').catch(() => {})
     const up = new Vec3(0, 1, 0)
     if (typeof bot.placeEntity === 'function') {
-      await bot.placeEntity(refBlock, up)
+      placedBoat = await bot.placeEntity(refBlock, up)
     } else if (typeof bot.activateBlock === 'function') {
       await bot.activateBlock(refBlock, up)
     }
@@ -1450,8 +1495,10 @@ async function boatAction (agent, { action = 'board', username, x, y, z, signal 
 
   if (act === 'board' || act === 'mount' || act === 'place_and_board') {
     if (bot.vehicle) return { ok: true, status: 'already_in_boat', vehicle: bot.vehicle.name || 'boat' }
-    const nearPos = username ? findPlayer(bot, username)?.entity?.position : null
-    const boat = findNearestBoat(bot, { maxDistance: 24, nearPos })
+    const nearPos = placedAt || (username ? findPlayer(bot, username)?.entity?.position : null)
+    const boat = (placedBoat && isBoatEntity(placedBoat))
+      ? placedBoat
+      : findNearestBoat(bot, { maxDistance: 24, nearPos })
     if (!boat) return { ok: false, error: 'No boat found within 24 blocks.' }
 
     if (boat.position.distanceTo(bot.entity.position) > 3.2) {
@@ -1490,6 +1537,9 @@ async function boatAction (agent, { action = 'board', username, x, y, z, signal 
 
     const deadline = Date.now() + 60000
     let lastDist = Infinity
+    let bestDist = Infinity
+    let lastProgressAt = Date.now()
+    let stuck = false
     try {
       while (!signal?.aborted && bot.vehicle && Date.now() < deadline) {
         const target = resolveTarget()
@@ -1497,6 +1547,13 @@ async function boatAction (agent, { action = 'board', username, x, y, z, signal 
         const pos = bot.vehicle.position || bot.entity.position
         lastDist = Math.hypot(target.x - pos.x, target.z - pos.z)
         if (lastDist <= 4) break
+        if (lastDist < bestDist - 0.35) {
+          bestDist = lastDist
+          lastProgressAt = Date.now()
+        } else if (Date.now() - lastProgressAt >= 5000) {
+          stuck = true
+          break
+        }
         const desiredYaw = Math.atan2(-(target.x - pos.x), -(target.z - pos.z))
         const currentYaw = bot.vehicle.yaw ?? bot.entity.yaw ?? 0
         const diff = wrapAngleRad(desiredYaw - currentYaw)
@@ -1508,14 +1565,14 @@ async function boatAction (agent, { action = 'board', username, x, y, z, signal 
     } finally {
       try { bot.moveVehicle?.(0, 0) } catch {}
     }
-    return { ok: true, status: 'rowed', arrived: lastDist <= 4 }
+    return { ok: true, status: 'rowed', arrived: lastDist <= 4, ...(stuck ? { stuck: true } : {}) }
   }
 
   return { ok: false, error: `Unsupported boat action "${action}". Use board, dismount, place, place_and_board, or row.` }
 }
 
 const LIGHT_SOURCE_BLOCKS = [
-  'torch', 'soul_torch', 'redstone_torch', 'lantern', 'soul_lantern', 'glowstone',
+  'torch', 'soul_torch', 'copper_torch', 'redstone_torch', 'lantern', 'soul_lantern', 'copper_lantern', 'glowstone',
   'sea_lantern', 'shroomlight', 'jack_o_lantern', 'lit_pumpkin', 'campfire', 'soul_campfire',
   'lava', 'flowing_lava', 'lit_furnace', 'lit_smoker', 'lit_blast_furnace', 'end_rod',
   'beacon', 'ochre_froglight', 'verdant_froglight', 'pearlescent_froglight', 'copper_bulb', 'magma'
@@ -1590,7 +1647,7 @@ function isVeryDark (bot, { lightRadius = 8, includeNightSurface = false } = {})
 
 function isTorchSupportBlock (bot, block) {
   if (!block || !world.isSolid(block) || world.isLiquid(block)) return false
-  if (/(?:slab|stairs|fence|wall|door|gate|glass|leaves|chest|barrel|bed|carpet|torch|lantern|farmland|rail|button|pressure_plate|snow|ice|water|lava|cactus|scaffolding|composter|anvil|enchanting_table|crafting_table|furnace|smoker|blast_furnace|hopper|dispenser|dropper|spawner)$/.test(block.name)) {
+  if (/(?:slab|stairs|fence|wall|door|gate|glass|leaves|chest|barrel|bed|carpet|torch|lantern|farmland|grass_path|dirt_path|copper_grate|rail|button|pressure_plate|snow|ice|water|lava|cactus|scaffolding|composter|anvil|enchanting_table|crafting_table|furnace|smoker|blast_furnace|hopper|dispenser|dropper|spawner)$/.test(block.name)) {
     return false
   }
   try {
@@ -1633,7 +1690,7 @@ async function maybeAutoPlaceTorch (agent, { signal, lightRadius = 8, includeNig
   if (!force && now - st.lastPlacedAt < 2500) return { ok: false, placed: false, reason: 'cooldown' }
   if (!force && st.lastPos && st.lastPos.distanceTo(feet) < 6) return { ok: false, placed: false, reason: 'too_close' }
 
-  const torchItem = inventory.find(bot, 'torch') || inventory.find(bot, 'soul_torch')
+  const torchItem = inventory.find(bot, 'torch') || inventory.find(bot, 'soul_torch') || inventory.find(bot, 'copper_torch')
   if (!torchItem) return { ok: false, placed: false, reason: 'no_torches' }
 
   if (!isVeryDark(bot, { lightRadius, includeNightSurface })) {
@@ -1667,7 +1724,7 @@ async function placeTorches (agent, { count = 6, spacing = 7, radius = 18, signa
   const sp = clampInt(spacing, 4, 12, 7)
   const rad = clampInt(radius, 4, 24, 18)
 
-  const getTorch = () => inventory.find(bot, 'torch') || inventory.find(bot, 'soul_torch')
+  const getTorch = () => inventory.find(bot, 'torch') || inventory.find(bot, 'soul_torch') || inventory.find(bot, 'copper_torch')
   if (!getTorch()) {
     return { ok: false, error: 'No torches in inventory. Craft torches first with obtain_item.' }
   }
@@ -1729,7 +1786,7 @@ async function placeTorches (agent, { count = 6, spacing = 7, radius = 18, signa
     } catch {}
   }
 
-  const remainingTorches = inventory.count(bot, 'torch') + inventory.count(bot, 'soul_torch')
+  const remainingTorches = inventory.count(bot, 'torch') + inventory.count(bot, 'soul_torch') + inventory.count(bot, 'copper_torch')
   return {
     ok: placed > 0,
     placed,
@@ -1770,11 +1827,14 @@ function countDiggableAhead (bot, origin, dir, w, h, canDigFn, depth = 3) {
   return count
 }
 
+const TOOL_TIER_ORDER = ['netherite', 'diamond', 'iron', 'copper', 'stone', 'golden', 'wooden']
+const SCAFFOLD_BLOCKS = [
+  'dirt', 'cobblestone', 'cobbled_deepslate', 'coarse_dirt', 'stone',
+  'tuff', 'netherrack', 'andesite', 'diorite', 'granite', 'sandstone', 'mud'
+]
+
 function pickFillerItem (bot, preferred) {
-  const order = [
-    preferred, 'dirt', 'cobblestone', 'cobbled_deepslate', 'stone',
-    'netherrack', 'andesite', 'diorite', 'granite', 'sandstone'
-  ].filter(Boolean)
+  const order = [preferred, ...SCAFFOLD_BLOCKS].filter(Boolean)
   for (const name of order) {
     const found = inventory.find(bot, name)
     if (found) return found
@@ -1799,12 +1859,6 @@ function findPlacementRef (bot, pos) {
   }
   return null
 }
-
-const TOOL_TIER_ORDER = ['netherite', 'diamond', 'iron', 'copper', 'stone', 'golden', 'wooden']
-const SCAFFOLD_BLOCKS = [
-  'dirt', 'cobblestone', 'cobbled_deepslate', 'coarse_dirt',
-  'netherrack', 'andesite', 'diorite', 'granite', 'sandstone', 'mud'
-]
 
 function hasToolOfKind (bot, kind) {
   return (bot?.inventory?.items?.() || []).some(it => it && it.count > 0 && String(it.name || '').endsWith(`_${kind}`))
@@ -1837,15 +1891,17 @@ async function ensureTaskSupplies (agent, { needTools = [], needScaffold = 0, me
 
   const { findInStorage, fetchFromStorage } = require('./storage')
   const pos = bot.entity.position
+  const dimension = bot.game?.dimension || 'overworld'
   const obtainedTools = []
   const initialScaffold = countScaffoldBlocks(bot)
+  let checkedHomeChest = false
 
   // A. Self-provision missing tools (storage room -> home chest -> autonomous craft)
   for (const kind of needTools) {
     if (signal?.aborted || hasToolOfKind(bot, kind)) continue
 
     if (memory) {
-      const lookup = findInStorage(memory, { item: `_${kind}` })
+      const lookup = findInStorage(memory, { item: `_${kind}`, dimension })
       const nearbyLocs = (lookup.locations || []).filter(loc =>
         loc?.at && Number.isFinite(loc.at.x) && Number.isFinite(loc.at.z) &&
         Math.hypot(loc.at.x - pos.x, loc.at.z - pos.z) <= 32
@@ -1859,7 +1915,7 @@ async function ensureTaskSupplies (agent, { needTools = [], needScaffold = 0, me
       candidates.sort((a, b) => toolTierRank(a) - toolTierRank(b))
       const bestTool = candidates[0]
       if (bestTool) {
-        await fetchFromStorage(agent, { memory, item: bestTool, count: 1, radius: 16, signal }).catch(() => null)
+        await fetchFromStorage(agent, { memory, item: bestTool, count: 1, radius: 16, maxDistance: 36, rescanOnMiss: false, signal }).catch(() => null)
         if (hasToolOfKind(bot, kind)) {
           obtainedTools.push(bestTool)
           continue
@@ -1868,11 +1924,13 @@ async function ensureTaskSupplies (agent, { needTools = [], needScaffold = 0, me
     }
 
     if (
+      !checkedHomeChest &&
       homeChest &&
       Number.isFinite(homeChest.x) &&
       Number.isFinite(homeChest.z) &&
       Math.hypot(homeChest.x - pos.x, homeChest.z - pos.z) <= 28
     ) {
+      checkedHomeChest = true
       await containerAction(agent, {
         action: 'withdraw',
         item: 'essentials',
@@ -1909,13 +1967,13 @@ async function ensureTaskSupplies (agent, { needTools = [], needScaffold = 0, me
     if (have < needScaffold && memory) {
       for (const candidate of ['dirt', 'cobblestone']) {
         if (signal?.aborted || have >= needScaffold) break
-        const lookup = findInStorage(memory, { item: candidate })
+        const lookup = findInStorage(memory, { item: candidate, dimension })
         const hasNearby = (lookup.locations || []).some(loc =>
           loc?.at && Number.isFinite(loc.at.x) && Number.isFinite(loc.at.z) &&
           Math.hypot(loc.at.x - pos.x, loc.at.z - pos.z) <= 32
         )
         if (!hasNearby) continue
-        await fetchFromStorage(agent, { memory, item: candidate, count: needScaffold - have, radius: 16, signal }).catch(() => null)
+        await fetchFromStorage(agent, { memory, item: candidate, count: needScaffold - have, radius: 16, maxDistance: 36, rescanOnMiss: false, signal }).catch(() => null)
         have = countScaffoldBlocks(bot)
       }
     }
@@ -2080,7 +2138,11 @@ async function terraformArea (agent, { mode = 'flatten', width, length, height, 
             if (!canTerraformDig(target)) break
             const blk = bot.blockAt(target)
             if (!blk) break
-            await moveNearCell(target, 4.2)
+            const reached = await moveNearCell(target, 4.2)
+            if (!reached) {
+              skippedUnreachable++
+              break
+            }
             try {
               if (await dig.digBlock(bot, blk, signal)) {
                 dug++
@@ -2096,14 +2158,17 @@ async function terraformArea (agent, { mode = 'flatten', width, length, height, 
         }
       }
 
-      const floorPos = centerFeet.offset(0, -1, 0)
-      const floorBlk = bot.blockAt(floorPos)
-      if (!floorBlk || (world.isPassable(floorBlk) && !world.isLiquid(floorBlk))) {
-        const filler = pickFillerItem(bot, block)
-        const pr = filler ? findPlacementRef(bot, floorPos) : null
-        if (filler && pr) {
-          await bot.equip(filler, 'hand').catch(() => {})
-          await bot.placeBlock(pr.ref, pr.face).then(() => { placed++; ops++ }).catch(() => {})
+      for (let lat = latMin; lat <= latMax; lat++) {
+        if (signal?.aborted || ops >= maxOps || Date.now() >= deadline) break
+        const floorPos = centerFeet.plus(right.scaled(lat)).offset(0, -1, 0)
+        const floorBlk = bot.blockAt(floorPos)
+        if (!floorBlk || (world.isPassable(floorBlk) && !world.isLiquid(floorBlk))) {
+          const filler = pickFillerItem(bot, block)
+          const pr = filler ? findPlacementRef(bot, floorPos) : null
+          if (filler && pr) {
+            await bot.equip(filler, 'hand').catch(() => {})
+            await bot.placeBlock(pr.ref, pr.face).then(() => { placed++; ops++ }).catch(() => {})
+          }
         }
       }
 
@@ -2149,6 +2214,7 @@ async function terraformArea (agent, { mode = 'flatten', width, length, height, 
     }
 
     let totalConsecutiveUnreachable = 0
+    const placedPillars = new Map()
     for (const yPos of yOrder) {
       if (signal?.aborted || Date.now() >= deadline || ops >= maxOps || totalConsecutiveUnreachable >= 12) break
       const layer = []
@@ -2176,7 +2242,20 @@ async function terraformArea (agent, { mode = 'flatten', width, length, height, 
           !world.isProtected(bot, p) &&
           !dig.nearStructure(bot) &&
           Boolean(pickFillerItem(bot, block))
+        const beforeFeet = allowPillar ? bot.entity.position.floored() : null
         const reached = await moveNearCell(p, 4.2, { allowPillar })
+        if (allowPillar && beforeFeet) {
+          const afterFeet = bot.entity.position.floored()
+          if (afterFeet.y > beforeFeet.y) {
+            for (let py = beforeFeet.y; py < afterFeet.y; py++) {
+              const pp = new Vec3(afterFeet.x, py, afterFeet.z)
+              const pb = bot.blockAt(pp)
+              if (pb && !world.isPassable(pb) && canTerraformDig(pp, { countSkips: false })) {
+                placedPillars.set(`${pp.x},${pp.y},${pp.z}`, pp)
+              }
+            }
+          }
+        }
         if (!reached) {
           skippedUnreachable++
           layerUnreachable++
@@ -2184,56 +2263,85 @@ async function terraformArea (agent, { mode = 'flatten', width, length, height, 
           if (layerUnreachable >= 6 || totalConsecutiveUnreachable >= 12) break
           continue
         }
-        try {
-          const fresh = bot.blockAt(p)
-          if (fresh && !world.isPassable(fresh) && await dig.digBlock(bot, fresh, signal)) {
-            dug++
-            ops++
-            layerUnreachable = 0
-            totalConsecutiveUnreachable = 0
+        for (let settle = 0; settle < 6 && !signal?.aborted; settle++) {
+          try {
+            const fresh = bot.blockAt(p)
+            if (!fresh || world.isPassable(fresh)) break
+            if (!canTerraformDig(p, { countSkips: false })) break
+            const aboveBefore = bot.blockAt(p.offset(0, 1, 0))
+            const mightRefill = world.isFalling(fresh) || world.isFalling(aboveBefore)
+            if (await dig.digBlock(bot, fresh, signal)) {
+              dug++
+              ops++
+              layerUnreachable = 0
+              totalConsecutiveUnreachable = 0
+              if (!mightRefill) break
+              await sleep(140, signal)
+            } else {
+              break
+            }
+          } catch {
+            break
           }
-        } catch {}
+        }
+      }
+    }
+
+    if (placedPillars.size > 0 && !signal?.aborted) {
+      const cleanupList = [...placedPillars.values()].sort((a, b) => b.y - a.y)
+      for (const pp of cleanupList) {
+        if (signal?.aborted || Date.now() >= deadline) break
+        if (!canTerraformDig(pp, { countSkips: false })) continue
+        const fresh = bot.blockAt(pp)
+        if (!fresh || world.isPassable(fresh)) continue
+        await moveNearCell(pp, 4.2).catch(() => false)
+        await dig.digBlock(bot, fresh, signal).then((ok) => { if (ok) { dug++; ops++ } }).catch(() => {})
       }
     }
   }
 
   if (act === 'flatten' || act === 'level' || act === 'fill') {
     const fillY = act === 'fill' ? baseY : baseY - 1
-    for (let px = minX; px <= maxX && !signal?.aborted && Date.now() < deadline && ops < maxOps; px++) {
-      for (let pz = minZ; pz <= maxZ && !signal?.aborted && Date.now() < deadline && ops < maxOps; pz++) {
-        const p = new Vec3(px, fillY, pz)
-        if (world.isProtected(bot, p)) continue
-        const cur = bot.blockAt(p)
-        if (!cur || !world.isPassable(cur) || world.isLiquid(cur)) continue
-        const filler = pickFillerItem(bot, block)
-        if (!filler) {
-          outOfFiller = true
-          break
+    for (let pass = 0; pass < 2 && !signal?.aborted && Date.now() < deadline && ops < maxOps && !outOfFiller; pass++) {
+      let passPlaced = 0
+      for (let px = minX; px <= maxX && !signal?.aborted && Date.now() < deadline && ops < maxOps; px++) {
+        for (let pz = minZ; pz <= maxZ && !signal?.aborted && Date.now() < deadline && ops < maxOps; pz++) {
+          const p = new Vec3(px, fillY, pz)
+          if (world.isProtected(bot, p)) continue
+          const cur = bot.blockAt(p)
+          if (!cur || !world.isPassable(cur) || world.isLiquid(cur)) continue
+          const filler = pickFillerItem(bot, block)
+          if (!filler) {
+            outOfFiller = true
+            break
+          }
+          const pr = findPlacementRef(bot, p)
+          if (!pr) continue
+          if (bot.entity.position.floored().equals(p)) {
+            await navigate.goto(bot, new goals.GoalNear(p.x + 1, p.y + 1, p.z, 1), {
+              signal,
+              movements: walkMoves,
+              timeout: 6000,
+              attempts: 1,
+              legs: false,
+              escape: false
+            }).catch(() => {})
+          }
+          if (!(await moveNearCell(p, 3.5))) {
+            skippedUnreachable++
+            continue
+          }
+          try {
+            await bot.equip(filler, 'hand')
+            await bot.placeBlock(pr.ref, pr.face)
+            placed++
+            passPlaced++
+            ops++
+          } catch {}
         }
-        const pr = findPlacementRef(bot, p)
-        if (!pr) continue
-        if (bot.entity.position.floored().equals(p)) {
-          await navigate.goto(bot, new goals.GoalNear(p.x + 1, p.y + 1, p.z, 1), {
-            signal,
-            movements: walkMoves,
-            timeout: 6000,
-            attempts: 1,
-            legs: false,
-            escape: false
-          }).catch(() => {})
-        }
-        if (!(await moveNearCell(p, 3.5))) {
-          skippedUnreachable++
-          continue
-        }
-        try {
-          await bot.equip(filler, 'hand')
-          await bot.placeBlock(pr.ref, pr.face)
-          placed++
-          ops++
-        } catch {}
+        if (outOfFiller) break
       }
-      if (outOfFiller) break
+      if (passPlaced === 0) break
     }
   }
 
@@ -2489,7 +2597,8 @@ async function tidyInventory (agent, { minFree = 6, signal } = {}) {
     }
     const keepList = [
       'oak_sapling', 'birch_sapling', 'spruce_sapling', 'jungle_sapling',
-      'acacia_sapling', 'dark_oak_sapling', 'cherry_sapling', 'mangrove_sapling', 'pale_oak_sapling'
+      'acacia_sapling', 'dark_oak_sapling', 'cherry_sapling', 'mangrove_sapling',
+      'pale_oak_sapling', 'poplar_sapling'
     ]
     if (inventory.count(bot, 'iron_pickaxe') === 1 && !inventory.count(bot, 'diamond_pickaxe') && !inventory.count(bot, 'netherite_pickaxe')) {
       keepList.push('stone_pickaxe', 'copper_pickaxe')
@@ -2683,16 +2792,16 @@ async function maintainStripMineKit (bot, { needRank = 1, preserveIronForOre = f
   const totalPlanks = Object.entries(counts)
     .filter(([k]) => /_planks$/.test(k))
     .reduce((s, [, v]) => s + v, 0)
-  const anyLogName = Object.keys(counts).find((k) => counts[k] > 0 && /_log$/.test(k) && !/^stripped_/.test(k)) || null
+  const anyLogName = Object.keys(counts).find((k) => counts[k] > 0 && /_(?:log|stem)$/.test(k) && !/^stripped_/.test(k)) || null
 
   const ensureSticks = async (minSticks = 2) => {
     const cur = inventory.counts(bot)
     if ((cur.stick || 0) >= minSticks) return true
     const curPlanks = Object.entries(cur).filter(([k]) => /_planks$/.test(k)).reduce((s, [, v]) => s + v, 0)
     if (curPlanks < 2) {
-      const logKey = Object.keys(cur).find((k) => cur[k] > 0 && /_log$/.test(k) && !/^stripped_/.test(k))
+      const logKey = Object.keys(cur).find((k) => cur[k] > 0 && /_(?:log|stem)$/.test(k) && !/^stripped_/.test(k))
       if (!logKey) return false
-      const plankName = logKey.replace(/_log$/, '_planks')
+      const plankName = logKey.replace(/_(?:log|stem)$/, '_planks')
       await craftMod.craftItem(bot, plankName, 4, { signal }).catch(() => {})
     }
     await craftMod.craftItem(bot, 'stick', 4, { signal }).catch(() => {})
@@ -2704,9 +2813,9 @@ async function maintainStripMineKit (bot, { needRank = 1, preserveIronForOre = f
     const cur = inventory.counts(bot)
     let curPlanks = Object.entries(cur).filter(([k]) => /_planks$/.test(k)).reduce((s, [, v]) => s + v, 0)
     if (curPlanks < 4) {
-      const logKey = Object.keys(cur).find((k) => cur[k] > 0 && /_log$/.test(k) && !/^stripped_/.test(k))
+      const logKey = Object.keys(cur).find((k) => cur[k] > 0 && /_(?:log|stem)$/.test(k) && !/^stripped_/.test(k))
       if (!logKey) return false
-      await craftMod.craftItem(bot, logKey.replace(/_log$/, '_planks'), 4, { signal }).catch(() => {})
+      await craftMod.craftItem(bot, logKey.replace(/_(?:log|stem)$/, '_planks'), 4, { signal }).catch(() => {})
       curPlanks = Object.entries(inventory.counts(bot)).filter(([k]) => /_planks$/.test(k)).reduce((s, [, v]) => s + v, 0)
     }
     if (curPlanks < 4) return false
@@ -2715,7 +2824,7 @@ async function maintainStripMineKit (bot, { needRank = 1, preserveIronForOre = f
   }
 
   // 1. Restock torches in 2x2 inventory grid whenever running out
-  const curTorches = (counts.torch || 0) + (counts.soul_torch || 0)
+  const curTorches = (counts.torch || 0) + (counts.soul_torch || 0) + (counts.copper_torch || 0)
   const curCoal = (counts.coal || 0) + (counts.charcoal || 0)
   if (curTorches <= 2 && curCoal >= 1 && ((counts.stick || 0) >= 1 || totalPlanks >= 2 || anyLogName)) {
     if (await ensureSticks(Math.min(4, curCoal))) {
@@ -2731,7 +2840,11 @@ async function maintainStripMineKit (bot, { needRank = 1, preserveIronForOre = f
   const hasWorkhorseStone = (latest.stone_pickaxe || 0) + (latest.copper_pickaxe || 0) > 0
   const stoneMat = (latest.cobblestone || 0) + (latest.cobbled_deepslate || 0) + (latest.blackstone || 0)
 
-  if (curRank < needRank && needRank >= 3 && (latest.iron_ingot || 0) >= 3) {
+  if (curRank < needRank && needRank >= 4 && (latest.diamond || 0) >= 3) {
+    if ((await ensureSticks(2)) && (await ensureTableAvailable())) {
+      await craftMod.craftItem(bot, 'diamond_pickaxe', 1, { signal }).catch(() => {})
+    }
+  } else if (curRank < needRank && needRank >= 3 && (latest.iron_ingot || 0) >= 3) {
     if ((await ensureSticks(2)) && (await ensureTableAvailable())) {
       await craftMod.craftItem(bot, 'iron_pickaxe', 1, { signal }).catch(() => {})
     }
@@ -2824,6 +2937,20 @@ async function stripMine (agent, { ore = 'iron', count = 8, maxLength = 48, dire
         error: `Pickaxe broke during descent to Y=${goalY} and no replacement materials remained.`
       }
     }
+    if (bot.entity.position.y > spec.maxY) {
+      return {
+        ok: false,
+        ore: spec.key,
+        item: spec.item,
+        targetY: goalY,
+        gained: gainedNow(),
+        steps: 0,
+        oresMined: 0,
+        turns: 0,
+        stoppedReason: 'descent_blocked',
+        error: `Could not descend into ${spec.key} Y-range (${spec.minY}..${spec.maxY}); stopped at Y=${Math.round(bot.entity.position.y)}.`
+      }
+    }
   }
 
   const oreBlockSet = new Set(spec.blocks)
@@ -2891,18 +3018,21 @@ async function stripMine (agent, { ore = 'iron', count = 8, maxLength = 48, dire
   let steps = 0
   let oresMined = 0
   let turns = 0
+  let consecutiveStepFails = 0
   let stoppedReason = 'completed'
   const deadline = Date.now() + 240000
 
   const mineAdjacentVein = async (centerFeet) => {
     const queue = []
     const seen = new Set()
+    const underFeet = centerFeet.offset(0, -1, 0)
     const enqueueNeighbors = (origin) => {
       for (const off of [
         new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1),
         new Vec3(0, 1, 0), new Vec3(0, -1, 0)
       ]) {
         const p = origin.plus(off)
+        if (p.equals(underFeet)) continue
         const k = `${p.x},${p.y},${p.z}`
         if (seen.has(k)) continue
         seen.add(k)
@@ -3029,7 +3159,20 @@ async function stripMine (agent, { ore = 'iron', count = 8, maxLength = 48, dire
       if (signal?.aborted || err?.code === 'ABORTED') throw err
       return false
     })
-    if (stepped) steps++
+    if (stepped) {
+      steps++
+      consecutiveStepFails = 0
+    } else {
+      consecutiveStepFails++
+      if (consecutiveStepFails >= 4) {
+        stoppedReason = 'blocked'
+        break
+      }
+      if (consecutiveStepFails === 2) {
+        dirIdx = (dirIdx + 1) % 4
+        turns++
+      }
+    }
 
     await mineAdjacentVein(bot.entity.position.floored())
 

@@ -137,8 +137,16 @@ async function smeltItem (bot, { item, count = 1, input, fuel, signal, keepFurna
   if (!sources.length) throw new SkillError(`${item} is not a furnace product`, { code: 'NO_PLAN' })
   const source = input ? sources.find((s) => s.input === input) : sources.slice().sort((a, b) => inventory.count(bot, b.input) - inventory.count(bot, a.input))[0]
   if (!source || inventory.count(bot, source.input) === 0) throw new SkillError(`nothing to smelt into ${item} (needs ${sources.map((s) => s.input).join(' / ')})`, { code: 'MISSING' })
-  const n = Math.min(Math.ceil(count / source.count), inventory.count(bot, source.input))
-  const fuelName = chooseFuel(bot, { fuel, input: source.input, inputCount: n })
+  let n = Math.min(Math.ceil(count / source.count), inventory.count(bot, source.input))
+  let fuelName = chooseFuel(bot, { fuel, input: source.input, inputCount: n })
+  if ((!fuelName && data.FUEL_CANDIDATES.includes(source.input)) || fuelName === source.input) {
+    const have = inventory.count(bot, source.input)
+    const per = data.itemsPerFuel(source.input)
+    if (have >= 2 && have - n <= 0) {
+      fuelName = source.input
+      n = Math.min(n, Math.max(1, Math.floor((have * per) / (per + 1))))
+    }
+  }
   if (!fuelName || inventory.count(bot, fuelName) === 0) throw new SkillError(`no fuel to smelt ${source.input}`, { code: 'MISSING' })
   const perFuel = data.itemsPerFuel(fuelName)
   const reg = bot.registry
@@ -161,7 +169,10 @@ async function smeltItem (bot, { item, count = 1, input, fuel, signal, keepFurna
         if (furnace.inputItem() && furnace.inputItem().name !== source.input) await retry(bot, () => furnace.inputItem() ? furnace.takeInput() : null, signal)
         if (furnace.fuelItem() && furnace.fuelItem().name !== fuelName) await retry(bot, () => furnace.fuelItem() ? furnace.takeFuel() : null, signal)
         const want = () => Math.min(Math.max(0, share - (furnace.inputItem()?.count ?? 0)), inventory.count(bot, source.input))
-        if (want() > 0) await retry(bot, () => want() > 0 ? furnace.putInput(reg.itemsByName[source.input].id, null, want()) : null, signal)
+        if (want() > 0) {
+          await retry(bot, () => want() > 0 ? furnace.putInput(reg.itemsByName[source.input].id, null, want()) : null, signal)
+          list[i].loaded = true
+        }
         const inside = furnace.inputItem()?.count ?? 0
         const fuelNeed = () => Math.max(0, Math.ceil(inside / perFuel) - (furnace.fuelItem()?.count ?? 0))
         // the inputs are in the furnace already: what is left of the fuel item is all fuel (also when fuel = input)
@@ -211,13 +222,18 @@ async function smeltItem (bot, { item, count = 1, input, fuel, signal, keepFurna
         if (furnace.outputItem()) await furnace.takeOutput().catch(() => {})
         if (furnace.inputItem()) await furnace.takeInput().catch(() => {})
         if (f.placed && furnace.fuelItem()) await furnace.takeFuel().catch(() => {})
+        f.emptied = !furnace.inputItem()
       }, signal).catch((err) => { if (isAbort(err)) throw err })
     }
   } finally {
     try { if (bot.currentWindow) bot.closeWindow(bot.currentWindow) } catch {}
-    // an aborted / timed-out smelt leaves the furnaces: the next task must not fight over the controls
+    // an aborted / timed-out smelt leaves loaded furnaces intact: the next task must not fight over the controls
     if (!keepFurnace && !signal?.aborted) {
-      for (const f of placed) await stations.pickUp(bot, f.block, { signal }).catch(() => {})
+      for (const f of placed) {
+        if (!f.loaded || f.emptied === true) {
+          await stations.pickUp(bot, f.block, { signal }).catch(() => {})
+        }
+      }
     }
   }
   const smelted = inventory.count(bot, item) - start

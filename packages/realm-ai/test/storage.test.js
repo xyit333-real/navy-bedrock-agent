@@ -16,10 +16,13 @@ const {
 } = require('../src/item_catalog')
 const {
   discoverStorageContainers,
+  createShuttleBag,
+  scanStorageRoom,
   sortStorageRoom,
   fileDumpChest,
   findInStorage,
-  fetchFromStorage
+  fetchFromStorage,
+  labelStorageSigns
 } = require('../src/storage')
 
 const ITEM_IDS = {
@@ -714,6 +717,152 @@ describe('@bedboo/realm-ai Hybrid Quartermaster storage', () => {
     } finally {
       navigate.movements = origMovements
       navigate.goto = origGoto
+      fs.rmSync(memPath, { force: true })
+    }
+  })
+
+  it('classifies Bedrock 1.26.60 items, avoids dump false positives, handles English plurals cleanly, and enforces wall-sign facing', () => {
+    assert.strictEqual(classifyItem('poplar_planks'), 'wood')
+    assert.strictEqual(classifyItem('poplar_sapling'), 'wood')
+    assert.strictEqual(classifyItem('dirt_with_roots'), 'stone')
+    assert.strictEqual(classifyItem('stonecutter_block'), 'tools')
+    assert.strictEqual(classifyItem('iron_nautilus_armor'), 'tools')
+    assert.strictEqual(classifyItem('bundle'), 'tools')
+    assert.strictEqual(classifyItem('copper_torch'), 'decor')
+    assert.strictEqual(classifyItem('copper_golem_statue'), 'decor')
+    assert.strictEqual(classifyItem('pitcher_pod'), 'food')
+
+    assert.strictEqual(parseSignLabel('Deposit')?.role, 'dump')
+    assert.strictEqual(parseSignLabel('Input')?.role, 'dump')
+    assert.notStrictEqual(parseSignLabel('Ore Deposit')?.role, 'dump')
+    assert.notStrictEqual(parseSignLabel('Smelter Input')?.role, 'dump')
+
+    assert.ok(parseSignLabel('Torches').itemTokens.includes('torch'))
+    assert.ok(parseSignLabel('Potatoes').itemTokens.includes('potato'))
+    assert.ok(parseSignLabel('Sweet Berries').itemTokens.includes('sweet_berry'))
+    const leavesSign = parseSignLabel('Oak Leaves')
+    assert.ok(leavesSign.itemTokens.includes('oak_leaves'))
+    assert.ok(!leavesSign.itemTokens.includes('oak_leave'))
+
+    // Whitespace front text falls back to back text; facing_direction=5 attaches wall_sign at 1,64,0 to chest at 0,64,0 (NOT 2,64,0)
+    const { bot } = makeRoomHarness({
+      blocks: {
+        '0,64,0': { name: 'chest' },
+        '2,64,0': { name: 'chest' },
+        '1,64,0': {
+          name: 'oak_wall_sign',
+          getSignText: () => ['   ', 'Stone'],
+          getProperties: () => ({ facing_direction: 5 })
+        }
+      },
+      chestContents: {},
+      botInventory: []
+    })
+    const containers = discoverStorageContainers(bot, { radius: 6 })
+    const c0 = containers.find(c => c.id === '0,64,0')
+    const c2 = containers.find(c => c.id === '2,64,0')
+    assert.strictEqual(c0?.sign?.parsed?.category, 'stone')
+    assert.strictEqual(c2?.sign?.parsed, null)
+  })
+
+  it('preserves multi-room and cross-dimension storage indexes, isolates shuttle NBT, eliminates Tier 7/9 ping-pong, and hydrates signs before labeling', async () => {
+    const navigate = require('@bedboo/agent/src/skills/navigate')
+    const origMovements = navigate.movements
+    navigate.movements = () => ({})
+    const memPath = path.join(os.tmpdir(), `realm-ai-p3-storage-${Date.now()}.json`)
+    try {
+      // 1. Shuttle NBT isolation: enchanted books with distinct NBT never merge
+      const shuttle = createShuttleBag()
+      shuttle.add({ type: 403, name: 'enchanted_book', metadata: 0, nbt: { ench: [{ id: 34 }] } }, 1)
+      shuttle.add({ type: 403, name: 'enchanted_book', metadata: 0, nbt: { ench: [{ id: 70 }] } }, 1)
+      assert.strictEqual(shuttle.entries().length, 2)
+
+      // 2. Non-wiping multi-room & multi-dimension scan + rescanOnMiss: false + maxDistance
+      const mem = new MemoryStore(memPath)
+      const roomAContents = {
+        '1,64,0': { capacity: 27, stacks: [{ type: ITEM_IDS.diamond, name: 'diamond', metadata: 0, count: 4 }] }
+      }
+      const harnessA = makeRoomHarness({
+        blocks: { '1,64,0': { name: 'chest' }, '1,65,0': { name: 'oak_wall_sign', signText: 'Ores' } },
+        chestContents: roomAContents,
+        botInventory: []
+      })
+      harnessA.bot.game = { dimension: 'overworld' }
+      await scanStorageRoom(harnessA.agent, { memory: mem, radius: 6 })
+
+      const roomBContents = {
+        '100,64,100': { capacity: 27, stacks: [{ type: ITEM_IDS.raw_iron, name: 'raw_iron', metadata: 0, count: 12 }] }
+      }
+      const harnessB = makeRoomHarness({
+        blocks: { '100,64,100': { name: 'chest' } },
+        chestContents: roomBContents,
+        botInventory: []
+      })
+      harnessB.bot.entity.position = new Vec3(99.5, 64, 100.5)
+      harnessB.bot.game = { dimension: 'overworld' }
+      await scanStorageRoom(harnessB.agent, { memory: mem, radius: 6 })
+
+      const netherContents = {
+        '1,64,0': { capacity: 27, stacks: [{ type: ITEM_IDS.oak_log, name: 'oak_log', metadata: 0, count: 8 }] }
+      }
+      const harnessNether = makeRoomHarness({
+        blocks: { '2,64,0': { name: 'chest' } },
+        chestContents: { '2,64,0': netherContents['1,64,0'] },
+        botInventory: []
+      })
+      harnessNether.bot.game = { dimension: 'the_nether' }
+      await scanStorageRoom(harnessNether.agent, { memory: mem, radius: 6 })
+
+      assert.strictEqual(findInStorage(mem, { item: 'diamond', dimension: 'overworld' }).totalCount, 4)
+      assert.strictEqual(findInStorage(mem, { item: 'raw_iron', dimension: 'overworld' }).totalCount, 12)
+      assert.strictEqual(findInStorage(mem, { item: 'oak_log', dimension: 'overworld' }).ok, false)
+      assert.strictEqual(findInStorage(mem, { item: 'oak_log', dimension: 'the_nether' }).totalCount, 8)
+
+      let findCallsOnMiss = 0
+      harnessB.bot.findBlocks = () => { findCallsOnMiss++; return [] }
+      const skippedRescan = await fetchFromStorage(harnessB.agent, { memory: mem, item: 'emerald', rescanOnMiss: false })
+      assert.strictEqual(skippedRescan.ok, false)
+      assert.strictEqual(findCallsOnMiss, 0)
+
+      const farFiltered = await fetchFromStorage(harnessB.agent, { memory: mem, item: 'diamond', maxDistance: 10, rescanOnMiss: false })
+      assert.strictEqual(farFiltered.ok, false)
+
+      // 3. No Tier 9 ping-pong into wrong empty signed chest + ghost-item reconciliation + labelStorageSigns hydration
+      const sortContents = {
+        '1,64,0': { capacity: 27, stacks: [] }, // empty signed Ores chest
+        '-1,64,0': {
+          capacity: 27,
+          stacks: [
+            { type: ITEM_IDS.oak_log, name: 'oak_log', metadata: 0, count: 8 },
+            { type: ITEM_IDS.cobblestone, name: 'cobblestone', metadata: 0, count: 16 }
+          ]
+        },
+        '0,64,1': { capacity: 27, stacks: [{ type: ITEM_IDS.dirt, name: 'dirt', metadata: 0, count: 4 }] }
+      }
+      const sortHarness = makeRoomHarness({
+        blocks: {
+          '1,64,0': { name: 'chest' },
+          '1,65,0': { name: 'oak_wall_sign', signText: 'Ores' },
+          '-1,64,0': { name: 'chest' },
+          '-1,65,0': { name: 'oak_wall_sign', signText: 'Wood' },
+          '0,64,1': { name: 'chest' },
+          '0,65,1': { name: 'oak_wall_sign', signText: '' }
+        },
+        chestContents: sortContents,
+        botInventory: [{ name: 'iron_pickaxe', count: 1 }]
+      })
+      const sortMem = new MemoryStore(`${memPath}.sort`)
+      const labelRes = await labelStorageSigns(sortHarness.agent, { memory: sortMem, radius: 6 })
+      assert.strictEqual(labelRes.signsLabeled, 1)
+      assert.strictEqual(sortHarness.updateSignCalls[0].text, 'Stone & Earth')
+
+      const sortRes = await sortStorageRoom(sortHarness.agent, { memory: sortMem, radius: 6 })
+      assert.strictEqual(sortRes.ok, true)
+      assert.strictEqual(sortContents['1,64,0'].stacks.length, 0, 'empty signed Ores chest must not receive cobblestone')
+      assert.ok(sortContents['0,64,1'].stacks.some(s => s.name === 'cobblestone' && s.count === 16))
+      fs.rmSync(`${memPath}.sort`, { force: true })
+    } finally {
+      navigate.movements = origMovements
       fs.rmSync(memPath, { force: true })
     }
   })

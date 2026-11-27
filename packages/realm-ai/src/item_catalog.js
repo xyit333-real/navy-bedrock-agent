@@ -82,13 +82,17 @@ const DUMP_ALIASES = [
   'dump', 'inbox', 'drop off', 'dropoff', 'sort me',
   'to sort', 'input', 'incoming', 'deposit', 'unsorted dump'
 ]
+const DUMP_EXACT_ONLY_ALIASES = new Set(['input', 'deposit'])
+const DUMP_SUBSTRING_REGEXES = DUMP_ALIASES
+  .filter(a => !DUMP_EXACT_ONLY_ALIASES.has(a))
+  .map(a => new RegExp(`\\b${a.replace(/\s+/g, '\\s+')}\\b`, 'i'))
 
 const EARTH_DIRT_EXACT = new Set([
-  'dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium',
+  'dirt', 'coarse_dirt', 'rooted_dirt', 'dirt_with_roots', 'podzol', 'mycelium',
   'grass_block', 'grass_path', 'dirt_path', 'farmland', 'mud',
   'packed_mud', 'muddy_mangrove_roots', 'sand', 'red_sand', 'gravel',
   'suspicious_sand', 'suspicious_gravel', 'clay', 'clay_ball',
-  'moss_block', 'moss_carpet', 'snow', 'snow_block'
+  'moss_block', 'moss_carpet', 'snow', 'snow_layer', 'snow_block'
 ])
 
 const SPECIAL_SIGN_RULES = {
@@ -127,8 +131,8 @@ const TOOLS_EXACT = new Set([
   'recovery_compass', 'clock', 'bucket', 'water_bucket', 'lava_bucket',
   'powder_snow_bucket', 'saddle', 'lead', 'name_tag', 'totem_of_undying',
   'firework_rocket', 'wind_charge', 'goat_horn', 'furnace', 'blast_furnace',
-  'smoker', 'stonecutter', 'smithing_table', 'crafting_table', 'loom',
-  'cartography_table', 'fletching_table'
+  'smoker', 'stonecutter', 'stonecutter_block', 'smithing_table', 'crafting_table', 'loom',
+  'cartography_table', 'fletching_table', 'bundle'
 ])
 
 const POTIONS_EXACT = new Set([
@@ -172,7 +176,7 @@ const FOOD_EXACT = new Set([
   'bone_meal', 'brown_mushroom', 'red_mushroom', 'cactus', 'vine', 'lily_pad',
   'seagrass', 'sea_pickle', 'leaf_litter', 'short_grass', 'tall_grass', 'fern',
   'dead_bush', 'azalea', 'flowering_azalea', 'glow_lichen', 'hanging_roots',
-  'composter'
+  'composter', 'pitcher_pod'
 ])
 
 const MOBS_EXACT = new Set([
@@ -196,13 +200,14 @@ const NETHER_END_EXACT = new Set([
 const WOOD_EXACT = new Set([
   'stick', 'bamboo', 'ladder', 'bowl', 'chest', 'trapped_chest', 'barrel',
   'bookshelf', 'chiseled_bookshelf', 'lectern', 'jukebox', 'note_block',
-  'beehive', 'scaffolding', 'fence', 'fence_gate', 'wooden_door', 'trapdoor'
+  'beehive', 'scaffolding', 'fence', 'fence_gate', 'wooden_door', 'trapdoor', 'boat'
 ])
 
 const DECOR_EXACT = new Set([
   'bed', 'banner', 'candle', 'decorated_pot', 'flower_pot', 'painting', 'frame',
-  'glow_frame', 'armor_stand', 'torch', 'lantern', 'campfire', 'sea_lantern',
-  'jack_o_lantern', 'chain', 'iron_bars', 'bell', 'dandelion', 'poppy',
+  'glow_frame', 'armor_stand', 'torch', 'copper_torch', 'lantern', 'copper_lantern',
+  'campfire', 'sea_lantern', 'jack_o_lantern', 'chain', 'copper_chain',
+  'iron_bars', 'copper_bars', 'copper_golem_statue', 'bell', 'dandelion', 'poppy',
   'blue_orchid', 'allium', 'azure_bluet', 'oxeye_daisy', 'cornflower',
   'lily_of_the_valley', 'wither_rose', 'torchflower', 'pitcher_plant',
   'sunflower', 'lilac', 'rose_bush', 'peony', 'pink_petals', 'wildflowers'
@@ -210,11 +215,12 @@ const DECOR_EXACT = new Set([
 
 const STONE_EXACT = new Set([
   'stone', 'cobblestone', 'mossy_cobblestone', 'smooth_stone', 'deepslate',
-  'cobbled_deepslate', 'granite', 'diorite', 'andesite', 'tuff', 'calcite',
-  'dripstone_block', 'pointed_dripstone', 'dirt', 'coarse_dirt', 'rooted_dirt',
+  'cobbled_deepslate', 'deepslate_tiles', 'granite', 'diorite', 'andesite', 'tuff', 'calcite',
+  'dripstone_block', 'pointed_dripstone', 'dirt', 'coarse_dirt', 'rooted_dirt', 'dirt_with_roots',
   'grass_block', 'podzol', 'mycelium', 'mud', 'packed_mud', 'clay', 'clay_ball',
-  'brick', 'sand', 'red_sand', 'gravel', 'sandstone', 'red_sandstone', 'glass',
-  'glass_pane', 'ice', 'packed_ice', 'blue_ice', 'snow', 'snow_block',
+  'hardened_clay', 'brick', 'brick_block', 'stonebrick', 'quartz_block', 'prismarine',
+  'sand', 'red_sand', 'gravel', 'sandstone', 'red_sandstone', 'glass',
+  'glass_pane', 'ice', 'packed_ice', 'blue_ice', 'snow', 'snow_layer', 'snow_block',
   'moss_block', 'moss_carpet'
 ])
 
@@ -226,7 +232,7 @@ function classifyItem (itemName, customOverrides = {}) {
   if (!name) return 'misc'
   if (customOverrides && CATEGORIES[customOverrides[name]]) return customOverrides[name]
 
-  if (TOOLS_EXACT.has(name) || /_(pickaxe|axe|shovel|hoe|sword|spear|helmet|chestplate|leggings|boots|horse_armor|bundle|harness)$/.test(name)) {
+  if (TOOLS_EXACT.has(name) || /_(pickaxe|axe|shovel|hoe|sword|spear|helmet|chestplate|leggings|boots|horse_armor|nautilus_armor|bundle|harness)$/.test(name)) {
     return 'tools'
   }
   if (POTIONS_EXACT.has(name) || /_smithing_template$/.test(name)) {
@@ -247,7 +253,7 @@ function classifyItem (itemName, customOverrides = {}) {
   if (NETHER_END_EXACT.has(name) || /^(?:crimson|warped|purpur|sculk)_/.test(name) || /shulker_box$/.test(name) || /blackstone/.test(name) || /basalt/.test(name)) {
     return 'nether_end'
   }
-  if (WOOD_EXACT.has(name) || /_(log|wood|planks|stem|hyphae|sapling|leaves|boat|raft|sign|hanging_sign)$/.test(name) || /^(?:oak|spruce|birch|jungle|acacia|dark_oak|mangrove|cherry|pale_oak|bamboo|wooden)_/.test(name)) {
+  if (WOOD_EXACT.has(name) || /_(log|wood|planks|stem|hyphae|sapling|leaves|boat|raft|sign|hanging_sign)$/.test(name) || /^(?:oak|spruce|birch|jungle|acacia|dark_oak|mangrove|cherry|pale_oak|poplar|bamboo|wooden)_/.test(name)) {
     return 'wood'
   }
   if (DECOR_EXACT.has(name) || /_(dye|wool|carpet|bed|banner|candle|pottery_sherd|coral|coral_block|coral_fan|tulip)$/.test(name) || /froglight$/.test(name) || /^music_disc_/.test(name) || /^disc_fragment_/.test(name) || /banner_pattern/.test(name) || /stained_glass/.test(name)) {
@@ -274,10 +280,8 @@ function parseSignLabel (rawText) {
   if (!clean) return null
   const stripped = clean.replace(/\s+chests?$/i, '').trim() || clean
 
-  for (const alias of DUMP_ALIASES) {
-    if (clean === alias || stripped === alias || new RegExp(`\\b${alias.replace(/\s+/g, '\\s+')}\\b`, 'i').test(stripped)) {
-      return { role: 'dump', label: displayText }
-    }
+  if (DUMP_EXACT_ONLY_ALIASES.has(clean) || DUMP_EXACT_ONLY_ALIASES.has(stripped) || DUMP_SUBSTRING_REGEXES.some(re => re.test(stripped))) {
+    return { role: 'dump', label: displayText }
   }
 
   for (const grp of Object.values(BROAD_GROUPS)) {
@@ -322,7 +326,11 @@ function parseSignLabel (rawText) {
   // Item-specific sign (e.g. "Cobblestone", "Oak Logs", "Iron Ingots")
   const base = stripped.replace(/\s+/g, '_')
   const tokenSet = new Set([base])
-  if (base.endsWith('s') && base.length > 3 && !base.endsWith('ss')) {
+  if (base.endsWith('ies') && base.length > 4) {
+    tokenSet.add(`${base.slice(0, -3)}y`)
+  } else if (/(?:ch|sh|x|s|o)es$/.test(base) && base.length > 4) {
+    tokenSet.add(base.slice(0, -2))
+  } else if (base.endsWith('s') && base.length > 3 && !base.endsWith('ss') && !base.endsWith('leaves')) {
     tokenSet.add(base.slice(0, -1))
   }
   const itemTokens = [...tokenSet]

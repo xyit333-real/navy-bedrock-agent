@@ -3977,4 +3977,235 @@ describe('@bedboo/realm-ai', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('hardens Phase 3 dropItems, containerAction NBT/upgrades/armor, boat follow dead-zone, ensureTaskSupplies, and stripMine guards', async () => {
+    const { Vec3 } = require('vec3')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const combatMod = require('@bedboo/agent/src/skills/combat')
+    const digMod = require('@bedboo/agent/src/dig')
+    const {
+      containerAction,
+      followPlayer,
+      ensureTaskSupplies,
+      stripMine
+    } = require('../src/skills')
+
+    // 1. dropItems skips worn armor (slot 6) & offhand (slot 45) even if returned by items()
+    const tossed = []
+    const dropBot = {
+      entity: { position: new Vec3(0, 64, 0) },
+      inventory: {
+        items: () => [
+          { type: 307, name: 'iron_chestplate', slot: 6, count: 1 },
+          { type: 442, name: 'shield', slot: 45, count: 1 },
+          { type: 4, name: 'cobblestone', slot: 9, count: 12 }
+        ]
+      },
+      toss: async (type, _meta, count) => { tossed.push({ type, count }) }
+    }
+    assert.strictEqual((await dropItems({ bot: dropBot }, { item: 'iron_chestplate' })).ok, false)
+    assert.strictEqual((await dropItems({ bot: dropBot }, { item: 'shield' })).ok, false)
+    const cobbleDrop = await dropItems({ bot: dropBot }, { item: 'cobblestone', count: 5 })
+    assert.strictEqual(cobbleDrop.ok, true)
+    assert.deepStrictEqual(tossed, [{ type: 4, count: 5 }])
+
+    // 2. containerAction passes NBT, upgrades lower-tier gear on essentials, and deposits surplus armor if better/equal is worn
+    const origNavMoves = navigateMod.movements
+    const origNavGoto = navigateMod.goto
+    const origEquipCombat = combatMod.equipForCombat
+    navigateMod.movements = () => ({})
+    navigateMod.goto = async () => {}
+    combatMod.equipForCombat = async () => {}
+    try {
+      const nbtTag = { ench: [{ id: 32, lvl: 3 }] }
+      const withdrawnNbt = []
+      const depositedItems = []
+      let chestStacks = [
+        { type: 257, name: 'iron_pickaxe', metadata: 0, count: 1, nbt: nbtTag }
+      ]
+      let botItems = [
+        { type: 274, name: 'stone_pickaxe', metadata: 0, count: 1 },
+        { type: 306, name: 'iron_helmet', metadata: 0, count: 1 },
+        { type: 442, name: 'shield', metadata: 0, count: 1 }
+      ]
+      const slots = new Array(46).fill(null)
+      slots[5] = { type: 310, name: 'diamond_helmet', count: 1 }
+      slots[45] = { type: 442, name: 'shield', count: 1 }
+      const contBot = {
+        entity: { position: new Vec3(0, 64, 0) },
+        loadPlugin: () => {},
+        pathfinder: { setGoal: () => {}, setMovements: () => {} },
+        blockAt: (p) => ({ name: p.x === 2 ? 'chest' : 'air', position: p }),
+        inventory: {
+          items: () => botItems,
+          slots,
+          emptySlotCount: () => 20
+        },
+        openContainer: async () => ({
+          containerItems: () => chestStacks,
+          withdraw: async (type, _meta, count, nbt) => {
+            withdrawnNbt.push({ type, count, nbt })
+            chestStacks = chestStacks.filter(s => s.type !== type)
+            botItems.push({ type, name: 'iron_pickaxe', metadata: 0, count, nbt })
+          },
+          deposit: async (type, _meta, count, nbt) => {
+            const found = botItems.find(s => s.type === type)
+            depositedItems.push({ name: found?.name, count, nbt })
+            botItems = botItems.filter(s => s.type !== type)
+          },
+          close: async () => {}
+        })
+      }
+      const upRes = await containerAction({ bot: contBot }, { action: 'withdraw', item: 'essentials', x: 2, y: 64, z: 0 })
+      assert.strictEqual(upRes.withdrew.iron_pickaxe, 1)
+      assert.deepStrictEqual(withdrawnNbt[0]?.nbt, nbtTag)
+
+      const depRes = await containerAction({ bot: contBot }, { action: 'deposit', item: 'surplus', x: 2, y: 64, z: 0 })
+      assert.strictEqual(depRes.deposited.iron_helmet, 1)
+      assert.strictEqual(depRes.deposited.shield, 1)
+      assert.strictEqual(depRes.deposited.iron_pickaxe, undefined)
+
+      // 3. ensureTaskSupplies checks homeChest only once and avoids findBlocks on storage miss
+      let openCalls = 0
+      let findBlockCalls = 0
+      const supplyBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(0, 64, 0) },
+        loadPlugin: () => {},
+        pathfinder: { setGoal: () => {}, setMovements: () => {} },
+        blockAt: () => ({ name: 'chest', position: new Vec3(2, 64, 0) }),
+        findBlocks: () => { findBlockCalls++; return [] },
+        inventory: { items: () => [], slots: [], emptySlotCount: () => 30 },
+        openContainer: async () => {
+          openCalls++
+          return { containerItems: () => [], close: async () => {} }
+        }
+      }
+      const tmpMem = new MemoryStore(path.join(os.tmpdir(), `realm-ai-sup-${Date.now()}.json`))
+      await ensureTaskSupplies(
+        { bot: supplyBot },
+        { needTools: ['pickaxe', 'axe', 'shovel'], needScaffold: 4, memory: tmpMem, homeChest: { x: 2, y: 64, z: 0 } }
+      )
+      assert.strictEqual(openCalls, 1)
+      assert.strictEqual(findBlockCalls, 0)
+      fs.rmSync(tmpMem.filePath, { force: true })
+    } finally {
+      navigateMod.movements = origNavMoves
+      navigateMod.goto = origNavGoto
+      combatMod.equipForCombat = origEquipCombat
+    }
+
+    // 4. followPlayer boat: stays seated at 6m, dismounts at 10m; ignores item_frame objects
+    const origPickupNear = digMod.pickupNear
+    const origBoatMoves = navigateMod.movements
+    const origBoatEnsure = navigateMod.ensurePathfinder
+    let pickupCalls = 0
+    digMod.pickupNear = async () => { pickupCalls++ }
+    navigateMod.movements = () => ({})
+    navigateMod.ensurePathfinder = () => {}
+    try {
+      let dismountCalls = 0
+      let setGoalCalls = 0
+      const pEnt = { id: 1, type: 'player', username: 'vinifishy', position: new Vec3(6, 64, 0) }
+      const boatBot = Object.assign(new EventEmitter(), {
+        username: 'NavyBench6484',
+        health: 20,
+        food: 8,
+        vehicle: { name: 'oak_boat' },
+        entity: { position: new Vec3(0, 64, 0) },
+        entities: {
+          1: pEnt,
+          2: { id: 2, type: 'object', name: 'item_frame', position: new Vec3(1, 64, 0) }
+        },
+        players: { vinifishy: { username: 'vinifishy', entity: pEnt } },
+        inventory: { items: () => [], slots: [] },
+        registry: { blocksByName: {}, itemsByName: {} },
+        loadPlugin: () => {},
+        pathfinder: { setGoal: (g) => { if (g !== null) setGoalCalls++ }, setMovements: () => {} },
+        clearControlStates: () => {},
+        dismount: () => { dismountCalls++; boatBot.vehicle = null },
+        moveVehicle: () => {}
+      })
+      const ac1 = new AbortController()
+      setTimeout(() => ac1.abort(), 80)
+      await followPlayer({ bot: boatBot }, { username: 'vinifishy', protect: false, autoSleep: false, signal: ac1.signal })
+      assert.strictEqual(dismountCalls, 0)
+      assert.strictEqual(setGoalCalls, 0)
+
+      pEnt.position = new Vec3(10, 64, 0)
+      const ac2 = new AbortController()
+      setTimeout(() => ac2.abort(), 80)
+      await followPlayer({ bot: boatBot }, { username: 'vinifishy', protect: false, autoSleep: false, signal: ac2.signal })
+      assert.ok(dismountCalls >= 1)
+
+      // Disembarked at <=6m with item_frame nearby -> hungry pickup ignores item_frame
+      boatBot.vehicle = null
+      pEnt.position = new Vec3(3, 64, 0)
+      const ac3 = new AbortController()
+      setTimeout(() => ac3.abort(), 80)
+      await followPlayer({ bot: boatBot }, { username: 'vinifishy', protect: false, autoSleep: false, signal: ac3.signal })
+      assert.strictEqual(pickupCalls, 0)
+    } finally {
+      digMod.pickupNear = origPickupNear
+      navigateMod.movements = origBoatMoves
+      navigateMod.ensurePathfinder = origBoatEnsure
+    }
+
+    // 5. stripMine enforces descent depth check and mineAdjacentVein never digs block under feet
+    const origStair = digMod.staircaseTo
+    const origNearStr = digMod.nearStructure
+    const origDigBlock = digMod.digBlock
+    const origStepTo = navigateMod.stepTo
+    const origMakeRoom = require('@bedboo/agent/src/inventory').makeRoom
+    digMod.pickupNear = async () => {}
+    try {
+      digMod.nearStructure = () => false
+      digMod.staircaseTo = async (bot) => { bot.entity.position = new Vec3(0, 50, 0) }
+      const blockedBot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(0, 64, 0), yaw: 0 },
+        inventory: { items: () => [{ name: 'iron_pickaxe', count: 1 }], slots: [], emptySlotCount: () => 20 },
+        blockAt: () => ({ name: 'stone', boundingBox: 'block', diggable: true })
+      }
+      const blockedRes = await stripMine({ bot: blockedBot }, { ore: 'diamond', count: 4 })
+      assert.strictEqual(blockedRes.ok, false)
+      assert.strictEqual(blockedRes.stoppedReason, 'descent_blocked')
+
+      const dugCoords = []
+      digMod.digBlock = async (_bot, block) => {
+        dugCoords.push(`${block.position.x},${block.position.y},${block.position.z}`)
+        return true
+      }
+      navigateMod.stepTo = async () => true
+      require('@bedboo/agent/src/inventory').makeRoom = async () => {}
+      const veinBot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(0, -58, 0), yaw: 0 },
+        inventory: {
+          items: () => [{ name: 'iron_pickaxe', count: 1 }],
+          slots: [],
+          emptySlotCount: () => 20
+        },
+        blockAt: (p) => {
+          const f = p.floored()
+          if (f.x === 0 && f.y === -59 && f.z === 0) return { name: 'diamond_ore', position: f, boundingBox: 'block', diggable: true }
+          if (f.x === 0 && f.y === -57 && f.z === 1) return { name: 'diamond_ore', position: f, boundingBox: 'block', diggable: true }
+          if (f.x === 1 && (f.y === -58 || f.y === -57) && f.z === 0) return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+          return { name: 'stone', position: f, boundingBox: 'block', diggable: true }
+        }
+      }
+      await stripMine({ bot: veinBot }, { ore: 'diamond', count: 1, maxLength: 1, direction: 'east' })
+      assert.ok(!dugCoords.includes('0,-59,0'), 'must never dig block directly under bot feet')
+      assert.ok(dugCoords.includes('0,-57,1'), 'should still mine adjacent safe vein block')
+    } finally {
+      digMod.staircaseTo = origStair
+      digMod.nearStructure = origNearStr
+      digMod.digBlock = origDigBlock
+      digMod.pickupNear = origPickupNear
+      navigateMod.stepTo = origStepTo
+      require('@bedboo/agent/src/inventory').makeRoom = origMakeRoom
+    }
+  })
 })

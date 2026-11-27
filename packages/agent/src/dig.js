@@ -369,10 +369,11 @@ async function mineAt (bot, pos, { signal, item, pickup = true, treePillars = nu
   if (!block || world.isAir(block) || world.isLiquid(block)) return false
   if (!world.safeToDig(bot, pos)) throw new SkillError(`${block.name} at ${navigate.fmt(pos)} is next to a liquid`, { code: 'UNSAFE' })
   const name = block.name
+  const aboveFalling = world.isFalling(block) && world.isFalling(bot.blockAt(pos.offset(0, 1, 0)))
   if (!(await digBlock(bot, block, signal))) return false
-  // only a block that is gone counts as mined (the milestones verify these events)
+  // only a block that is gone counts as mined (falling gravel/sand can refill the exact cell with the same block name)
   for (let i = 0; i < 10 && bot.blockAt(pos)?.name === name; i++) await waitTicks(bot, 1, signal)
-  if (bot.blockAt(pos)?.name === name) return false
+  if (bot.blockAt(pos)?.name === name && !aboveFalling) return false
   progress(bot, 'mine', { block: name, at: { x: pos.x, y: pos.y, z: pos.z } })
   if (pickup) await pickupNear(bot, pos.offset(0.5, 0.5, 0.5), { signal, item })
   return true

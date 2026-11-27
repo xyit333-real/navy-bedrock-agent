@@ -725,4 +725,103 @@ describe('phase 2 speed and caching optimizations', () => {
     knowledge.recipesFor(rBot, 'stick')
     assert.strictEqual(recipeLookups, 1)
   })
+
+  it('smeltItem reserves fuel when fuel equals input (2 oak_log -> charcoal) and dig.mineAt handles refilled falling sand', async () => {
+    const stations = require('../src/stations')
+    const smeltSkill = require('../src/skills/smelt')
+
+    const origEnsureStation = stations.ensureStation
+    const origPickUp = stations.pickUp
+    const origGoto = navigate.goto
+    const origIdle = u
+    void origIdle
+    try {
+      const furnacePos = new Vec3(2, 64, 0)
+      const fBlock = { name: 'furnace', position: furnacePos, boundingBox: 'block' }
+      stations.ensureStation = async () => ({ block: fBlock, placed: false })
+      stations.pickUp = async () => {}
+      navigate.goto = async () => {}
+
+      const bag = [{ type: 17, name: 'oak_log', count: 2 }]
+      let inSlot = null
+      let fuelSlot = null
+      let outSlot = null
+      const reg = {
+        itemsByName: { oak_log: { id: 17 }, charcoal: { id: 263 } },
+        blocksByName: { furnace: { id: 61 } }
+      }
+      const smeltBot = Object.assign(new EventEmitter(), {
+        registry: reg,
+        entity: { position: new Vec3(0, 64, 0), eyeHeight: 1.62 },
+        currentWindow: null,
+        blockAt: (p) => (p.floored().equals(furnacePos) ? fBlock : { name: 'stone', position: p.floored(), boundingBox: 'block' }),
+        inventory: { items: () => bag, slots: [], emptySlotCount: () => 34 },
+        openFurnace: async () => {
+          if (inSlot && fuelSlot && !outSlot) {
+            inSlot = null
+            fuelSlot = null
+            outSlot = { type: 263, name: 'charcoal', count: 1 }
+          }
+          const win = {
+            fuel: 0,
+            inputItem: () => inSlot,
+            fuelItem: () => fuelSlot,
+            outputItem: () => outSlot,
+            putInput: async (_id, _meta, count) => {
+              const stack = bag.find(s => s.name === 'oak_log')
+              stack.count -= count
+              inSlot = { type: 17, name: 'oak_log', count }
+            },
+            putFuel: async (_id, _meta, count) => {
+              const stack = bag.find(s => s.name === 'oak_log')
+              stack.count -= count
+              fuelSlot = { type: 17, name: 'oak_log', count }
+            },
+            takeOutput: async () => {
+              if (outSlot) {
+                bag.push({ ...outSlot })
+                outSlot = null
+              }
+            },
+            takeInput: async () => {},
+            takeFuel: async () => {},
+            close: () => { smeltBot.currentWindow = null }
+          }
+          smeltBot.currentWindow = win
+          return win
+        }
+      })
+
+      const smeltedRes = await smeltSkill.smeltItem(smeltBot, { item: 'charcoal', count: 1 })
+      assert.strictEqual(smeltedRes.smelted.charcoal, 1)
+      assert.strictEqual(smeltedRes.fuel, 'oak_log')
+    } finally {
+      stations.ensureStation = origEnsureStation
+      stations.pickUp = origPickUp
+      navigate.goto = origGoto
+    }
+
+    // dig.mineAt should return true when falling sand immediately refills the target block
+    const sandPos = new Vec3(1, 64, 0)
+    let dugCalled = 0
+    const sandBot = Object.assign(new EventEmitter(), {
+      entity: { position: new Vec3(0, 64, 0), eyeHeight: 1.62 },
+      entities: {},
+      registry: { itemsByName: { sand: { id: 12 } } },
+      inventory: { items: () => [], slots: [], emptySlotCount: () => 35 },
+      blockAt: (p) => {
+        const f = p.floored()
+        if (f.x === 1 && (f.y === 64 || f.y === 65) && f.z === 0) {
+          return { name: 'sand', position: f, boundingBox: 'block', diggable: true }
+        }
+        return { name: f.y < 64 ? 'stone' : 'air', position: f, boundingBox: f.y < 64 ? 'block' : 'empty', diggable: true }
+      },
+      canDigBlock: () => true,
+      dig: async () => { dugCalled++ },
+      waitForTicks: async () => {}
+    })
+    const minedOk = await digMod.mineAt(sandBot, sandPos, { pickup: false })
+    assert.strictEqual(dugCalled, 1)
+    assert.strictEqual(minedOk, true)
+  })
 })

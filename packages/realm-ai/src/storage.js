@@ -85,11 +85,11 @@ function extractSignText (block) {
   if (!block) return ''
   if (typeof block.getSignText === 'function') {
     const sides = block.getSignText()
-    const text = Array.isArray(sides) ? (sides[0] || sides[1] || '') : String(sides || '')
+    const text = Array.isArray(sides) ? (String(sides[0] || '').trim() || String(sides[1] || '').trim()) : String(sides || '')
     return String(text || '').trim()
   }
   if (block.signText !== undefined) {
-    const text = Array.isArray(block.signText) ? (block.signText[0] || block.signText[1] || '') : String(block.signText || '')
+    const text = Array.isArray(block.signText) ? (String(block.signText[0] || '').trim() || String(block.signText[1] || '').trim()) : String(block.signText || '')
     return String(text || '').trim()
   }
   return ''
@@ -111,6 +111,16 @@ function readSignForPositions (bot, positions) {
       seen.add(k)
       const b = bot.blockAt(sp)
       if (!b || typeof b.name !== 'string' || !b.name.includes('sign')) continue
+      if (b.name.includes('wall_sign') && off.y === 0) {
+        const facing = b.getProperties?.()?.facing_direction
+        if (Number.isFinite(facing) && facing >= 2 && facing <= 5) {
+          const attachedToPos = (facing === 2 && off.z === -1) ||
+            (facing === 3 && off.z === 1) ||
+            (facing === 4 && off.x === -1) ||
+            (facing === 5 && off.x === 1)
+          if (!attachedToPos) continue
+        }
+      }
       const rawText = extractSignText(b)
       if (!rawText) {
         if (!blankSign) blankSign = b
@@ -133,7 +143,7 @@ function discoverStorageContainers (bot, { origin, radius = 12, maxVertical = 4 
   const rawPositions = []
   const ids = SORTABLE_CONTAINERS.map(n => bot.registry?.blocksByName?.[n]?.id).filter(Boolean)
   if (ids.length && typeof bot.findBlocks === 'function') {
-    const found = bot.findBlocks({ matching: ids, point: pos, maxDistance: radius, count: 96 })
+    const found = bot.findBlocks({ matching: ids, point: pos, maxDistance: radius, count: 192 })
     for (const p of found) rawPositions.push(toVec3(p))
   } else {
     const r = Math.min(Math.max(1, Math.floor(radius)), 16)
@@ -285,15 +295,19 @@ async function withContainer (agent, container, fn, { signal } = {}) {
     } finally {
       if (win) {
         await Promise.resolve(win.close?.()).catch(() => {})
-        await sleep(120, signal)
       }
     }
   }
   throw lastErr || new Error(`Could not open container at ${container.id}`)
 }
 
+function stableNbtKey (nbt) {
+  if (!nbt) return ''
+  try { return JSON.stringify(nbt) } catch { return '' }
+}
+
 function itemSig (stack) {
-  return `${stack.name}|${stack.metadata ?? 0}`
+  return `${stack.name}|${stack.metadata ?? 0}|${stableNbtKey(stack.nbt)}`
 }
 
 /**
@@ -304,7 +318,8 @@ function createShuttleBag () {
   return {
     add (stack, count) {
       if (!stack?.name || count <= 0) return
-      const sig = itemSig(stack)
+      const nbtKey = stableNbtKey(stack.nbt)
+      const sig = `${stack.name}|${stack.metadata ?? 0}|${nbtKey}`
       const prev = map.get(sig)
       if (prev) {
         prev.count += count
@@ -314,6 +329,7 @@ function createShuttleBag () {
           type: stack.type,
           metadata: stack.metadata ?? null,
           nbt: stack.nbt,
+          nbtKey,
           name: stack.name,
           count
         })
@@ -341,10 +357,12 @@ function createShuttleBag () {
 }
 
 function countCarriedMatching (bot, entry) {
+  const wantNbtKey = entry.nbtKey ?? stableNbtKey(entry.nbt)
   let total = 0
   for (const it of (bot.inventory?.items?.() || [])) {
     if (!it || it.name !== entry.name) continue
     if (entry.metadata !== null && entry.metadata !== undefined && (it.metadata ?? 0) !== entry.metadata) continue
+    if (stableNbtKey(it.nbt) !== wantNbtKey) continue
     total += it.count || 1
   }
   return total
@@ -377,8 +395,12 @@ async function depositShuttleMatching (win, bot, shuttle, filterFn, signal) {
   for (const entry of shuttle.entries()) {
     if (signal?.aborted) break
     if (filterFn && !filterFn(entry)) continue
-    const carried = countCarriedMatching(bot, entry)
-    const put = Math.min(entry.count, carried)
+    const beforeCarried = countCarriedMatching(bot, entry)
+    if (beforeCarried <= 0) {
+      shuttle.remove(entry.sig, entry.count)
+      continue
+    }
+    const put = Math.min(entry.count, beforeCarried)
     if (put <= 0) continue
     try {
       await win.deposit(entry.type, entry.metadata ?? null, put, entry.nbt)
@@ -386,6 +408,16 @@ async function depositShuttleMatching (win, bot, shuttle, filterFn, signal) {
       depositedItems += put
       depositedStacks++
     } catch {
+      const afterCarried = countCarriedMatching(bot, entry)
+      const actualMoved = Math.max(0, beforeCarried - afterCarried)
+      if (actualMoved > 0) {
+        shuttle.remove(entry.sig, actualMoved)
+        depositedItems += actualMoved
+        depositedStacks++
+      }
+      if (afterCarried <= 0) {
+        shuttle.remove(entry.sig, entry.count)
+      }
       // Container likely full; leave remainder in shuttle so another destination can accept it
       break
     }
@@ -657,7 +689,7 @@ function assignChestRoles (containers, { customCategories = {}, savedChests = {}
   return assignments
 }
 
-function serializeRoomChests (containers, assignments) {
+function serializeRoomChests (containers, assignments, { dimension = 'overworld' } = {}) {
   const out = {}
   let dumpChestId = null
   for (const c of containers) {
@@ -665,6 +697,7 @@ function serializeRoomChests (containers, assignments) {
     if (a.role === 'dump') dumpChestId = c.id
     out[c.id] = {
       id: c.id,
+      dimension,
       at: { ...c.primaryPos },
       positions: c.positions.map(p => ({ ...p })),
       isDouble: c.isDouble,
@@ -687,6 +720,86 @@ function serializeRoomChests (containers, assignments) {
     }
   }
   return { chests: out, dumpChestId }
+}
+
+function mergeRoomChests (savedChests = {}, scannedChests = {}, { origin, radius = 12, maxVertical = 4, dimension = 'overworld', aborted = false, scannedIds = null } = {}) {
+  const merged = {}
+  const hKeep = radius + 2
+  const vKeep = maxVertical + 2
+  for (const [id, prev] of Object.entries(savedChests || {})) {
+    if (!prev) continue
+    const prevDim = prev.dimension || 'overworld'
+    if (prevDim !== dimension) {
+      merged[id] = prev
+      continue
+    }
+    const p = prev.at
+    const distXZ = (p && origin) ? Math.hypot(p.x - origin.x, p.z - origin.z) : 0
+    const distY = (p && origin) ? Math.abs(p.y - origin.y) : 0
+    if (distXZ > hKeep || distY > vKeep) {
+      merged[id] = prev
+      continue
+    }
+    if (aborted && scannedIds && !scannedIds.has(id)) {
+      merged[id] = prev
+    }
+  }
+  for (const [id, cur] of Object.entries(scannedChests || {})) {
+    if (aborted && scannedIds && !scannedIds.has(id) && merged[id]) continue
+    merged[id] = cur
+  }
+  return merged
+}
+
+function resolveRoomCenter (st, origin, scannedCount, radius, dimension) {
+  const oldCenter = st?.roomCenter
+  if (oldCenter && Number.isFinite(oldCenter.x) && Number.isFinite(oldCenter.z)) {
+    const oldDim = oldCenter.dimension || 'overworld'
+    const distFromOld = oldDim === dimension
+      ? Math.hypot(origin.x - oldCenter.x, origin.z - oldCenter.z)
+      : Infinity
+    if (distFromOld > radius + 8) {
+      const oldChestsCount = Object.values(st?.chests || {}).filter(c => {
+        if (!c?.at || (c.dimension || 'overworld') !== oldDim) return false
+        return Math.hypot(c.at.x - oldCenter.x, c.at.z - oldCenter.z) <= (st.radius || radius) + 4
+      }).length
+      if (oldChestsCount > scannedCount) {
+        return oldCenter
+      }
+    }
+  }
+  return { x: origin.x, y: origin.y, z: origin.z, dimension }
+}
+
+function orderDestIdsNearest (destIds, containersById, startPos) {
+  if (!Array.isArray(destIds) || destIds.length <= 1 || !startPos) return destIds || []
+  const remaining = [...destIds]
+  const ordered = []
+  let curX = startPos.x
+  let curY = startPos.y
+  let curZ = startPos.z
+  while (remaining.length) {
+    let bestIdx = 0
+    let bestDist = Infinity
+    for (let i = 0; i < remaining.length; i++) {
+      const c = containersById.get(remaining[i])
+      if (!c?.primaryPos) continue
+      const d = Math.hypot(c.primaryPos.x - curX, c.primaryPos.y - curY, c.primaryPos.z - curZ)
+      if (d < bestDist) {
+        bestDist = d
+        bestIdx = i
+      }
+    }
+    const pickedId = remaining.splice(bestIdx, 1)[0]
+    ordered.push(pickedId)
+    const picked = containersById.get(pickedId)
+    if (picked?.primaryPos) {
+      curX = picked.primaryPos.x
+      curY = picked.primaryPos.y
+      curZ = picked.primaryPos.z
+    }
+  }
+  return ordered
 }
 
 function hasActiveSpecificMatch (roleType, itemName, assignments, customCategories, excludedIds) {
@@ -749,9 +862,8 @@ function pickDestinationIds (entry, containers, assignments, customCategories, f
     else if (patternMatch) tier = 4
     else if (ruleCatMatch && hasItem) tier = 5
     else if (ruleCatMatch) tier = 6
-    else if (hasItem && r.role !== 'item' && r.role !== 'pattern') tier = 7
     else if (r.role === 'overflow' || r.acceptsUnassigned || r.category === 'misc') tier = 8
-    else if ((c.live?.freeSlots ?? 0) >= (c.live?.capacity ?? 27)) tier = 9
+    else if (!r.fromSign && !r.manual && (r.role === 'overflow' || r.acceptsUnassigned) && (c.live?.freeSlots ?? 0) >= (c.live?.capacity ?? 27)) tier = 9
     if (tier < 99) {
       scored.push({ id: c.id, tier, free: c.live?.freeSlots ?? 0 })
     }
@@ -765,13 +877,17 @@ async function applySignLabels (agent, containers, assignments, { overwriteSigns
   const bot = agent.bot
   if (typeof bot.updateSign !== 'function') return 0
   let labeled = 0
+  const labeledSignKeys = new Set()
   const walkMoves = createStorageWalkMovements(bot)
   for (const c of containers) {
     if (signal?.aborted) break
+    if (c.sign?.inheritedFromColumn) continue
     const a = assignments.get(c.id)
     if (!a?.label) continue
     const targetSign = overwriteSigns ? (c.sign?.signBlock || c.sign?.blankSign) : c.sign?.blankSign
     if (!targetSign) continue
+    const signKey = targetSign.position ? posKey(targetSign.position) : null
+    if (signKey && labeledSignKeys.has(signKey)) continue
     const sp = toVec3(targetSign.position)
     if (sp.distanceTo(bot.entity.position) > 4) {
       await navigate.goto(bot, new goals.GoalNear(sp.x, sp.y, sp.z, 3), {
@@ -785,6 +901,7 @@ async function applySignLabels (agent, containers, assignments, { overwriteSigns
     }
     try {
       await bot.updateSign(targetSign, a.label)
+      if (signKey) labeledSignKeys.add(signKey)
       labeled++
       await sleep(100, signal)
     } catch {}
@@ -815,19 +932,23 @@ async function scanStorageRoom (agent, { memory, radius = 12, signal } = {}) {
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
 
   const origin = toVec3(bot.entity.position)
+  const dimension = bot.game?.dimension || 'overworld'
   const containers = discoverStorageContainers(bot, { origin, radius })
   if (!containers.length) {
     return { ok: false, error: `No chests or barrels found within ${radius} blocks.` }
   }
 
   let totalItems = 0
+  const scannedIds = new Set()
   for (const c of containers) {
     if (signal?.aborted) break
     try {
       c.live = await withContainer(agent, c, async (win) => inspectWindow(win), { signal })
+      scannedIds.add(c.id)
       totalItems += Object.values(c.live.items).reduce((s, n) => s + n, 0)
     } catch {
       markUnreachable(c, signal)
+      if (!signal?.aborted) scannedIds.add(c.id)
       if (!c.live) c.live = { capacity: c.isDouble ? 54 : 27, freeSlots: 0, stacks: [], items: {} }
     }
   }
@@ -840,13 +961,21 @@ async function scanStorageRoom (agent, { memory, radius = 12, signal } = {}) {
     schemaVersion: st.schemaVersion
   })
 
-  const { chests, dumpChestId } = serializeRoomChests(containers, assignments)
+  const { chests: scannedChests, dumpChestId } = serializeRoomChests(containers, assignments, { dimension })
+  const mergedChests = mergeRoomChests(st.chests, scannedChests, {
+    origin,
+    radius,
+    dimension,
+    aborted: Boolean(signal?.aborted),
+    scannedIds
+  })
+  const finalDumpChestId = dumpChestId || (st.dumpChestId && mergedChests[st.dumpChestId] && !scannedChests[st.dumpChestId] ? st.dumpChestId : null)
   memory?.updateStorage?.({
     schemaVersion: STORAGE_SCHEMA_VERSION,
-    roomCenter: { x: origin.x, y: origin.y, z: origin.z },
+    roomCenter: resolveRoomCenter(st, origin, containers.length, radius, dimension),
     radius,
-    dumpChestId,
-    chests
+    dumpChestId: finalDumpChestId,
+    chests: mergedChests
   })
 
   return {
@@ -870,6 +999,7 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
   }
 
   const origin = toVec3(bot.entity.position)
+  const dimension = bot.game?.dimension || 'overworld'
   const containers = discoverStorageContainers(bot, { origin, radius })
   if (!containers.length) {
     return { ok: false, error: `No chests or barrels found within ${radius} blocks.` }
@@ -878,12 +1008,15 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
     return scanStorageRoom(agent, { memory, radius, signal })
   }
 
+  const scannedIds = new Set()
   for (const c of containers) {
     if (signal?.aborted) break
     try {
       c.live = await withContainer(agent, c, async (win) => inspectWindow(win), { signal })
+      scannedIds.add(c.id)
     } catch {
       markUnreachable(c, signal)
+      if (!signal?.aborted) scannedIds.add(c.id)
       if (!c.live) c.live = { capacity: c.isDouble ? 54 : 27, freeSlots: 0, stacks: [], items: {} }
     }
   }
@@ -897,6 +1030,7 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
     schemaVersion: st.schemaVersion
   })
 
+  const containersById = new Map(containers.map(c => [c.id, c]))
   const shuttle = createShuttleBag()
   const fullSet = new Set(containers.filter(c => c.live?.unreachable).map(c => c.id))
   const deadline = Date.now() + 240000
@@ -931,6 +1065,7 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
       })
 
       if (touched.movedItems > 0) {
+        fullSet.delete(src.id)
         passMoved += touched.movedItems
         stacksMoved += touched.movedStacks
       }
@@ -952,9 +1087,10 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
         }
         if (!byDest.size) break
 
-        for (const [destId, sigSet] of byDest.entries()) {
+        for (const destId of orderDestIdsNearest([...byDest.keys()], containersById, bot.entity.position)) {
           if (signal?.aborted) break
-          const dest = containers.find(c => c.id === destId)
+          const sigSet = byDest.get(destId)
+          const dest = containersById.get(destId)
           if (!dest || dest.live?.unreachable) {
             fullSet.add(destId)
             continue
@@ -1003,13 +1139,21 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
     signsLabeled = await applySignLabels(agent, containers, assignments, { overwriteSigns, signal })
   }
 
-  const { chests, dumpChestId } = serializeRoomChests(containers, assignments)
+  const { chests: scannedChests, dumpChestId } = serializeRoomChests(containers, assignments, { dimension })
+  const mergedChests = mergeRoomChests(st.chests, scannedChests, {
+    origin,
+    radius,
+    dimension,
+    aborted: Boolean(signal?.aborted),
+    scannedIds
+  })
+  const finalDumpChestId = dumpChestId || (st.dumpChestId && mergedChests[st.dumpChestId] && !scannedChests[st.dumpChestId] ? st.dumpChestId : null)
   memory?.updateStorage?.({
     schemaVersion: STORAGE_SCHEMA_VERSION,
-    roomCenter: { x: origin.x, y: origin.y, z: origin.z },
+    roomCenter: resolveRoomCenter(st, origin, containers.length, radius, dimension),
     radius,
-    dumpChestId,
-    chests
+    dumpChestId: finalDumpChestId,
+    chests: mergedChests
   })
 
   return {
@@ -1037,6 +1181,7 @@ async function fileDumpChest (agent, { memory, x, y, z, radius = 14, signal } = 
 
   const st = memory?.getStorage?.() || {}
   const customCategories = st.customCategories || {}
+  const dimension = bot.game?.dimension || 'overworld'
   const searchOrigin = (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z))
     ? new Vec3(Math.floor(x), Math.floor(y), Math.floor(z))
     : toVec3(bot.entity.position)
@@ -1059,14 +1204,25 @@ async function fileDumpChest (agent, { memory, x, y, z, radius = 14, signal } = 
     return { ok: false, error: 'No dump/inbox chest found. Place a sign reading "Dump", use a copper chest, or set one with set_dump.' }
   }
 
-  // Fast open-first check on dump chest so idle polling does zero wasted walking when empty
-  dump.live = await withContainer(agent, dump, async (win) => inspectWindow(win), { signal }).catch(() => null)
+  const destinations = containers.filter(c => c.id !== dump.id)
+  const needsDestScan = destinations.some(c => !(st.chests?.[c.id] && Array.isArray(st.chests[c.id].positions) && st.chests[c.id].items))
+  const shuttle = createShuttleBag()
+  let batch0Picked = null
+
+  // Fast open-first check on dump chest (also pulls batch 0 right away when destinations are already cached)
+  dump.live = await withContainer(agent, dump, async (win) => {
+    const inspected = inspectWindow(win)
+    if (inspected.stacks.length > 0 && destinations.length > 0 && !needsDestScan && emptyInventorySlots(bot) > 1) {
+      batch0Picked = await withdrawMatchingToShuttle(win, bot, shuttle, () => true, signal)
+      return inspectWindow(win)
+    }
+    return inspected
+  }, { signal }).catch(() => null)
   if (!dump.live) return { ok: false, error: `Could not open dump chest at ${dump.id}.` }
-  if (!dump.live.stacks.length) {
+  if (!dump.live.stacks.length && !shuttle.hasAny()) {
     return { ok: true, status: 'empty', moved: 0, stacksMoved: 0, dumpChestId: dump.id }
   }
 
-  const destinations = containers.filter(c => c.id !== dump.id)
   if (!destinations.length) {
     return { ok: false, error: 'No destination storage chests found near the dump chest.' }
   }
@@ -1100,19 +1256,24 @@ async function fileDumpChest (agent, { memory, x, y, z, radius = 14, signal } = 
     schemaVersion: st.schemaVersion
   })
 
-  const shuttle = createShuttleBag()
+  const destsById = new Map(destinations.map(c => [c.id, c]))
   const fullSet = new Set(destinations.filter(c => c.live?.unreachable).map(c => c.id))
   const usedDests = new Set()
   let moved = 0
   let stacksMoved = 0
 
   for (let batch = 0; batch < 6 && !signal?.aborted; batch++) {
-    if (emptyInventorySlots(bot) <= 1) break
-    const picked = await withContainer(agent, dump, async (win) => {
-      const res = await withdrawMatchingToShuttle(win, bot, shuttle, () => true, signal)
-      dump.live = inspectWindow(win)
-      return res
-    }, { signal }).catch(() => ({ movedStacks: 0, movedItems: 0 }))
+    let picked
+    if (batch === 0 && batch0Picked !== null) {
+      picked = batch0Picked
+    } else {
+      if (emptyInventorySlots(bot) <= 1) break
+      picked = await withContainer(agent, dump, async (win) => {
+        const res = await withdrawMatchingToShuttle(win, bot, shuttle, () => true, signal)
+        dump.live = inspectWindow(win)
+        return res
+      }, { signal }).catch(() => ({ movedStacks: 0, movedItems: 0 }))
+    }
 
     stacksMoved += picked.movedStacks
     if (!shuttle.hasAny()) break
@@ -1130,9 +1291,10 @@ async function fileDumpChest (agent, { memory, x, y, z, radius = 14, signal } = 
       }
       if (!byDest.size) break
 
-      for (const [destId, sigSet] of byDest.entries()) {
+      for (const destId of orderDestIdsNearest([...byDest.keys()], destsById, bot.entity.position)) {
         if (signal?.aborted) break
-        const dest = destinations.find(c => c.id === destId)
+        const sigSet = byDest.get(destId)
+        const dest = destsById.get(destId)
         if (!dest || dest.live?.unreachable) {
           fullSet.add(destId)
           continue
@@ -1166,13 +1328,19 @@ async function fileDumpChest (agent, { memory, x, y, z, radius = 14, signal } = 
     if (!dump.live.stacks.length) break
   }
 
-  const serialized = serializeRoomChests(containers, assignments)
+  const serialized = serializeRoomChests(containers, assignments, { dimension })
+  const mergedChests = mergeRoomChests(st.chests, serialized.chests, {
+    origin: dump.primaryPos,
+    radius,
+    dimension,
+    aborted: Boolean(signal?.aborted)
+  })
   memory?.updateStorage?.({
     schemaVersion: STORAGE_SCHEMA_VERSION,
-    roomCenter: { x: dump.primaryPos.x, y: dump.primaryPos.y, z: dump.primaryPos.z },
+    roomCenter: resolveRoomCenter(st, dump.primaryPos, containers.length, radius, dimension),
     radius,
     dumpChestId: dump.id,
-    chests: { ...(st.chests || {}), ...serialized.chests }
+    chests: mergedChests
   })
 
   return {
@@ -1188,7 +1356,7 @@ async function fileDumpChest (agent, { memory, x, y, z, radius = 14, signal } = 
 /**
  * Instant memory lookup of stored items or categories without walking to every chest.
  */
-function findInStorage (memory, { item, category } = {}) {
+function findInStorage (memory, { item, category, dimension = null } = {}) {
   const st = memory?.getStorage?.() || {}
   const chests = Object.values(st.chests || {})
   if (!chests.length) {
@@ -1202,6 +1370,7 @@ function findInStorage (memory, { item, category } = {}) {
 
   for (const c of chests) {
     if (c.unreachable) continue
+    if (dimension && (c.dimension || 'overworld') !== dimension) continue
     const chestCatMatch = Boolean(qCat) && (
       c.category === qCat ||
       (c.role === 'group' && Array.isArray(c.categories) && c.categories.includes(qCat))
@@ -1239,15 +1408,26 @@ function findInStorage (memory, { item, category } = {}) {
 /**
  * Withdraw a requested item (exact or fuzzy match) from remembered storage chests.
  */
-async function fetchFromStorage (agent, { memory, item, count = 1, radius = 14, signal } = {}) {
+async function fetchFromStorage (agent, { memory, item, count = 1, radius = 14, maxDistance = null, rescanOnMiss = true, signal } = {}) {
   const bot = agent.bot
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
   if (!item) return { ok: false, error: 'Specify which item to fetch from storage.' }
 
-  let lookup = findInStorage(memory, { item })
-  if (!lookup.ok || !lookup.locations.length) {
+  const dimension = bot.game?.dimension || 'overworld'
+  const filterLocs = (res) => {
+    if (!Number.isFinite(maxDistance) || !res?.locations) return res
+    const pos = bot.entity.position
+    const filtered = res.locations.filter(loc =>
+      loc?.at && Number.isFinite(loc.at.x) && Number.isFinite(loc.at.z) &&
+      Math.hypot(loc.at.x - pos.x, loc.at.z - pos.z) <= maxDistance
+    )
+    return { ...res, ok: filtered.length > 0, locations: filtered }
+  }
+
+  let lookup = filterLocs(findInStorage(memory, { item, dimension }))
+  if ((!lookup.ok || !lookup.locations.length) && rescanOnMiss !== false) {
     const scan = await scanStorageRoom(agent, { memory, radius, signal })
-    if (scan.ok) lookup = findInStorage(memory, { item })
+    if (scan.ok) lookup = filterLocs(findInStorage(memory, { item, dimension }))
   }
   if (!lookup.ok || !lookup.locations.length) {
     return { ok: false, error: `Could not find "${item}" in storage.` }
@@ -1370,10 +1550,35 @@ async function labelStorageSigns (agent, { memory, radius = 12, overwriteSigns =
   const bot = agent.bot
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
   const origin = toVec3(bot.entity.position)
+  const dimension = bot.game?.dimension || 'overworld'
   const containers = discoverStorageContainers(bot, { origin, radius })
   if (!containers.length) return { ok: false, error: 'No chests found nearby.' }
 
   const st = memory?.getStorage?.() || {}
+  const scannedIds = new Set()
+  for (const c of containers) {
+    if (signal?.aborted) break
+    const saved = st.chests?.[c.id]
+    if (saved && Array.isArray(saved.positions) && saved.items) {
+      c.live = {
+        capacity: saved.capacity || (c.isDouble ? 54 : 27),
+        freeSlots: saved.freeSlots ?? (c.isDouble ? 54 : 27),
+        stacks: Object.entries(saved.items).map(([name, count]) => ({ name, count })),
+        items: { ...saved.items },
+        ...(saved.unreachable ? { unreachable: true } : {})
+      }
+    } else {
+      try {
+        c.live = await withContainer(agent, c, async (win) => inspectWindow(win), { signal })
+        scannedIds.add(c.id)
+      } catch {
+        markUnreachable(c, signal)
+        if (!signal?.aborted) scannedIds.add(c.id)
+        if (!c.live) c.live = { capacity: c.isDouble ? 54 : 27, freeSlots: 0, stacks: [], items: {} }
+      }
+    }
+  }
+
   const assignments = assignChestRoles(containers, {
     customCategories: st.customCategories,
     savedChests: st.chests,
@@ -1381,6 +1586,23 @@ async function labelStorageSigns (agent, { memory, radius = 12, overwriteSigns =
     schemaVersion: st.schemaVersion
   })
   const labeled = await applySignLabels(agent, containers, assignments, { overwriteSigns, signal })
+  if (scannedIds.size > 0) {
+    const serialized = serializeRoomChests(containers, assignments, { dimension })
+    const mergedChests = mergeRoomChests(st.chests, serialized.chests, {
+      origin,
+      radius,
+      dimension,
+      aborted: Boolean(signal?.aborted),
+      scannedIds
+    })
+    memory?.updateStorage?.({
+      schemaVersion: STORAGE_SCHEMA_VERSION,
+      roomCenter: resolveRoomCenter(st, origin, containers.length, radius, dimension),
+      radius,
+      dumpChestId: serialized.dumpChestId || st.dumpChestId || null,
+      chests: mergedChests
+    })
+  }
   return { ok: true, signsLabeled: labeled }
 }
 
@@ -1393,6 +1615,7 @@ async function unloadToStorageRoom (agent, { memory, radius = 14, signal } = {})
 
   const st = memory?.getStorage?.() || {}
   const customCategories = st.customCategories || {}
+  const dimension = bot.game?.dimension || 'overworld'
   const origin = toVec3(bot.entity.position)
   const containers = discoverStorageContainers(bot, { origin, radius })
   if (!containers.length) {
@@ -1428,6 +1651,7 @@ async function unloadToStorageRoom (agent, { memory, radius = 14, signal } = {})
   })
   const destinations = containers.filter(c => assignments.get(c.id)?.role !== 'dump' && !c.live?.unreachable)
   const usableDests = destinations.length ? destinations : containers.filter(c => !c.live?.unreachable)
+  const usableById = new Map(usableDests.map(c => [c.id, c]))
 
   const keepRegex = /(?:pickaxe|sword|axe|shovel|hoe|helmet|chestplate|leggings|boots|shield|bow|arrow|torch|bread|apple|bed|crafting_table)$|^cooked_/
   const carried = (bot.inventory?.items?.() || []).filter(it => it && !keepRegex.test(it.name))
@@ -1454,9 +1678,10 @@ async function unloadToStorageRoom (agent, { memory, radius = 14, signal } = {})
     if (!byDest.size) break
 
     let passMoved = 0
-    for (const [destId, itemsForDest] of byDest.entries()) {
+    for (const destId of orderDestIdsNearest([...byDest.keys()], usableById, bot.entity.position)) {
       if (signal?.aborted) break
-      const dest = usableDests.find(c => c.id === destId)
+      const itemsForDest = byDest.get(destId)
+      const dest = usableById.get(destId)
       if (!dest || dest.live?.unreachable) {
         fullSet.add(destId)
         continue
@@ -1465,12 +1690,15 @@ async function unloadToStorageRoom (agent, { memory, radius = 14, signal } = {})
         let chestDeposited = 0
         for (const it of itemsForDest) {
           if (signal?.aborted) break
-          const liveItem = (bot.inventory?.items?.() || []).find(cur => cur && cur.name === it.name && cur.type === it.type && (cur.metadata ?? 0) === (it.metadata ?? 0))
+          const liveItem = (bot.inventory?.items?.() || []).find(cur =>
+            cur && cur.name === it.name && cur.type === it.type &&
+            (cur.metadata ?? 0) === (it.metadata ?? 0) && stableNbtKey(cur.nbt) === stableNbtKey(it.nbt)
+          )
           if (!liveItem || !(liveItem.count > 0)) continue
           const putCount = liveItem.count
           const itemName = liveItem.name
           try {
-            await win.deposit(liveItem.type, liveItem.metadata ?? null, putCount)
+            await win.deposit(liveItem.type, liveItem.metadata ?? null, putCount, liveItem.nbt)
             deposited[itemName] = (deposited[itemName] || 0) + putCount
             moved += putCount
             chestDeposited += putCount
@@ -1490,13 +1718,19 @@ async function unloadToStorageRoom (agent, { memory, radius = 14, signal } = {})
     if (passMoved === 0) break
   }
 
-  const serialized = serializeRoomChests(containers, assignments)
+  const serialized = serializeRoomChests(containers, assignments, { dimension })
+  const mergedChests = mergeRoomChests(st.chests, serialized.chests, {
+    origin,
+    radius,
+    dimension,
+    aborted: Boolean(signal?.aborted)
+  })
   memory?.updateStorage?.({
     schemaVersion: STORAGE_SCHEMA_VERSION,
-    roomCenter: st.roomCenter || { x: containers[0].primaryPos.x, y: containers[0].primaryPos.y, z: containers[0].primaryPos.z },
+    roomCenter: st.roomCenter || resolveRoomCenter(st, containers[0].primaryPos, containers.length, radius, dimension),
     radius,
     dumpChestId: st.dumpChestId ?? null,
-    chests: { ...(st.chests || {}), ...serialized.chests }
+    chests: mergedChests
   })
 
   return {
