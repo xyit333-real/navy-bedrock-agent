@@ -297,8 +297,10 @@ class RealmBrain {
     return null
   }
 
-  getMineSupplyChest () {
-    const direct = this.memory?.getMineSupplyChest?.()
+  getMineSupplyChest (nearPos = null) {
+    const pos = nearPos || this.agent?.bot?.entity?.position || null
+    const dim = this.agent?.bot?.game?.dimension || 'overworld'
+    const direct = this.memory?.getMineSupplyChest?.(pos, dim)
     if (direct && Number.isFinite(direct.x) && Number.isFinite(direct.z)) return direct
     const st = this.memory?.getStorage?.()
     for (const c of Object.values(st?.chests || {})) {
@@ -1425,6 +1427,7 @@ class RealmBrain {
               mineEntrance: this.soak ? null : this.memory?.getMineEntrance?.(),
               supplyChest,
               depositThreshold: 16,
+              say: (msg) => this.saySafe(msg),
               signal
             })
             if (res?.deposited) {

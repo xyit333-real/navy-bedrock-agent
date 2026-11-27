@@ -391,7 +391,8 @@ const TOOL_DEFINITIONS = [
       properties: {
         action: { type: 'string', description: '"add_zone", "remove_zone", "list", "set_mine_entrance", "clear_mine_entrance", "set_supply_chest", or "clear_supply_chest"' },
         name: { type: 'string', description: 'Zone name for add_zone/remove_zone' },
-        radius: { type: 'integer', description: 'Radius in blocks (4-128, default 24)' },
+        radius: { type: 'integer', description: 'Horizontal X/Z radius in blocks (4-128, default 24)' },
+        yRadius: { type: 'integer', description: 'Optional vertical Y radius around center Y (2-256; omit for full height -64..320)' },
         x: { type: 'number', description: 'Optional center/entrance X' },
         y: { type: 'number', description: 'Optional center/entrance Y' },
         z: { type: 'number', description: 'Optional center/entrance Z' },

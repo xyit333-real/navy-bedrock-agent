@@ -209,6 +209,8 @@ function parseFallbackCommand (text, sender, bot) {
   if (isNoDigZoneCmd) {
     const radMatch = lower.match(/(?:within|radius(?:\s+of)?|around)?\s*(\d{1,3})\s*(?:blocks?|meters?|m\b)/) || lower.match(/\bradius\s*(?:of|:|=)?\s*(\d{1,3})\b/)
     const radius = radMatch ? Math.max(4, Math.min(128, Number(radMatch[1]))) : 24
+    const yRadMatch = lower.match(/\by(?:[\s-]*(?:coordinate|coord))?\s*radius\s*(?:of|:|=|-)?\s*(\d{1,3})\b/)
+    const yRadius = yRadMatch ? Math.max(2, Math.min(256, Number(yRadMatch[1]))) : undefined
     const nameMatch = lower.match(/\b(?:named?|as|for|our|the)\s+(?:the\s+|our\s+|my\s+|a\s+|an\s+)?([a-z0-9_ ]{2,25}?)(?=\s+(?:within|from|with|here|at|no[\s-]?dig|radius|\d)|$)/)
     const zoneName = (nameMatch?.[1] || (/\blava\s*farm\b/.test(lower) ? 'lava_farm' : 'base'))
       .replace(/^(?:the|our|my|a|an)\s+/, '')
@@ -222,6 +224,7 @@ function parseFallbackCommand (text, sender, bot) {
         action: 'add_zone',
         name: zoneName,
         radius,
+        ...(yRadius !== undefined ? { yRadius } : {}),
         ...(c ? { x: c.x, y: c.y, z: c.z } : {})
       }
     }
@@ -234,6 +237,26 @@ function parseFallbackCommand (text, sender, bot) {
   }
   if (/\b(?:come(?:\s+(?:here|to me|to my\b))?|head\s+(?:here|to me)|get\s+(?:over\s+)?here|over\s+here)\b/.test(lower)) return { name: 'go_to_player', args: { username: sender, range: 2 } }
   if (/\bsleep\b|\bbed\b/.test(lower)) return { name: 'sleep_or_shelter', args: { shelter: true } }
+  if (/\b(?:strip\s*mine|branch\s*mine)\b/.test(lower)) {
+    const yMatch = lower.match(/\b(?:at\s+)?y(?:[\s-]*level)?\s*[:=]?\s*(-?\d{1,3})\b/)
+    const depMatch = lower.match(/\bevery\s+(\d{1,3})\s*(?:items?|ores?|blocks?)?\b/)
+    const oreMatch = lower.match(/\b(?:for|mine)\s+(?:(\d+)\s+)?(iron|diamond|diamonds|coal|copper|gold|redstone|lapis|emerald|quartz|debris|ancient_debris)\b/)
+    const spec = oreMatch ? resolveOreStripSpec(oreMatch[2]) : null
+    if (yMatch || depMatch || spec) {
+      return {
+        name: 'strip_mine',
+        args: {
+          ore: spec ? spec.key : 'any',
+          ...(oreMatch?.[1] ? { count: Number(oreMatch[1]) } : {}),
+          ...(yMatch ? { targetY: Number(yMatch[1]) } : {}),
+          ...(depMatch ? { depositThreshold: Math.max(1, Number(depMatch[1])) } : {})
+        }
+      }
+    }
+    if (/\bstrip\s+mine\s+(?:down\s+here|ores|gems|all|any)\b|^\s*(?:okay\s+)?(?:strip\s*mine|branch\s*mine)\s*$/.test(lower)) {
+      return { name: 'strip_mine', args: { ore: 'any' } }
+    }
+  }
   if (/\b(chests?|barrels?|containers?)\b/.test(lower)) {
     const action = /\b(deposit|store|put|dump)\b/.test(lower) ? 'deposit'
       : /\b(check|inspect|what'?s in|look)\b/.test(lower) ? 'inspect'

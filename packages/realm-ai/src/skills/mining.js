@@ -552,10 +552,27 @@ async function maintainStripMineKit (bot, { needRank = 1, preserveIronForOre = f
   }
 }
 
+function findBlockingProtectedZone (agent, pos) {
+  const zones = agent?.state?.protectedZones
+  if (!Array.isArray(zones) || !zones.length || !pos) return null
+  const dim = agent?.bot?.game?.dimension || 'overworld'
+  const px = Math.floor(pos.x)
+  const py = Math.floor(pos.y)
+  const pz = Math.floor(pos.z)
+  for (const z of zones) {
+    if (!z || !z.min || !z.max) continue
+    if (z.dimension && z.dimension !== dim) continue
+    if (px >= z.min.x && px <= z.max.x && py >= z.min.y && py <= z.max.y && pz >= z.min.z && pz <= z.max.z) {
+      return z
+    }
+  }
+  return null
+}
+
 /**
  * Simple straight-line 1x2 strip-mining skill at the optimal Bedrock Y-level for any ore.
  */
-async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, direction = 'forward', targetY, mineEntrance = null, supplyChest = null, depositThreshold = 16, restockFromSupply = true, mineAllOres, onStep = null, signal } = {}) {
+async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, direction = 'forward', targetY, mineEntrance = null, supplyChest = null, depositThreshold = 16, restockFromSupply = true, mineAllOres, onStep = null, say = null, signal } = {}) {
   const bot = agent.bot
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
 
@@ -740,10 +757,59 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       })
     }
     const curFeetNow = bot.entity.position.floored()
+    const blockingZone = findBlockingProtectedZone(agent, curFeetNow)
+    if (blockingZone) {
+      const zoneRange = `Y ${blockingZone.min.y}..${blockingZone.max.y}`
+      const msg = `Cannot mine here: inside protected zone "${blockingZone.name}" (${zoneRange}).`
+      agent.event?.('log', { msg: `strip_mine: ${msg}` })
+      if (typeof say === 'function' && !signal?.aborted) {
+        say(msg)
+      }
+      return {
+        ok: false,
+        ore: spec.key,
+        item: spec.item,
+        targetY: goalY,
+        gained: gainedNow(),
+        steps: 0,
+        oresMined: 0,
+        turns: 0,
+        deposited: depositedTotals,
+        depositTrips,
+        stoppedReason: 'protected_zone',
+        protectedZone: blockingZone.name,
+        error: msg
+      }
+    }
     if (dig.nearStructure(bot) || world.isProtected(bot, curFeetNow)) {
       await dig.exitStructure(bot, { signal }).catch((err) => {
         if (signal?.aborted || err?.code === 'ABORTED') throw err
       })
+      const afterFeet = bot.entity.position.floored()
+      const stillZone = findBlockingProtectedZone(agent, afterFeet)
+      if (stillZone || world.isProtected(bot, afterFeet)) {
+        const msg = stillZone
+          ? `Cannot mine here: inside protected zone "${stillZone.name}" (Y ${stillZone.min.y}..${stillZone.max.y}).`
+          : 'Cannot mine here: surrounded by a protected zone or player structure.'
+        agent.event?.('log', { msg: `strip_mine: ${msg}` })
+        if (typeof say === 'function' && !signal?.aborted) {
+          say(msg)
+        }
+        return {
+          ok: false,
+          ore: spec.key,
+          item: spec.item,
+          targetY: goalY,
+          gained: gainedNow(),
+          steps: 0,
+          oresMined: 0,
+          turns: 0,
+          deposited: depositedTotals,
+          depositTrips,
+          stoppedReason: 'protected_zone',
+          error: msg
+        }
+      }
     }
 
     if (bot.entity.position.y > goalY + 2) {

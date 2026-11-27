@@ -282,4 +282,91 @@ describe('@bedboo/realm-ai zones & structure protection', () => {
       fs.rmSync(tmpMemPath, { force: true })
     }
   })
+
+  it('supports yRadius on protected zones, reports blocking zones during strip_mine, snaps supply chests, and parses strip-mine Y + deposit threshold', async () => {
+    const { Vec3 } = require('vec3')
+    const { EventEmitter } = require('events')
+    const { stripMine } = require('../src/skills')
+    const tmpMemPath = path.join(os.tmpdir(), `realm-ai-zones-yrad-${Date.now()}.json`)
+    try {
+      const mem = new MemoryStore(tmpMemPath)
+      // 1. yRadius bounds vertical protection cleanly so Y=16 below Y=28 is free to mine
+      const yurt = mem.addProtectedZone({
+        name: 'Yurt Civilization',
+        center: { x: 1686, y: 78, z: 1784 },
+        radius: 128,
+        yRadius: 50,
+        dimension: 'overworld'
+      })
+      assert.strictEqual(yurt.min.y, 28)
+      assert.strictEqual(yurt.max.y, 128)
+      assert.strictEqual(yurt.yRadius, 50)
+
+      // 2. Multiple supply chests on different Y levels pick the nearest same-level chest
+      mem.setMineSupplyChest({ x: 1527, y: -59, z: 1779, dimension: 'overworld', label: 'Deep Supply' })
+      mem.setMineSupplyChest({ x: 1611, y: 16, z: 1788, dimension: 'overworld', label: 'Y16 Supply' })
+      assert.strictEqual(mem.getMineSupplyChests('overworld').length, 2)
+      assert.strictEqual(mem.getMineSupplyChest({ x: 1610, y: 16, z: 1785 }, 'overworld').y, 16)
+      assert.strictEqual(mem.getMineSupplyChest({ x: 1530, y: -59, z: 1780 }, 'overworld').y, -59)
+
+      // 3. set_supply_chest snaps off-by-1 air coords (1610,16,1788) to real chest at (1611,16,1788)
+      const chestPos = new Vec3(1611, 16, 1788)
+      const snapBot = Object.assign(new EventEmitter(), {
+        username: 'NavyBench6484',
+        health: 20,
+        food: 20,
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(1610, 16, 1787), yaw: 0 },
+        entities: {},
+        players: {},
+        registry: { blocksByName: { chest: { id: 54 } } },
+        findBlocks: ({ matching }) => (Array.isArray(matching) && matching.includes(54) ? [chestPos] : []),
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          return f.equals(chestPos)
+            ? { name: 'chest', position: f, boundingBox: 'block', getProperties: () => ({}) }
+            : { name: 'air', position: f, boundingBox: 'empty' }
+        },
+        inventory: { items: () => [{ name: 'iron_pickaxe', count: 1 }], slots: [], emptySlotCount: () => 35 },
+        pathfinder: { setGoal: () => {} },
+        clearControlStates: () => {},
+        chat: () => {}
+      })
+      const snapBrain = new RealmBrain({
+        agent: { bot: snapBot, state: { protectedZones: [] }, _abortTask: () => {} },
+        llm: { configured: false },
+        memory: mem,
+        config: { autonomousPlay: false, joinGreeting: false },
+        log: () => {}
+      })
+      const snapRes = await snapBrain.executeTool('manage_zones', { action: 'set_supply_chest', x: 1610, y: 16, z: 1788 }, { sender: 'vinifishy' })
+      assert.strictEqual(snapRes.ok, true)
+      assert.strictEqual(snapRes.mineSupplyChest.x, 1611, 'should snap off-by-1 air coord to real chest at x=1611')
+
+      // 4. stripMine immediately explains in chat when blocked by a protected zone
+      snapBrain.syncProtectedZonesToAgent()
+      snapBot.entity.position = new Vec3(1610, 70, 1788) // inside Y=28..128 of Yurt Civilization
+      const spoken = []
+      const blockedRes = await stripMine(
+        { bot: snapBot, state: snapBrain.agent.state, event: () => {} },
+        { ore: 'any', targetY: 70, say: (m) => spoken.push(m) }
+      )
+      assert.strictEqual(blockedRes.ok, false)
+      assert.strictEqual(blockedRes.stoppedReason, 'protected_zone')
+      assert.strictEqual(blockedRes.protectedZone, 'Yurt Civilization')
+      assert.ok(spoken.some(s => /Yurt Civilization/i.test(s) && /Y 28\.\.128/.test(s)), `expected zone explanation in chat, got ${JSON.stringify(spoken)}`)
+
+      // 5. Fallback parser handles strip mine at Y 16 + deposit every 10 items BEFORE chest_interact
+      assert.deepStrictEqual(
+        parseFallbackCommand('OKAY STRIP MINE AT Y 16 AND DEPOSIT YOUR ITEMS INTO THE CHESTS EVERY 10 ITEMS', 'lamerpy'),
+        { name: 'strip_mine', args: { ore: 'any', targetY: 16, depositThreshold: 10 } }
+      )
+      const parsedZone = parseFallbackCommand('set protected zone Yurt Civilization radius 128 y radius 50 at 1686 78 1784', 'vinifishy')
+      assert.strictEqual(parsedZone.name, 'manage_zones')
+      assert.strictEqual(parsedZone.args.radius, 128)
+      assert.strictEqual(parsedZone.args.yRadius, 50)
+    } finally {
+      fs.rmSync(tmpMemPath, { force: true })
+    }
+  })
 })

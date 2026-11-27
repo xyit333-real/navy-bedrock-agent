@@ -53,6 +53,7 @@ class MemoryStore {
       lastBed: null,
       mineEntrance: null,
       mineSupplyChest: null,
+      mineSupplyChests: [],
       protectedZones: [],
       storage: cloneStorage(DEFAULT_STORAGE)
     }
@@ -102,6 +103,9 @@ class MemoryStore {
         lastBed: parsed.lastBed && Number.isFinite(parsed.lastBed.x) ? { ...parsed.lastBed } : null,
         mineEntrance: parsed.mineEntrance && Number.isFinite(parsed.mineEntrance.x) ? { ...parsed.mineEntrance } : null,
         mineSupplyChest: parsed.mineSupplyChest && Number.isFinite(parsed.mineSupplyChest.x) ? { ...parsed.mineSupplyChest } : null,
+        mineSupplyChests: Array.isArray(parsed.mineSupplyChests)
+          ? parsed.mineSupplyChests.filter(c => c && Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.z)).map(c => ({ ...c }))
+          : (parsed.mineSupplyChest && Number.isFinite(parsed.mineSupplyChest.x) ? [{ ...parsed.mineSupplyChest }] : []),
         protectedZones: Array.isArray(parsed.protectedZones)
           ? parsed.protectedZones.filter(z => z && z.name && z.min && z.max).map(z => ({ ...z, min: { ...z.min }, max: { ...z.max }, ...(z.center ? { center: { ...z.center } } : {}) }))
           : [],
@@ -251,15 +255,16 @@ class MemoryStore {
     return this.data.mineEntrance ? { ...this.data.mineEntrance } : null
   }
 
-  setMineSupplyChest (pos) {
+  setMineSupplyChest (pos, { replaceAll = false } = {}) {
     if (!pos) {
       this.data.mineSupplyChest = null
+      this.data.mineSupplyChests = []
       this.save()
       return null
     }
     const { x, y, z, dimension = 'overworld', label = 'Navy Supply Chest' } = pos
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null
-    this.data.mineSupplyChest = {
+    const entry = {
       x: Math.round(x),
       y: Math.round(y),
       z: Math.round(z),
@@ -267,20 +272,58 @@ class MemoryStore {
       label: String(label || 'Navy Supply Chest').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Navy Supply Chest',
       updatedAt: Date.now()
     }
+    const existing = replaceAll
+      ? []
+      : (Array.isArray(this.data.mineSupplyChests) ? this.data.mineSupplyChests : (this.data.mineSupplyChest ? [this.data.mineSupplyChest] : []))
+    const deduped = existing.filter(c => {
+      if (!c || (c.dimension || 'overworld') !== entry.dimension) return true
+      return Math.hypot(c.x - entry.x, c.y - entry.y, c.z - entry.z) > 4
+    })
+    deduped.push(entry)
+    this.data.mineSupplyChests = deduped.slice(-12)
+    this.data.mineSupplyChest = entry
     this.save()
-    return { ...this.data.mineSupplyChest }
+    return { ...entry }
   }
 
-  getMineSupplyChest () {
-    return this.data.mineSupplyChest ? { ...this.data.mineSupplyChest } : null
+  getMineSupplyChests (dimension = null) {
+    const list = Array.isArray(this.data.mineSupplyChests) && this.data.mineSupplyChests.length
+      ? this.data.mineSupplyChests
+      : (this.data.mineSupplyChest ? [this.data.mineSupplyChest] : [])
+    return list
+      .filter(c => c && Number.isFinite(c.x) && Number.isFinite(c.z) && (!dimension || (c.dimension || 'overworld') === dimension))
+      .map(c => ({ ...c }))
   }
 
-  addProtectedZone ({ name = 'base', center = null, radius = 24, min = null, max = null, dimension = 'overworld' } = {}) {
+  getMineSupplyChest (nearPos = null, dimension = null) {
+    const list = this.getMineSupplyChests(dimension)
+    if (!list.length) return null
+    if (nearPos && Number.isFinite(nearPos.x) && Number.isFinite(nearPos.z)) {
+      const ny = Number.isFinite(nearPos.y) ? nearPos.y : null
+      let best = null
+      let bestScore = Infinity
+      for (const c of list) {
+        const horiz = Math.hypot(c.x - nearPos.x, c.z - nearPos.z)
+        const vert = ny !== null && Number.isFinite(c.y) ? Math.abs(c.y - ny) : 0
+        // Strongly prefer same-level supply chests (within 20 blocks vertically) over chests on other Y levels
+        const score = (vert <= 20 ? 0 : 10000) + vert * 8 + horiz
+        if (score < bestScore) {
+          bestScore = score
+          best = c
+        }
+      }
+      if (best) return { ...best }
+    }
+    return this.data.mineSupplyChest ? { ...this.data.mineSupplyChest } : { ...list[list.length - 1] }
+  }
+
+  addProtectedZone ({ name = 'base', center = null, radius = 24, yRadius = null, min = null, max = null, dimension = 'overworld' } = {}) {
     const cleanName = String(name || 'base').trim().slice(0, 40) || 'base'
     let zoneMin
     let zoneMax
     let zoneCenter = null
     let zoneRadius = null
+    let zoneYRadius = null
     if (min && max && Number.isFinite(min.x) && Number.isFinite(min.z) && Number.isFinite(max.x) && Number.isFinite(max.z)) {
       zoneMin = {
         x: Math.round(Math.min(min.x, max.x)),
@@ -304,8 +347,15 @@ class MemoryStore {
       const cz = Math.round(center.z)
       zoneCenter = { x: cx, y: cy, z: cz }
       zoneRadius = r
-      zoneMin = { x: cx - r, y: -64, z: cz - r }
-      zoneMax = { x: cx + r, y: 320, z: cz + r }
+      const yrNum = Number(yRadius)
+      if (yRadius !== null && yRadius !== undefined && Number.isFinite(yrNum) && yrNum > 0) {
+        zoneYRadius = Math.max(2, Math.min(256, Math.round(yrNum)))
+        zoneMin = { x: cx - r, y: Math.max(-64, cy - zoneYRadius), z: cz - r }
+        zoneMax = { x: cx + r, y: Math.min(320, cy + zoneYRadius), z: cz + r }
+      } else {
+        zoneMin = { x: cx - r, y: -64, z: cz - r }
+        zoneMax = { x: cx + r, y: 320, z: cz + r }
+      }
     } else {
       return null
     }
@@ -314,6 +364,7 @@ class MemoryStore {
       dimension: dimension || 'overworld',
       center: zoneCenter,
       ...(zoneRadius !== null ? { radius: zoneRadius } : {}),
+      ...(zoneYRadius !== null ? { yRadius: zoneYRadius } : {}),
       min: zoneMin,
       max: zoneMax,
       updatedAt: Date.now()
@@ -472,10 +523,12 @@ class MemoryStore {
       rules: this.getRules(),
       mineEntrance: this.getMineEntrance(),
       mineSupplyChest: this.getMineSupplyChest(),
+      mineSupplyChests: this.getMineSupplyChests(),
       protectedZones: this.getProtectedZones().map(z => ({
         name: z.name,
         ...(z.center ? { center: z.center } : {}),
         ...(z.radius !== undefined ? { radius: z.radius } : {}),
+        ...(z.yRadius !== undefined ? { yRadius: z.yRadius } : {}),
         min: z.min,
         max: z.max,
         dimension: z.dimension || 'overworld'

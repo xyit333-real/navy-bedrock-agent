@@ -87,6 +87,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         mineEntrance: brain.soak ? null : brain.memory?.getMineEntrance?.(),
         supplyChest,
         depositThreshold: args.depositThreshold ?? 16,
+        say: (msg) => brain.saySafe(msg),
         signal
       })
     }
@@ -702,26 +703,49 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         let target = null
         let label = args.label || 'Navy Supply Chest'
         if (Number.isFinite(args.x) && Number.isFinite(args.z)) {
-          target = { x: args.x, y: Number.isFinite(args.y) ? args.y : (bot?.entity?.position?.y ?? 0), z: args.z }
+          const reqPos = { x: Math.floor(args.x), y: Math.floor(Number.isFinite(args.y) ? args.y : (bot?.entity?.position?.y ?? 0)), z: Math.floor(args.z) }
+          // Snap to an actual nearby container block if the provided coordinate is off by 1-6 blocks
+          const nearReq = bot?.entity?.position ? discoverStorageContainers(bot, { origin: reqPos, radius: 6, maxVertical: 3 }) : []
+          if (nearReq.length) {
+            nearReq.sort((a, b) => {
+              const pa = a.primaryPos || a.pos
+              const pb = b.primaryPos || b.pos
+              return Math.hypot(pa.x - reqPos.x, pa.y - reqPos.y, pa.z - reqPos.z) - Math.hypot(pb.x - reqPos.x, pb.y - reqPos.y, pb.z - reqPos.z)
+            })
+            target = nearReq[0].primaryPos || nearReq[0].pos
+            if (!args.label && nearReq[0].sign?.rawText) {
+              label = nearReq[0].sign.rawText.replace(/\s+/g, ' ').trim() || label
+            }
+          } else {
+            target = reqPos
+          }
         } else {
           const nearby = bot?.entity?.position ? discoverStorageContainers(bot, { radius: 14 }) : []
           const labeled = nearby.find(c => /navy\s*supply/i.test(c.sign?.rawText || ''))
           if (labeled) {
             target = labeled.primaryPos || labeled.pos
             label = labeled.sign?.rawText?.replace(/\s+/g, ' ').trim() || label
+          } else if (nearby.length) {
+            target = nearby[0].primaryPos || nearby[0].pos
+            if (!args.label && nearby[0].sign?.rawText) {
+              label = nearby[0].sign.rawText.replace(/\s+/g, ' ').trim() || label
+            }
           } else {
             const fromMem = brain.getMineSupplyChest()
             if (fromMem) {
               target = fromMem
               label = fromMem.label || label
-            } else if (nearby.length) {
-              target = nearby[0].primaryPos || nearby[0].pos
             }
           }
         }
         if (!target) return { ok: false, error: 'No nearby supply chest found within 14 blocks.' }
         const saved = brain.memory.setMineSupplyChest({ x: target.x, y: target.y, z: target.z, dimension: curDim, label })
-        return { ok: Boolean(saved), action: 'set_supply_chest', mineSupplyChest: saved }
+        return {
+          ok: Boolean(saved),
+          action: 'set_supply_chest',
+          mineSupplyChest: saved,
+          mineSupplyChests: brain.memory.getMineSupplyChests?.(curDim) || (saved ? [saved] : [])
+        }
       }
       if (act === 'clear_supply_chest' || act === 'clear_mine_supply_chest') {
         brain.memory.setMineSupplyChest(null)
@@ -744,6 +768,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           name: args.name || 'base',
           center: { x: ref.x, y: ref.y, z: ref.z },
           radius: args.radius ?? 24,
+          yRadius: args.yRadius,
           dimension: curDim
         })
         brain.syncProtectedZonesToAgent()
