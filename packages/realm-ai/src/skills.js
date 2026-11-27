@@ -76,7 +76,7 @@ function findThreatNearEscort (bot, playerEntity, { centerPos = null, protectRad
     ? inventory.count(bot, name)
     : (bot.inventory?.items?.() || []).reduce((s, i) => s + (i?.name === name ? (i.count || 0) : 0), 0)
   const hasBow = countItem('bow') > 0 && countItem('arrow') > 0
-  const nearBuild = typeof bot.blockAt === 'function' ? dig.nearStructure(bot) : false
+  let nearBuild = null
   const refPos = centerPos || playerEntity?.position || null
   let best = null
   let bestScore = Infinity
@@ -85,7 +85,12 @@ function findThreatNearEscort (bot, playerEntity, { centerPos = null, protectRad
     if (e.health !== undefined && e.health <= 0) continue
     if (e.name === 'warden' || classifyPhobia(e)) continue
     if (!combat.isHostile(e)) continue
-    if (e.name === 'creeper' && nearBuild && !hasBow) continue
+    if (e.name === 'creeper' && !hasBow) {
+      if (nearBuild === null) {
+        nearBuild = typeof bot.blockAt === 'function' ? dig.nearStructure(bot) : false
+      }
+      if (nearBuild) continue
+    }
     const botDist = e.position.distanceTo(pos)
     const refDist = refPos ? e.position.distanceTo(refPos) : Infinity
     if (refDist > protectRadius && botDist > selfRadius) continue
@@ -181,9 +186,13 @@ async function runAgentSkill (agent, skill, args, { signal, timeout = 300000, re
   }
 }
 
+const walkMovementsCache = new WeakMap()
+
 function createWalkMovements (bot, extra = {}) {
   navigate.ensurePathfinder(bot)
-  return navigate.movements(bot, {
+  const hasExtra = extra && Object.keys(extra).length > 0
+  if (!hasExtra && walkMovementsCache.has(bot)) return walkMovementsCache.get(bot)
+  const moves = navigate.movements(bot, {
     canDig: false,
     allow1by1towers: false,
     allowSprinting: true,
@@ -191,6 +200,10 @@ function createWalkMovements (bot, extra = {}) {
     liquidCost: 4,
     ...extra
   })
+  if (!hasExtra && Array.isArray(moves?.exclusionAreasBreak)) {
+    walkMovementsCache.set(bot, moves)
+  }
+  return moves
 }
 
 /**
@@ -378,6 +391,8 @@ async function followPlayer (agent, {
           }
           lastMovedAt = Date.now()
           continue
+        } else {
+          sleepRetryAfter = now + 15000
         }
       }
 
@@ -1544,8 +1559,12 @@ function underOpenSkyIgnoringTrees (bot, floored = null) {
   }
   const roof = (b) => world.isSolid(b) && !TREE_BLOCK_RE.test(b.name)
   const checkCol = (x, z) => {
-    const top = world.surfaceY(bot, x, z, { top: 319, bottom: floored.y - 1, ground: roof })
-    return top === null || top <= floored.y
+    for (let y = floored.y; y <= 319; y++) {
+      const b = bot.blockAt(new Vec3(x, y, z))
+      if (!b) break
+      if (roof(b)) return false
+    }
+    return true
   }
   if (checkCol(floored.x, floored.z)) return true
   return [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => checkCol(floored.x + dx, floored.z + dz))
@@ -3046,191 +3065,191 @@ async function stripMine (agent, { ore = 'iron', count = 8, maxLength = 48, dire
 const TOOL_DEFINITIONS = [
   {
     name: 'say',
-    description: 'Send a short, natural message in Realm game chat (keep under 160 chars).',
+    description: 'Send a short message in Realm chat (<120 chars).',
     parameters: {
       type: 'object',
       properties: {
-        message: { type: 'string', description: 'Message to say in chat' }
+        message: { type: 'string', description: 'Chat text' }
       },
       required: ['message']
     }
   },
   {
     name: 'obtain_item',
-    description: 'Autonomously obtain any item (logs, planks, stone_pickaxe, iron_pickaxe, iron_ingot, furnace, torch, bed, bread, etc.) by gathering, mining, crafting, smelting, or hunting whatever prerequisites are needed.',
+    description: 'Obtain items (tools, blocks, food, etc.) via gathering, mining, crafting, smelting, or hunting prerequisites.',
     parameters: {
       type: 'object',
       properties: {
-        item: { type: 'string', description: 'Minecraft item ID, e.g. oak_log, cobblestone, iron_pickaxe, furnace, torch' },
-        count: { type: 'integer', description: 'How many to obtain (default 1)' }
+        item: { type: 'string', description: 'Minecraft item ID' },
+        count: { type: 'integer', description: 'Amount (default 1)' }
       },
       required: ['item']
     }
   },
   {
     name: 'mine_blocks',
-    description: 'Mine ores or stone (coal, raw_iron, diamond, cobblestone, etc.). Digs safe shafts when deep underground.',
+    description: 'Mine ores or stone (coal, raw_iron, diamond, cobblestone, etc.).',
     parameters: {
       type: 'object',
       properties: {
-        item: { type: 'string', description: 'Item/ore to gain, e.g. raw_iron, coal, diamond, cobblestone' },
-        count: { type: 'integer', description: 'Number of items/blocks to collect (default 4)' }
+        item: { type: 'string', description: 'Item/ore to mine' },
+        count: { type: 'integer', description: 'Amount (default 4)' }
       },
       required: ['item']
     }
   },
   {
     name: 'gather_blocks',
-    description: 'Gather surface blocks such as logs ("log" for any tree), sand, gravel, dirt, or clay.',
+    description: 'Gather surface blocks (e.g. "log", sand, gravel, dirt, leaf_litter).',
     parameters: {
       type: 'object',
       properties: {
-        item: { type: 'string', description: 'Surface block/item name, e.g. log, sand, dirt, gravel' },
-        count: { type: 'integer', description: 'How many to gather (default 6)' }
+        item: { type: 'string', description: 'Block/item name' },
+        count: { type: 'integer', description: 'Amount (default 6)' }
       },
       required: ['item']
     }
   },
   {
     name: 'craft_item',
-    description: 'Craft an item from ingredients already in inventory (places a crafting table if needed).',
+    description: 'Craft an item from carried ingredients.',
     parameters: {
       type: 'object',
       properties: {
-        item: { type: 'string', description: 'Item ID to craft' },
-        count: { type: 'integer', description: 'How many to craft (default 1)' }
+        item: { type: 'string', description: 'Item ID' },
+        count: { type: 'integer', description: 'Amount (default 1)' }
       },
       required: ['item']
     }
   },
   {
     name: 'smelt_item',
-    description: 'Smelt items using a furnace (e.g. iron_ingot, cooked_beef, glass, charcoal).',
+    description: 'Smelt items in a furnace (e.g. iron_ingot, cooked_beef, glass, charcoal).',
     parameters: {
       type: 'object',
       properties: {
         item: { type: 'string', description: 'Smelted output item ID' },
-        count: { type: 'integer', description: 'How many to smelt (default 1)' }
+        count: { type: 'integer', description: 'Amount (default 1)' }
       },
       required: ['item']
     }
   },
   {
     name: 'build_structure',
-    description: 'Build a survival structure from a blueprint (currently supports "house5x5": a 5x5 cobblestone & plank house with door, crafting table, and chest). Automatically gathers missing materials.',
+    description: 'Build a survival blueprint (e.g. "house5x5"), gathering missing materials.',
     parameters: {
       type: 'object',
       properties: {
-        blueprint: { type: 'string', description: 'Blueprint name, e.g. house5x5' }
+        blueprint: { type: 'string', description: 'Blueprint name (e.g. house5x5)' }
       },
       required: ['blueprint']
     }
   },
   {
     name: 'go_to_player',
-    description: 'Walk/pathfind to a player on the Realm.',
+    description: 'Walk/pathfind to a player.',
     parameters: {
       type: 'object',
       properties: {
         username: { type: 'string', description: 'Player gamertag' },
-        range: { type: 'integer', description: 'Stop within this many blocks (default 2)' }
+        range: { type: 'integer', description: 'Stop radius (default 2)' }
       },
       required: ['username']
     }
   },
   {
     name: 'go_to_position',
-    description: 'Walk/pathfind to specific world coordinates (x, y, z).',
+    description: 'Walk/pathfind to coordinates (x, y, z).',
     parameters: {
       type: 'object',
       properties: {
         x: { type: 'number' },
         y: { type: 'number' },
         z: { type: 'number' },
-        range: { type: 'integer', description: 'Stop within this many blocks (default 2)' }
+        range: { type: 'integer', description: 'Stop radius (default 2)' }
       },
       required: ['x', 'y', 'z']
     }
   },
   {
     name: 'follow_player',
-    description: 'Continuously follow a player as they move until told to stop or given another task. Runs in the background as the active mode.',
+    description: 'Continuously follow and protect a player until stopped.',
     parameters: {
       type: 'object',
       properties: {
-        username: { type: 'string', description: 'Player gamertag to follow' },
-        range: { type: 'integer', description: 'Follow distance in blocks (default 3)' }
+        username: { type: 'string', description: 'Player gamertag' },
+        range: { type: 'integer', description: 'Follow distance (default 3)' }
       },
       required: ['username']
     }
   },
   {
     name: 'guard',
-    description: 'Stay near a player (or current location if omitted) and fight off hostile mobs until told to stop or given another task.',
+    description: 'Continuously defend a player or current area against hostile mobs.',
     parameters: {
       type: 'object',
       properties: {
-        username: { type: 'string', description: 'Optional player gamertag to guard' },
-        radius: { type: 'integer', description: 'Patrol/engage radius in blocks (default 14)' }
+        username: { type: 'string', description: 'Optional player gamertag' },
+        radius: { type: 'integer', description: 'Engage radius (default 14)' }
       }
     }
   },
   {
     name: 'get_food',
-    description: 'Hunt passive animals and cook meat so the bot stays fed.',
+    description: 'Hunt animals and cook meat for rations.',
     parameters: {
       type: 'object',
       properties: {
-        min: { type: 'integer', description: 'Minimum total hunger points of food to carry (default 12)' }
+        min: { type: 'integer', description: 'Min food points (default 12)' }
       }
     }
   },
   {
     name: 'hunt_mobs',
-    description: 'Hunt passive mobs for specific drops (e.g. wool from sheep, leather/beef from cow).',
+    description: 'Hunt passive mobs for drops (wool, leather, beef, feather).',
     parameters: {
       type: 'object',
       properties: {
-        item: { type: 'string', description: 'Drop item name, e.g. wool, leather, beef, feather' },
-        count: { type: 'integer', description: 'Target item count (default 3)' }
+        item: { type: 'string', description: 'Drop item name' },
+        count: { type: 'integer', description: 'Target count (default 3)' }
       },
       required: ['item']
     }
   },
   {
     name: 'fish',
-    description: 'Go to nearby water and fish (crafts a fishing rod if materials are carried).',
+    description: 'Go to nearby water and catch fish.',
     parameters: {
       type: 'object',
       properties: {
-        count: { type: 'integer', description: 'How many fish to catch (default 2)' }
+        count: { type: 'integer', description: 'Target fish (default 2)' }
       }
     }
   },
   {
     name: 'explore',
-    description: 'Explore outward in a spiral to discover terrain, biomes, or specific blocks.',
+    description: 'Explore outward in a spiral.',
     parameters: {
       type: 'object',
       properties: {
-        maxDistance: { type: 'integer', description: 'Max distance in blocks (default 96)' }
+        maxDistance: { type: 'integer', description: 'Max distance (default 96)' }
       }
     }
   },
   {
     name: 'sleep_or_shelter',
-    description: 'Sleep in a bed at night, take temporary shelter, or claim a nearby bed to set your server respawn point (set claimSpawn: true).',
+    description: 'Sleep at night, build shelter, or click a nearby bed to claim respawn (claimSpawn:true).',
     parameters: {
       type: 'object',
       properties: {
-        shelter: { type: 'boolean', description: 'Allow building a temporary shelter if no bed (default true)' },
-        claimSpawn: { type: 'boolean', description: 'Set true to physically interact with a nearby bed to set your respawn point (works day or night)' }
+        shelter: { type: 'boolean', description: 'Allow temporary shelter (default true)' },
+        claimSpawn: { type: 'boolean', description: 'True to set spawn at nearby bed' }
       }
     }
   },
   {
     name: 'surface',
-    description: 'Climb/pillar out of a cave or mine back up to open sky.',
+    description: 'Climb or pillar out of a cave back to open sky.',
     parameters: {
       type: 'object',
       properties: {}
@@ -3238,204 +3257,204 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'drop_items',
-    description: 'Walk to a player once and drop one or multiple carried items on the ground for them.',
+    description: 'Walk to a player and drop one or more carried items.',
     parameters: {
       type: 'object',
       properties: {
-        item: { type: 'string', description: 'Single item name to drop' },
-        items: { type: 'array', items: { type: 'string' }, description: 'Optional list of multiple item names to drop in a single trip (drops all carried of each unless count > 0)' },
-        count: { type: 'integer', description: 'How many to drop; use 0 or -1 for all carried (default 1 for single item, 0 for items list)' },
-        toPlayer: { type: 'string', description: 'Optional player gamertag to walk to before dropping' }
+        item: { type: 'string', description: 'Single item name' },
+        items: { type: 'array', items: { type: 'string' }, description: 'Multiple item names to drop' },
+        count: { type: 'integer', description: 'Count (0/-1 = all; default 1 for item, 0 for items)' },
+        toPlayer: { type: 'string', description: 'Target player gamertag' }
       }
     }
   },
   {
     name: 'farm_crops',
-    description: 'Harvest mature crops, plant carried seeds on empty farmland, and/or till dirt/grass into farmland using a hoe.',
+    description: 'Harvest mature crops, plant seeds, and/or till dirt/grass with a hoe.',
     parameters: {
       type: 'object',
       properties: {
-        crop: { type: 'string', description: 'Crop name: wheat, carrots, potatoes, beetroot, or any (default any)' },
-        mode: { type: 'string', description: '"both" (harvest + plant), "harvest", or "plant" (default both)' },
-        till: { type: 'boolean', description: 'Set true to till nearby dirt/grass with a hoe into new farmland before planting (default false)' },
-        count: { type: 'integer', description: 'Maximum crops to harvest/plant (default 16)' },
-        replant: { type: 'boolean', description: 'Replant seeds after harvesting (default true)' }
+        crop: { type: 'string', description: 'wheat, carrots, potatoes, beetroot, or any (default any)' },
+        mode: { type: 'string', description: '"both", "harvest", or "plant" (default both)' },
+        till: { type: 'boolean', description: 'Till nearby dirt/grass first (default false)' },
+        count: { type: 'integer', description: 'Max crops (default 16)' },
+        replant: { type: 'boolean', description: 'Replant after harvest (default true)' }
       }
     }
   },
   {
     name: 'compost_items',
-    description: 'Walk to a nearby composter and deposit compostable items (prioritizing leaf_litter or requested item) to create bone meal.',
+    description: 'Deposit compostable items (leaf_litter, seeds, etc.) into a nearby composter.',
     parameters: {
       type: 'object',
       properties: {
-        item: { type: 'string', description: 'Preferred compostable item name (default leaf_litter)' },
-        count: { type: 'integer', description: 'Number of items to deposit (default 16)' }
+        item: { type: 'string', description: 'Preferred item (default leaf_litter)' },
+        count: { type: 'integer', description: 'Count (default 16)' }
       }
     }
   },
   {
     name: 'remember',
-    description: 'Persistently remember a player nickname, a note/coordinate, or a behavior rule (e.g. kind="rule", key="maxWanderRadius", value="32" or key="stayNearPlayers", value="true").',
+    description: 'Save a player nickname, note/coordinate, or behavior rule.',
     parameters: {
       type: 'object',
       properties: {
         kind: { type: 'string', description: '"nickname", "note", or "rule"' },
-        key: { type: 'string', description: 'Gamertag (nickname), note label, or rule name (stayNearPlayers / maxWanderRadius)' },
-        value: { type: 'string', description: 'Preferred name, note text, or rule value' }
+        key: { type: 'string', description: 'Gamertag, note key, or rule (stayNearPlayers/maxWanderRadius)' },
+        value: { type: 'string', description: 'Stored value' }
       },
       required: ['kind', 'key', 'value']
     }
   },
   {
     name: 'chest_interact',
-    description: 'Open the nearest chest, barrel, or shulker box (or one at x,y,z) to inspect contents, withdraw items ("essentials" for best tools/armor/torches/food/supplies, "food" for meals/rations, "all", or a specific item), or deposit items (supports exact item names, category/group names like "wood", "lumber", "ores", "stone", "food", "all", or "surplus").',
+    description: 'Inspect, withdraw ("essentials", "food", "all", or item), or deposit (item, category, "all", "surplus") on nearest/targeted container.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', description: '"inspect", "withdraw", or "deposit"' },
-        item: { type: 'string', description: 'Item name, "essentials" (withdraw basic tools/gear/supplies), category ("wood", "lumber", "ores", "stone", "food"), "all", or "surplus" (deposit non-gear items)' },
-        count: { type: 'integer', description: 'Optional max number of items to withdraw or deposit' },
-        x: { type: 'number', description: 'Optional chest X coordinate' },
-        y: { type: 'number', description: 'Optional chest Y coordinate' },
-        z: { type: 'number', description: 'Optional chest Z coordinate' }
+        item: { type: 'string', description: 'Item name, "essentials", "food", category, "all", or "surplus"' },
+        count: { type: 'integer', description: 'Optional max count' },
+        x: { type: 'number', description: 'Optional chest X' },
+        y: { type: 'number', description: 'Optional chest Y' },
+        z: { type: 'number', description: 'Optional chest Z' }
       },
       required: ['action']
     }
   },
   {
     name: 'use_boat',
-    description: 'Board a nearby boat, dismount/exit a boat, place a carried boat in water and board it, or row a boat toward coordinates or a player.',
+    description: 'Board, dismount, place, place_and_board, or row a boat.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', description: '"board", "dismount", "place", "place_and_board", or "row"' },
-        username: { type: 'string', description: 'Optional player gamertag (prefer boat near them or row toward them)' },
-        x: { type: 'number', description: 'Optional target X coordinate when action="row"' },
-        y: { type: 'number', description: 'Optional target Y coordinate when action="row"' },
-        z: { type: 'number', description: 'Optional target Z coordinate when action="row"' }
+        username: { type: 'string', description: 'Optional player gamertag' },
+        x: { type: 'number', description: 'Optional row target X' },
+        y: { type: 'number', description: 'Optional row target Y' },
+        z: { type: 'number', description: 'Optional row target Z' }
       },
       required: ['action']
     }
   },
   {
     name: 'terraform_area',
-    description: 'Dig, clear, flatten, dig a tunnel, or fill an area safely (automatically skips house/structure blocks and liquids).',
+    description: 'Flatten, clear, dig a tunnel, or fill terrain while skipping protected/structure blocks.',
     parameters: {
       type: 'object',
       properties: {
         mode: { type: 'string', description: '"flatten", "clear", "tunnel", or "fill" (default flatten)' },
-        width: { type: 'integer', description: 'Width in blocks (1-15 for clear/flatten/fill, 1-5 for tunnel)' },
-        length: { type: 'integer', description: 'Length in blocks (1-15 for clear/flatten/fill, 1-24 for tunnel)' },
-        height: { type: 'integer', description: 'Height in blocks (default 3)' },
-        direction: { type: 'string', description: 'Tunnel direction: "forward", "north", "south", "east", or "west"' },
-        x: { type: 'number', description: 'Optional anchor X coordinate' },
-        y: { type: 'number', description: 'Optional anchor Y coordinate' },
-        z: { type: 'number', description: 'Optional anchor Z coordinate' },
-        block: { type: 'string', description: 'Optional preferred filler block (e.g. dirt, cobblestone)' }
+        width: { type: 'integer', description: 'Width (1-15 clear/flatten/fill, 1-5 tunnel)' },
+        length: { type: 'integer', description: 'Length (1-15 clear/flatten/fill, 1-24 tunnel)' },
+        height: { type: 'integer', description: 'Height (default 3)' },
+        direction: { type: 'string', description: '"forward", "north", "south", "east", or "west"' },
+        x: { type: 'number', description: 'Optional anchor X' },
+        y: { type: 'number', description: 'Optional anchor Y' },
+        z: { type: 'number', description: 'Optional anchor Z' },
+        block: { type: 'string', description: 'Optional filler block' }
       }
     }
   },
   {
     name: 'tend_animals',
-    description: 'Breed or feed nearby farm animals (cows, sheep, pigs, chickens, rabbits, goats, horses), shear sheep, or milk cows/goats.',
+    description: 'Breed/feed farm animals, shear sheep, or milk cows/goats.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', description: '"breed", "feed", "shear", "milk", or "all" (default breed)' },
-        animal: { type: 'string', description: 'Animal type: "any", "cow", "sheep", "pig", "chicken", "rabbit", "goat", "horse", "mooshroom" (default any)' },
-        count: { type: 'integer', description: 'Max animals to tend (default 10)' },
-        radius: { type: 'integer', description: 'Search radius in blocks (default 24)' }
+        animal: { type: 'string', description: '"any", "cow", "sheep", "pig", "chicken", "rabbit", "goat", "horse", "mooshroom"' },
+        count: { type: 'integer', description: 'Max animals (default 10)' },
+        radius: { type: 'integer', description: 'Search radius (default 24)' }
       }
     }
   },
   {
     name: 'storage_manage',
-    description: 'Hybrid Quartermaster storage room manager: sort disorganized chests, empty/file a dump or copper chest, scan storage, look up stored items, fetch items from storage, set dump/category rules, or (only when explicitly authorized) label blank signs.',
+    description: 'Manage storage room: unload, sort, file_dump, scan, find, fetch, set_dump, set_category, or label_signs (read-only unless explicitly asked).',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', description: '"unload" (deposit carried resources into matching sorted chests), "sort", "file_dump", "scan", "find", "fetch", "set_dump", "set_category", or "label_signs"' },
-        item: { type: 'string', description: 'Item name/query for find, fetch, or set_category' },
-        category: { type: 'string', description: 'Category ID for find/set_category: tools, ores, stone, wood, food, redstone, mobs, potions, nether_end, decor, misc' },
-        count: { type: 'integer', description: 'Item count to fetch (default 1; 0 for full stack)' },
-        deliverTo: { type: 'string', description: 'Optional player gamertag to bring and drop fetched items to' },
-        radius: { type: 'integer', description: 'Chest room search radius in blocks (default 12)' },
-        labelSigns: { type: 'boolean', description: 'Set true ONLY if the player explicitly asks to write category labels onto blank signs (default false: signs are read-only)' },
-        overwriteSigns: { type: 'boolean', description: 'Overwrite non-empty signs when labeling (default false)' },
-        x: { type: 'number', description: 'Optional chest X coordinate' },
-        y: { type: 'number', description: 'Optional chest Y coordinate' },
-        z: { type: 'number', description: 'Optional chest Z coordinate' }
+        action: { type: 'string', description: '"unload", "sort", "file_dump", "scan", "find", "fetch", "set_dump", "set_category", or "label_signs"' },
+        item: { type: 'string', description: 'Item query for find/fetch/set_category' },
+        category: { type: 'string', description: 'tools, ores, stone, wood, food, redstone, mobs, potions, nether_end, decor, misc' },
+        count: { type: 'integer', description: 'Fetch count (default 1; 0 for stack)' },
+        deliverTo: { type: 'string', description: 'Optional player to deliver fetched items to' },
+        radius: { type: 'integer', description: 'Room radius (default 12)' },
+        labelSigns: { type: 'boolean', description: 'True ONLY if explicitly asked to write signs (default false)' },
+        overwriteSigns: { type: 'boolean', description: 'Overwrite non-empty signs (default false)' },
+        x: { type: 'number', description: 'Optional chest X' },
+        y: { type: 'number', description: 'Optional chest Y' },
+        z: { type: 'number', description: 'Optional chest Z' }
       },
       required: ['action']
     }
   },
   {
     name: 'place_torches',
-    description: 'Light up a dark cave, tunnel, or base area by placing carried torches at regular spacing.',
+    description: 'Light an area by placing carried torches at spacing.',
     parameters: {
       type: 'object',
       properties: {
-        count: { type: 'integer', description: 'Maximum number of torches to place (default 6)' },
-        spacing: { type: 'integer', description: 'Target spacing between torches in blocks (default 7)' },
-        radius: { type: 'integer', description: 'Area radius in blocks (default 18)' }
+        count: { type: 'integer', description: 'Max torches (default 6)' },
+        spacing: { type: 'integer', description: 'Spacing in blocks (default 7)' },
+        radius: { type: 'integer', description: 'Radius (default 18)' }
       }
     }
   },
   {
     name: 'strip_mine',
-    description: 'Descend to the optimal Bedrock Y-level for an ore (coal:48, copper:48, iron:16, lapis:0, gold:-16, redstone:-58, diamond:-58, emerald:96, quartz:64, ancient_debris:15) and dig a straight, torch-lit 1x2 strip-mine tunnel.',
+    description: 'Descend to optimal Y (coal/copper:48, iron:16, lapis:0, gold:-16, redstone/diamond:-58, emerald:96, quartz:64, debris:15) and strip mine.',
     parameters: {
       type: 'object',
       properties: {
-        ore: { type: 'string', description: 'Ore to strip mine: coal, copper, iron, lapis, gold, redstone, diamond, emerald, quartz, nether_gold, or ancient_debris' },
-        count: { type: 'integer', description: 'Target number of ore items to collect (default 8)' },
-        maxLength: { type: 'integer', description: 'Maximum tunnel length in blocks for this pass (default 48)' },
-        direction: { type: 'string', description: 'Optional tunnel direction: forward, north, south, east, or west' },
-        targetY: { type: 'integer', description: 'Optional override Y-level (defaults to optimal Bedrock Y-level for the ore)' }
+        ore: { type: 'string', description: 'coal, copper, iron, lapis, gold, redstone, diamond, emerald, quartz, nether_gold, ancient_debris' },
+        count: { type: 'integer', description: 'Target ore count (default 8)' },
+        maxLength: { type: 'integer', description: 'Max tunnel length (default 48)' },
+        direction: { type: 'string', description: 'forward, north, south, east, or west' },
+        targetY: { type: 'integer', description: 'Optional override Y-level' }
       },
       required: ['ore']
     }
   },
   {
     name: 'work_order',
-    description: 'Start, inspect, or cancel a persistent multi-trip resource work order (e.g. mine 64 iron ore and deposit surplus/collected items in a nearby chest until quota is met; automatically resumes after quick gear handoffs).',
+    description: 'Start, check, or cancel a persistent multi-trip resource quota with chest deposits.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', description: '"start", "status", or "cancel"' },
-        item: { type: 'string', description: 'Target resource or ore for action="start" (e.g. iron, diamond, coal, copper, gold, redstone, lapis, log)' },
-        targetCount: { type: 'integer', description: 'Total quota to collect before stopping (default 64)' },
-        depositSurplus: { type: 'boolean', description: 'Deposit surplus/collected items into nearest chest between trips (default true)' }
+        item: { type: 'string', description: 'Resource/ore for start (iron, diamond, coal, copper, gold, redstone, lapis, log)' },
+        targetCount: { type: 'integer', description: 'Total quota (default 64)' },
+        depositSurplus: { type: 'boolean', description: 'Deposit surplus between trips (default true)' }
       },
       required: ['action']
     }
   },
   {
     name: 'manage_zones',
-    description: 'Set or clear Navy\'s designated mine entrance (where he walks on foot before digging down) and manage persistent no-dig protected zones (base, lava farm, paths) so he never breaks or places blocks there.',
+    description: 'Manage mine entrance and persistent no-dig protected zones.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', description: '"add_zone", "remove_zone", "list", "set_mine_entrance", or "clear_mine_entrance"' },
-        name: { type: 'string', description: 'Zone name (e.g. "base", "lava_farm", "town") for add_zone or remove_zone' },
-        radius: { type: 'integer', description: 'Horizontal protection radius in blocks (4-128, default 24) for add_zone' },
-        x: { type: 'number', description: 'Optional center X (add_zone) or entrance X (set_mine_entrance); defaults to player/bot location' },
-        y: { type: 'number', description: 'Optional center Y or entrance Y' },
-        z: { type: 'number', description: 'Optional center Z or entrance Z' },
-        x1: { type: 'number', description: 'Optional rectangular box corner 1 X' },
-        y1: { type: 'number', description: 'Optional rectangular box corner 1 Y' },
-        z1: { type: 'number', description: 'Optional rectangular box corner 1 Z' },
-        x2: { type: 'number', description: 'Optional rectangular box corner 2 X' },
-        y2: { type: 'number', description: 'Optional rectangular box corner 2 Y' },
-        z2: { type: 'number', description: 'Optional rectangular box corner 2 Z' }
+        name: { type: 'string', description: 'Zone name for add_zone/remove_zone' },
+        radius: { type: 'integer', description: 'Radius in blocks (4-128, default 24)' },
+        x: { type: 'number', description: 'Optional center/entrance X' },
+        y: { type: 'number', description: 'Optional center/entrance Y' },
+        z: { type: 'number', description: 'Optional center/entrance Z' },
+        x1: { type: 'number', description: 'Optional box corner 1 X' },
+        y1: { type: 'number', description: 'Optional box corner 1 Y' },
+        z1: { type: 'number', description: 'Optional box corner 1 Z' },
+        x2: { type: 'number', description: 'Optional box corner 2 X' },
+        y2: { type: 'number', description: 'Optional box corner 2 Y' },
+        z2: { type: 'number', description: 'Optional box corner 2 Z' }
       },
       required: ['action']
     }
   },
   {
     name: 'stop_current_task',
-    description: 'Stop whatever the bot is currently doing and stand ready.',
+    description: 'Stop the active task and stand ready.',
     parameters: {
       type: 'object',
       properties: {}

@@ -591,3 +591,138 @@ describe('phase 1 safety and world hardening', () => {
     }
   })
 })
+
+describe('phase 2 speed and caching optimizations', () => {
+  const path = require('path')
+  const worldMod = require('../src/world')
+  const navigate = require('../src/skills/navigate')
+  const digMod = require('../src/dig')
+  const survive = require('../src/skills/survive')
+  const { Safety } = require('../src/safety')
+  const { Planner } = require('../src/planner')
+  const knowledge = require('../src/knowledge')
+
+  it('navigate.movements clones baseMovements on overrides without mutating base', () => {
+    const { Movements } = require('mineflayer-pathfinder')
+    const registry = require('prismarine-registry')('bedrock_1.26.51')
+    const bot = Object.assign(new EventEmitter(), {
+      registry,
+      version: 'bedrock_1.26.51',
+      entity: { position: new Vec3(0, 64, 0) },
+      inventory: Object.assign(new EventEmitter(), { items: () => [], slots: [] }),
+      pathfinder: { setGoal: () => {}, setMovements: () => {}, bestHarvestTool: () => null },
+      loadPlugin: () => {},
+      world: {}
+    })
+    const base = navigate.movements(bot)
+    assert.ok(base instanceof Movements)
+    assert.strictEqual(navigate.movements(bot), base)
+    const custom = navigate.movements(bot, { canDig: false, exclusionAreasBreak: [() => 500] })
+    assert.ok(custom instanceof Movements)
+    assert.notStrictEqual(custom, base)
+    assert.strictEqual(base.canDig, true)
+    assert.strictEqual(custom.canDig, false)
+    assert.strictEqual(custom.exclusionAreasBreak.length, base.exclusionAreasBreak.length + 1)
+  })
+
+  it('world.findBlocks early-exits filter once count is satisfied', () => {
+    let filterCalls = 0
+    const bot = {
+      registry: { blocksByName: { stone: { id: 1 } } },
+      findBlocks: () => Array.from({ length: 50 }, (_, i) => new Vec3(i, 64, 0))
+    }
+    const found = worldMod.findBlocks(bot, ['stone'], {
+      count: 3,
+      filter: () => { filterCalls++; return true }
+    })
+    assert.strictEqual(found.length, 3)
+    assert.strictEqual(filterCalls, 3)
+  })
+
+  it('dig.nearStructure caches spatial scans on evented bots and invalidates on blockUpdate', () => {
+    let reads = 0
+    let blockName = 'stone'
+    const bot = Object.assign(new EventEmitter(), {
+      game: { dimension: 'overworld' },
+      entity: { position: new Vec3(0, 64, 0) },
+      registry: { blocksByName: {} },
+      blockAt: (pos) => {
+        reads++
+        return { name: blockName, position: pos.floored(), boundingBox: 'block' }
+      }
+    })
+    assert.strictEqual(digMod.nearStructure(bot, new Vec3(0, 64, 0)), false)
+    const firstReads = reads
+    assert.strictEqual(digMod.nearStructure(bot, new Vec3(0, 64, 0)), false)
+    assert.strictEqual(reads, firstReads, 'repeat scan should hit TTL cache')
+
+    blockName = 'chest'
+    bot.emit('blockUpdate')
+    assert.strictEqual(digMod.nearStructure(bot, new Vec3(0, 64, 0)), true)
+    assert.ok(reads > firstReads, 'blockUpdate should invalidate cache')
+  })
+
+  it('Safety#airPocket and survive.dryColumn stop early on close concentric rings', () => {
+    let airReads = 0
+    const airBot = new EventEmitter()
+    airBot.entity = { position: new Vec3(0.5, 60, 0.5) }
+    airBot.blockAt = (pos) => {
+      airReads++
+      const f = pos.floored()
+      if (f.x === 1 && f.z === 0 && f.y === 60) return { name: 'air', boundingBox: 'empty', position: f }
+      if (f.x === 1 && f.z === 0 && f.y === 61) return { name: 'air', boundingBox: 'empty', position: f }
+      if (f.x === 1 && f.z === 0 && f.y === 59) return { name: 'stone', boundingBox: 'block', position: f }
+      return { name: 'water', boundingBox: 'empty', position: f }
+    }
+    const pocket = new Safety(airBot).airPocket(12)
+    assert.deepStrictEqual({ x: pocket.x, y: pocket.y, z: pocket.z }, { x: 1, y: 60, z: 0 })
+    assert.ok(airReads < 300, `expected concentric early exit (<300 reads), got ${airReads}`)
+
+    let dryReads = 0
+    const dryBot = {
+      blockAt: (pos) => {
+        dryReads++
+        return { name: 'stone', boundingBox: 'block', position: pos.floored() }
+      }
+    }
+    const dry = survive.dryColumn(dryBot, new Vec3(0, 62, 0), 16)
+    assert.strictEqual(dry.x * dry.x + dry.z * dry.z, 1)
+    assert.ok(dryReads < 4500, `expected concentric ring early exit for dryColumn, got ${dryReads}`)
+  })
+
+  it('planner.reachable omits furnace/fuels for non-smelted items and knowledge.recipesFor caches per bot', () => {
+    const planner = new Planner({
+      inventory: {},
+      fuels: [{ name: 'coal', perItem: 8 }],
+      recipes: (item) => item === 'stick'
+        ? [{ result: { name: 'stick', count: 4 }, ingredients: { oak_planks: 2 }, requiresTable: false }]
+        : item === 'oak_planks'
+          ? [{ result: { name: 'oak_planks', count: 4 }, ingredients: { oak_log: 1 }, requiresTable: false }]
+          : [],
+      smelting: (item) => item === 'iron_ingot' ? [{ input: 'raw_iron', count: 1 }] : [],
+      sources: () => [],
+      mobs: () => [],
+      stations: {}
+    })
+    const stickReach = planner.reachable('stick')
+    assert.strictEqual(stickReach.has('furnace'), false)
+    assert.strictEqual(stickReach.has('coal'), false)
+    assert.strictEqual(stickReach.has('crafting_table'), false)
+    const ironReach = planner.reachable('iron_ingot')
+    assert.strictEqual(ironReach.has('furnace'), true)
+    assert.strictEqual(ironReach.has('coal'), true)
+
+    let recipeLookups = 0
+    const reg = require('prismarine-registry')('bedrock_1.26.51')
+    const rBot = {
+      registry: reg,
+      recipesAll: () => {
+        recipeLookups++
+        return []
+      }
+    }
+    knowledge.recipesFor(rBot, 'stick')
+    knowledge.recipesFor(rBot, 'stick')
+    assert.strictEqual(recipeLookups, 1)
+  })
+})

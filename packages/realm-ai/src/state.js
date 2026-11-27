@@ -5,7 +5,7 @@ const survive = require('@bedboo/agent/src/skills/survive')
 const { classifyPhobia, isPrime } = require('./quirks')
 const { isVeryDark } = require('./skills')
 
-const STATION_BLOCKS = ['crafting_table', 'furnace', 'lit_furnace', 'chest', 'barrel', 'bed', 'composter', 'smoker', 'blast_furnace', 'anvil', 'enchanting_table']
+const STATION_BLOCKS = ['crafting_table', 'furnace', 'lit_furnace', 'bed', 'composter', 'smoker', 'blast_furnace', 'anvil', 'enchanting_table']
 
 /**
  * Build a compact, high-signal world snapshot for the LLM planner.
@@ -123,12 +123,23 @@ function buildWorldState (agent, ctx = {}) {
   try { veryDark = isVeryDark(bot) } catch {}
   const remotePlayers = bot._playerLocator?.getRemoteLocations?.(bot) || []
 
+  const rawMem = ctx.memory || { nicknames: {}, notes: {} }
+  const { playerLocations: _omitPlayerLocations, ...compactMemory } = rawMem
+  const recentActions = (ctx.recentActions || []).slice(-6)
+  const hostileEntries = Object.keys(hostiles)
+  const passiveEntries = Object.keys(passives)
+  const trimmedDropped = nearbyDroppedItems.slice(0, 8)
+  const trimmedBoats = nearbyBoats.slice(0, 4)
+  const trimmedPlayers = nearbyPlayers.slice(0, 8)
+  const trimmedRemote = remotePlayers.slice(0, 6)
+  const trimmedPhobia = nearbyCatsAndDogs.slice(0, 6)
+
   return {
     spawned: true,
     username: bot.username,
     mode: ctx.mode || 'idle',
-    activeTask: ctx.activeTask || null,
-    inVehicle: bot.vehicle ? (bot.vehicle.name || 'vehicle') : null,
+    ...(ctx.activeTask ? { activeTask: ctx.activeTask } : {}),
+    ...(bot.vehicle ? { inVehicle: bot.vehicle.name || 'vehicle' } : {}),
     dimension: bot.game?.dimension || 'overworld',
     timeOfDay: bot.time?.timeOfDay ?? null,
     isNight: isNight(bot),
@@ -138,24 +149,24 @@ function buildWorldState (agent, ctx = {}) {
     health: Math.round((bot.health ?? 20) * 10) / 10,
     food: Math.round((bot.food ?? 20) * 10) / 10,
     heldItem: bot.heldItem?.name || null,
-    armor,
+    ...(armor.length ? { armor } : {}),
     freeInventorySlots: typeof bot.inventory?.items === 'function' ? inventory.freeSlots(bot) : null,
     inventory: inv,
-    recentItemGains,
-    nearbyDroppedItems: nearbyDroppedItems.slice(0, 8),
-    nearbyBoats: nearbyBoats.slice(0, 4),
+    ...(recentItemGains.length ? { recentItemGains } : {}),
+    ...(trimmedDropped.length ? { nearbyDroppedItems: trimmedDropped } : {}),
+    ...(trimmedBoats.length ? { nearbyBoats: trimmedBoats } : {}),
     totalItemCount: totalItems,
     totalItemsIsPrime: isPrime(totalItems),
-    nearbyPlayers: nearbyPlayers.slice(0, 8),
-    ...(remotePlayers.length ? { remotePlayers: remotePlayers.slice(0, 6) } : {}),
-    nearbyCatsAndDogs: nearbyCatsAndDogs.slice(0, 6),
-    nearbyHostiles: hostiles,
-    nearbyAnimals: passives,
-    nearbyStations,
+    ...(trimmedPlayers.length ? { nearbyPlayers: trimmedPlayers } : {}),
+    ...(trimmedRemote.length ? { remotePlayers: trimmedRemote } : {}),
+    ...(trimmedPhobia.length ? { nearbyCatsAndDogs: trimmedPhobia } : {}),
+    ...(hostileEntries.length ? { nearbyHostiles: hostiles } : {}),
+    ...(passiveEntries.length ? { nearbyAnimals: passives } : {}),
+    ...(nearbyStations.length ? { nearbyStations } : {}),
     ...(nearbyContainerCount > 0 ? { nearbyContainerCount } : {}),
     ...(ctx.storage && (ctx.storage.chestCount > 0 || ctx.storage.dumpChestId) ? { storageRoom: ctx.storage } : {}),
-    memory: ctx.memory || { nicknames: {}, notes: {} },
-    recentActions: (ctx.recentActions || []).slice(-6)
+    memory: compactMemory,
+    ...(recentActions.length ? { recentActions } : {})
   }
 }
 

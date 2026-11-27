@@ -3856,4 +3856,125 @@ describe('@bedboo/realm-ai', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('optimizes Phase 2 LLM memoization/trimming, skips redundant step-1 turns, and speeds up sky/escort checks', async () => {
+    const { Vec3 } = require('vec3')
+    const { buildWorldState } = require('../src/state')
+    const { underOpenSkyIgnoringTrees, findThreatNearEscort } = require('../src/skills')
+
+    // 1. WeakMap memoization for tool schema conversions
+    assert.strictEqual(toGeminiTools(TOOL_DEFINITIONS), toGeminiTools(TOOL_DEFINITIONS))
+    assert.strictEqual(toOpenAITools(TOOL_DEFINITIONS), toOpenAITools(TOOL_DEFINITIONS))
+    assert.strictEqual(toAnthropicTools(TOOL_DEFINITIONS), toAnthropicTools(TOOL_DEFINITIONS))
+
+    // 2. buildWorldState omits empty fields, strips memory.playerLocations, and keeps chests out of nearbyStations
+    const chestPos = new Vec3(2, 64, 0)
+    const tablePos = new Vec3(3, 64, 0)
+    const stBot = {
+      username: 'NavyBench6484',
+      health: 20,
+      food: 20,
+      game: { dimension: 'overworld' },
+      time: { timeOfDay: 1000 },
+      entity: { position: new Vec3(0, 64, 0) },
+      entities: {},
+      inventory: { items: () => [], slots: [], emptySlotCount: () => 36 },
+      registry: { blocksByName: { chest: { id: 54 }, crafting_table: { id: 58 } } },
+      findBlocks: ({ matching }) => {
+        if (matching.includes(54) && !matching.includes(58)) return [chestPos]
+        return [tablePos]
+      },
+      blockAt: (p) => {
+        if (p.equals(chestPos)) return { name: 'chest', position: p, boundingBox: 'block' }
+        if (p.equals(tablePos)) return { name: 'crafting_table', position: p, boundingBox: 'block' }
+        return { name: 'air', position: p, boundingBox: 'empty' }
+      }
+    }
+    const compactSnap = buildWorldState({ bot: stBot }, {
+      memory: {
+        nicknames: { vinifishy: 'Boss' },
+        notes: {},
+        playerLocations: { vinifishy: { x: 100, y: 64, z: 100 } }
+      },
+      recentActions: [],
+      recentItemGains: []
+    })
+    assert.strictEqual(compactSnap.nearbyContainerCount, 1)
+    assert.deepStrictEqual(compactSnap.nearbyStations.map(s => s.name), ['crafting_table'])
+    assert.strictEqual(compactSnap.memory.playerLocations, undefined)
+    assert.strictEqual('nearbyBoats' in compactSnap, false)
+    assert.strictEqual('nearbyHostiles' in compactSnap, false)
+    assert.strictEqual('recentActions' in compactSnap, false)
+
+    // 3. underOpenSkyIgnoringTrees scans bottom-up underground instead of from y=319
+    let skyReads = 0
+    const deepBot = {
+      entity: { position: new Vec3(0.5, -58, 0.5) },
+      blockAt: (p) => {
+        skyReads++
+        return { name: p.y > -57 ? 'deepslate' : 'air', boundingBox: p.y > -57 ? 'block' : 'empty', position: p }
+      }
+    }
+    assert.strictEqual(underOpenSkyIgnoringTrees(deepBot), false)
+    assert.ok(skyReads < 20, `expected bottom-up scan (<20 reads), got ${skyReads}`)
+
+    // 4. findThreatNearEscort does NOT scan nearStructure when no creeper is present
+    let escortBlockReads = 0
+    const escortTarget = findThreatNearEscort({
+      entity: { position: new Vec3(0, 64, 0) },
+      inventory: { items: () => [], slots: [] },
+      entities: {
+        1: { id: 1, name: 'zombie', type: 'hostile', health: 20, position: new Vec3(4, 64, 0) }
+      },
+      blockAt: () => { escortBlockReads++; return { name: 'stone', boundingBox: 'block' } }
+    }, null)
+    assert.strictEqual(escortTarget?.name, 'zombie')
+    assert.strictEqual(escortBlockReads, 0)
+
+    // 5. executeCommand skips redundant step-1 LLM turn after [stop_current_task, say]
+    let llmTurns = 0
+    const oneShotBot = Object.assign(new EventEmitter(), {
+      username: 'NavyBench6484',
+      health: 20,
+      food: 20,
+      game: { dimension: 'overworld' },
+      time: { timeOfDay: 1000 },
+      entity: { position: new Vec3(0, 64, 0) },
+      entities: {},
+      players: {},
+      inventory: { items: () => [], slots: [], emptySlotCount: () => 36 },
+      registry: { blocksByName: {} },
+      pathfinder: { setGoal: () => {} },
+      clearControlStates: () => {},
+      chat: () => {}
+    })
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'realm-ai-p2-'))
+    try {
+      const p2Brain = new RealmBrain({
+        agent: { bot: oneShotBot, _abortTask: () => {} },
+        llm: {
+          configured: true,
+          complete: async () => {
+            llmTurns++
+            return {
+              text: '',
+              calls: [
+                { id: 'c1', name: 'stop_current_task', args: {} },
+                { id: 'c2', name: 'say', args: { message: 'Halted.' } }
+              ]
+            }
+          }
+        },
+        memory: new MemoryStore(path.join(tmpDir, 'mem.json')),
+        config: { autonomousPlay: false, joinGreeting: false, botTrigger: 'navy', owners: [] },
+        log: () => {}
+      })
+      p2Brain.start()
+      await p2Brain.executeCommand('vinifishy', 'stop')
+      assert.strictEqual(llmTurns, 1, 'expected 1 LLM turn for one-shot [stop_current_task, say]')
+      p2Brain.stop()
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

@@ -197,10 +197,11 @@ class QuirkMonitor {
     if (posKey === this._lastDoorScanKey && this._passedOpenDoors.size === 0) return
     this._lastDoorScanKey = posKey
 
-    // Scan a compact 5x3x5 box around the bot instead of a full findBlocks sweep
+    // Scan a compact ball (5x3x5 minus corners) around the bot instead of a full findBlocks sweep
     for (let dx = -2; dx <= 2; dx++) {
       for (let dy = -1; dy <= 1; dy++) {
         for (let dz = -2; dz <= 2; dz++) {
+          if (dx * dx + dy * dy + dz * dz > 6) continue
           const p = new Vec3(fx + dx, fy + dy, fz + dz)
           const block = bot.blockAt(p)
           if (!isOpenDoorOrGate(block)) continue
@@ -245,7 +246,39 @@ class QuirkMonitor {
     this.brain.locator?.syncVisibleEntities?.(bot, now)
     if (agent.safety?.busy) return
 
-    const phobia = now >= this._phobiaPausedUntil ? findNearestPhobia(bot, this.fearRadius) : null
+    const pos = bot.entity.position
+    const checkPhobia = now >= this._phobiaPausedUntil
+    const checkBait = now - this._lastBaitChatAt > 90000
+    let phobia = null
+    let nearestPlayer = null
+    let baitMessage = null
+
+    if (pos) {
+      for (const e of Object.values(bot.entities ?? {})) {
+        if (!e || e === bot.entity || !e.position) continue
+        const distance = e.position.distanceTo(pos)
+        if (checkPhobia && distance <= this.fearRadius) {
+          const kind = classifyPhobia(e)
+          if (kind && (!phobia || distance < phobia.distance)) {
+            phobia = { entity: e, distance, kind, name: e.name }
+          }
+        }
+        if (e.type === 'player' && e.username) {
+          if (!nearestPlayer || distance < nearestPlayer.distance) {
+            nearestPlayer = { username: e.username, entity: e, distance }
+          }
+          if (checkBait && !baitMessage && distance <= 6) {
+            const held = String(e.heldItem?.name || '').toLowerCase()
+            if (held === 'bone') {
+              baitMessage = `${e.username}, I observe you are holding a bone. Please do not summon a wolf.`
+            } else if (held === 'cod' || held === 'salmon') {
+              baitMessage = `${e.username}, raw ${held} attracts cats. I am logging this as an unfriendly act.`
+            }
+          }
+        }
+      }
+    }
+
     if (phobia && now - this._lastFleeAt > 3500) {
       this._lastFleeAt = now
       if (now - this._lastPhobiaChatAt > 25000) {
@@ -264,7 +297,7 @@ class QuirkMonitor {
     if (!bot.vehicle && !this.brain.soak && !this.brain.activeOrder && this.brain.mode === 'idle' && now - this._lastTetherAt > 30000) {
       const { stayNearPlayers, maxWanderRadius } = this.brain.getProximitySettings?.() || {}
       if (stayNearPlayers) {
-        const nearest = this.brain.findNearestPlayer?.()
+        const nearest = nearestPlayer || this.brain.findNearestPlayer?.()
         if (nearest && nearest.distance > maxWanderRadius + 16) {
           this._lastTetherAt = now
           this.log(`[tether] Drifted ${Math.round(nearest.distance)}m from ${nearest.username} (limit ${maxWanderRadius}m); returning closer`)
@@ -275,22 +308,9 @@ class QuirkMonitor {
     }
 
     // Suspiciously notice players waving bones or raw fish nearby (taming hazards)
-    if (now - this._lastBaitChatAt > 90000) {
-      for (const e of Object.values(bot.entities ?? {})) {
-        if (!e || e === bot.entity || e.type !== 'player' || !e.username || !e.position) continue
-        if (e.position.distanceTo(bot.entity.position) > 6) continue
-        const held = String(e.heldItem?.name || '').toLowerCase()
-        if (held === 'bone') {
-          this._lastBaitChatAt = now
-          this.brain.saySafe(`${e.username}, I observe you are holding a bone. Please do not summon a wolf.`)
-          break
-        }
-        if (held === 'cod' || held === 'salmon') {
-          this._lastBaitChatAt = now
-          this.brain.saySafe(`${e.username}, raw ${held} attracts cats. I am logging this as an unfriendly act.`)
-          break
-        }
-      }
+    if (baitMessage) {
+      this._lastBaitChatAt = now
+      this.brain.saySafe(baitMessage)
     }
   }
 }

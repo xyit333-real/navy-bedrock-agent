@@ -49,10 +49,18 @@ function blocksDropping (registry, item) {
   return index.get(item) ?? []
 }
 
+const recipeCache = new WeakMap()
+
 /** planner recipes for `item` (every crafting-grid recipe the server sent, tags expanded) */
 function recipesFor (bot, item) {
-  const it = bot.registry.itemsByName[item]
+  const it = bot.registry?.itemsByName?.[item]
   if (!it || typeof bot.recipesAll !== 'function') return []
+  let entry = recipeCache.get(bot)
+  if (!entry || entry.fn !== bot.recipesAll || entry.reg !== bot.registry) {
+    entry = { fn: bot.recipesAll, reg: bot.registry, map: new Map() }
+    recipeCache.set(bot, entry)
+  }
+  if (entry.map.has(item)) return entry.map.get(item)
   const seen = new Set()
   const out = []
   for (const r of bot.recipesAll(it.id, null, true)) {
@@ -63,6 +71,7 @@ function recipesFor (bot, item) {
     seen.add(sig)
     out.push(pr)
   }
+  entry.map.set(item, out)
   return out
 }
 
@@ -79,9 +88,16 @@ function nearestBlocks (bot, blocks, radius) {
   const key = `${blocks.join(',')}@${radius}`
   const here = bot.entity.position
   const hit = cache.get(key)
-  if (hit && Date.now() - hit.at < CACHE_MS && hit.from.distanceTo(here) < 4) {
+  if (hit && Date.now() - hit.at < CACHE_MS && hit.from.distanceTo(here) < 8) {
     // drop positions dug since
     return hit.found.filter((p) => blocks.includes(bot.blockAt(p)?.name))
+  }
+  if (cache.size > 64) {
+    const now = Date.now()
+    for (const [k, v] of cache) {
+      if (now - v.at >= CACHE_MS) cache.delete(k)
+    }
+    if (cache.size > 64) cache.clear()
   }
   const dig = require('./dig')
   const found = world.findBlocks(bot, blocks, {

@@ -4,18 +4,26 @@
  * Unified tool-calling Cloud LLM client for Gemini, OpenAI, and Anthropic using Node's built-in fetch.
  */
 
+const geminiToolsCache = new WeakMap()
+const openAIToolsCache = new WeakMap()
+const anthropicToolsCache = new WeakMap()
+
 function toGeminiTools (tools) {
-  return [{
+  if (Array.isArray(tools) && geminiToolsCache.has(tools)) return geminiToolsCache.get(tools)
+  const out = [{
     functionDeclarations: tools.map(t => ({
       name: t.name,
       description: t.description,
       parameters: t.parameters
     }))
   }]
+  if (Array.isArray(tools) && tools.length) geminiToolsCache.set(tools, out)
+  return out
 }
 
 function toOpenAITools (tools) {
-  return tools.map(t => ({
+  if (Array.isArray(tools) && openAIToolsCache.has(tools)) return openAIToolsCache.get(tools)
+  const out = tools.map(t => ({
     type: 'function',
     function: {
       name: t.name,
@@ -23,14 +31,19 @@ function toOpenAITools (tools) {
       parameters: t.parameters
     }
   }))
+  if (Array.isArray(tools) && tools.length) openAIToolsCache.set(tools, out)
+  return out
 }
 
 function toAnthropicTools (tools) {
-  return tools.map(t => ({
+  if (Array.isArray(tools) && anthropicToolsCache.has(tools)) return anthropicToolsCache.get(tools)
+  const out = tools.map(t => ({
     name: t.name,
     description: t.description,
     input_schema: t.parameters
   }))
+  if (Array.isArray(tools) && tools.length) anthropicToolsCache.set(tools, out)
+  return out
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 12000

@@ -52,7 +52,7 @@ const LEAF_BLOCK_RE = /leaves|_wart_block$/
  * True when a log/stem belongs to a natural tree (connected trunk/canopy touches leaves and isn't embedded in
  * player-built structure blocks like planks/stairs/glass/doors).
  */
-function hasTreeLeaves (bot, pos) {
+function hasTreeLeaves (bot, pos, canopyMemo = null) {
   if (!bot?.blockAt || !pos) return false
   let adjStruct = 0
   for (let dx = -1; dx <= 1; dx++) {
@@ -64,37 +64,49 @@ function hasTreeLeaves (bot, pos) {
       }
     }
   }
+  const colKey = canopyMemo ? `${pos.x},${pos.z}` : null
+  if (colKey && canopyMemo.has(colKey)) return canopyMemo.get(colKey)
+
+  let hasLeaves = false
   let topY = pos.y
   for (let dy = 1; dy <= 18; dy++) {
     const b = bot.blockAt(pos.offset(0, dy, 0))
     if (b && /_log$|_stem$/.test(b.name || '') && !/^stripped_/.test(b.name || '')) {
       topY = pos.y + dy
     } else if (b && LEAF_BLOCK_RE.test(b.name || '')) {
-      return true
+      hasLeaves = true
+      break
     } else if (dy > 2) {
       break
     }
   }
-  const checkYs = new Set([pos.y, pos.y + 1, pos.y + 2, topY - 1, topY, topY + 1, topY + 2])
-  for (const y of checkYs) {
-    for (let dx = -2; dx <= 2; dx++) {
-      for (let dz = -2; dz <= 2; dz++) {
-        if (Math.abs(dx) === 2 && Math.abs(dz) === 2) continue
-        const b = bot.blockAt(new Vec3(pos.x + dx, y, pos.z + dz))
-        if (b && LEAF_BLOCK_RE.test(b.name || '')) return true
+  if (!hasLeaves) {
+    const checkYs = new Set([pos.y, pos.y + 1, pos.y + 2, topY - 1, topY, topY + 1, topY + 2])
+    outer: for (const y of checkYs) {
+      for (let dx = -2; dx <= 2; dx++) {
+        for (let dz = -2; dz <= 2; dz++) {
+          if (Math.abs(dx) === 2 && Math.abs(dz) === 2) continue
+          const b = bot.blockAt(new Vec3(pos.x + dx, y, pos.z + dz))
+          if (b && LEAF_BLOCK_RE.test(b.name || '')) {
+            hasLeaves = true
+            break outer
+          }
+        }
       }
     }
   }
-  return false
+  if (colKey) canopyMemo.set(colKey, hasLeaves)
+  return hasLeaves
 }
 
 function candidates (bot, blocks, { maxDistance = 64, exclude = new Set(), point } = {}) {
   const here = point ?? bot.entity.position
+  const leafMemo = new Map()
   const usable = (p) => {
-    if (exclude.has(key(p)) || isProtected(bot, p) || world.inTrap(bot, p) || !world.safeToDig(bot, p) || world.lavaAround(bot, p)) return false
+    if (exclude.has(key(p)) || isProtected(bot, p) || world.inTrap(bot, p) || !world.safeToDig(bot, p)) return false
     const name = bot.blockAt?.(p)?.name
     if (navigate.isStructureBlock(name)) return false
-    if (name && /_log$|_stem$/.test(name) && !hasTreeLeaves(bot, p)) return false
+    if (name && /_log$|_stem$/.test(name) && !hasTreeLeaves(bot, p, leafMemo)) return false
     return true
   }
   const found = world.findBlocks(bot, blocks, { maxDistance, count: 48, point: here, filter: usable })
@@ -421,31 +433,87 @@ function hasOpenRoute (bot, goal, { timeout = 1500, searchRadius = 48 } = {}) {
   }
 }
 
-const HIGH_SIGNAL_STRUCTURE_RE = /^(?:grass_path|dirt_path|cauldron|lava_cauldron|water_cauldron|hopper|piston|sticky_piston|observer|dispenser|dropper|chest|trapped_chest|barrel|bed|straw_bed|crafting_table|furnace|lit_furnace)$/
+const HIGH_SIGNAL_STRUCTURE_SET = new Set([
+  'grass_path', 'dirt_path', 'cauldron', 'lava_cauldron', 'water_cauldron',
+  'hopper', 'piston', 'sticky_piston', 'observer', 'dispenser', 'dropper',
+  'chest', 'trapped_chest', 'barrel', 'bed', 'straw_bed',
+  'crafting_table', 'furnace', 'lit_furnace'
+])
 const CAULDRON_RE = /^(?:cauldron|lava_cauldron|water_cauldron|powder_snow_cauldron)$/
+const structIdCache = new WeakMap()
+const nearStructureCache = new WeakMap()
+
+function structureIdsFor (bot) {
+  const reg = bot?.registry
+  if (!reg?.blocksByName) return null
+  let entry = structIdCache.get(reg)
+  if (!entry) {
+    const highSignalIds = new Set()
+    const structIds = new Set()
+    for (const b of Object.values(reg.blocksByName)) {
+      if (!b || b.id === undefined) continue
+      if (HIGH_SIGNAL_STRUCTURE_SET.has(b.name)) highSignalIds.add(b.id)
+      else if (navigate.isStructureBlock(b.name)) structIds.add(b.id)
+    }
+    entry = { highSignalIds, structIds }
+    structIdCache.set(reg, entry)
+  }
+  return entry
+}
 
 /**
  * Fast bounded scan checking whether `origin` is inside a protected zone or beside player-built structures, paths, or farm contraptions.
  */
-function nearStructure (bot, origin = bot.entity?.position?.floored?.(), { radius = 5, threshold = 4 } = {}) {
+function nearStructure (bot, origin = bot.entity?.position?.floored?.(), { radius = 5, threshold = 4, cacheMs } = {}) {
   if (!origin || typeof bot.blockAt !== 'function') return false
   if (isProtected(bot, origin)) return true
+  const ttl = cacheMs ?? (typeof bot.on === 'function' ? 1500 : 0)
+  const ox = Math.floor(origin.x)
+  const oy = Math.floor(origin.y)
+  const oz = Math.floor(origin.z)
+  const cacheKey = `${ox},${oy},${oz},${radius},${threshold}`
+  let botCache = null
+  if (ttl > 0) {
+    botCache = nearStructureCache.get(bot)
+    if (!botCache) {
+      botCache = new Map()
+      nearStructureCache.set(bot, botCache)
+      if (typeof bot.on === 'function') {
+        bot.on('blockUpdate', () => botCache.clear())
+      }
+    }
+    const hit = botCache.get(cacheKey)
+    if (hit && Date.now() - hit.at < ttl) return hit.value
+  }
+  const idSets = structureIdsFor(bot)
+  const useIds = Boolean(idSets && (idSets.highSignalIds.size > 0 || idSets.structIds.size > 0))
   let count = 0
-  for (let dx = -radius; dx <= radius; dx++) {
+  let result = false
+  outer: for (let dx = -radius; dx <= radius; dx++) {
     for (let dy = -2; dy <= 4; dy++) {
       for (let dz = -radius; dz <= radius; dz++) {
-        const b = bot.blockAt(new Vec3(origin.x + dx, origin.y + dy, origin.z + dz))
+        const b = bot.blockAt(new Vec3(ox + dx, oy + dy, oz + dz))
         if (!b) continue
-        if (HIGH_SIGNAL_STRUCTURE_RE.test(b.name || '')) {
+        if (useIds && typeof b.type === 'number') {
+          if (idSets.highSignalIds.has(b.type)) count += 2
+          else if (idSets.structIds.has(b.type)) count += 1
+        } else if (HIGH_SIGNAL_STRUCTURE_SET.has(b.name || '')) {
           count += 2
         } else if (navigate.isStructureBlock(b.name)) {
           count += 1
         }
-        if (count >= threshold) return true
+        if (count >= threshold) {
+          result = true
+          break outer
+        }
       }
     }
   }
-  return false
+  if (botCache) {
+    if (botCache.size >= 64) botCache.clear()
+    botCache.set(cacheKey, { at: Date.now(), value: result })
+  }
+  return result
 }
 
 const EXIT_DIRS = [

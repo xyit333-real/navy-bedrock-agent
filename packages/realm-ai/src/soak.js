@@ -406,23 +406,18 @@ class SoakTestController {
     if (typeof bot?.findBlocks !== 'function') return false
     const blockIds = CROP_BLOCKS.map(n => bot.registry?.blocksByName?.[n]?.id).filter(Boolean)
     if (blockIds.length) {
-      const crops = bot.findBlocks({
-        matching: (b) => blockIds.includes(b.type) && isMatureCropBlock(b),
-        maxDistance: 24,
-        count: 1
-      })
-      if (crops.length) return true
+      const crops = bot.findBlocks({ matching: blockIds, maxDistance: 24, count: 24 })
+      if (crops.some((p) => {
+        const b = bot.blockAt?.(p)
+        return b && isMatureCropBlock(b)
+      })) return true
     }
     const counts = inventory.counts(bot)
     const hasSeeds = SEED_ITEMS.some(s => (counts[s] || 0) > 0)
     const farmId = bot.registry?.blocksByName?.farmland?.id
     if (hasSeeds && farmId) {
-      const empties = bot.findBlocks({
-        matching: (b) => b.type === farmId && bot.blockAt?.(b.position.offset(0, 1, 0))?.name === 'air',
-        maxDistance: 24,
-        count: 1
-      })
-      if (empties.length) return true
+      const empties = bot.findBlocks({ matching: farmId, maxDistance: 24, count: 24 })
+      if (empties.some((p) => bot.blockAt?.(p.offset(0, 1, 0))?.name === 'air')) return true
     }
     return false
   }

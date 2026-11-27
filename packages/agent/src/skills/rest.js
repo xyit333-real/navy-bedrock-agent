@@ -34,10 +34,16 @@ function bedItem (bot) {
   return bot.inventory.items().find((i) => i.name === 'bed' || /_bed$/.test(i.name)) ?? null
 }
 
+const bedNamesCache = new WeakMap()
+
 /** a bed block within `radius` (a bed head or foot; Bedrock: `bed`) */
 function bedNear (bot, radius = 32) {
   if (!bot?.registry?.blocksByName || typeof bot.findBlocks !== 'function') return null
-  const names = Object.keys(bot.registry.blocksByName).filter((n) => n === 'bed' || /_bed$/.test(n))
+  let names = bedNamesCache.get(bot.registry)
+  if (!names) {
+    names = Object.keys(bot.registry.blocksByName).filter((n) => n === 'bed' || /_bed$/.test(n))
+    bedNamesCache.set(bot.registry, names)
+  }
   if (!names.length) return null
   const p = world.findBlocks(bot, names, { maxDistance: radius, count: 1 })[0]
   return p ? bot.blockAt(p) : null

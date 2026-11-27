@@ -341,14 +341,22 @@ function underOpenSky (bot) {
   const feet = bot.entity.position.floored()
   // leaves do not count as a roof; water does until the head is out of it (climbUp swims up)
   const roof = (b) => world.isSolid(b) && !/leaves/.test(b.name)
-  const top = world.surfaceY(bot, feet.x, feet.z, { top: 319, bottom: feet.y - 1, ground: roof })
-  if (top !== null && top > feet.y) return false
+  for (let y = feet.y; y <= 319; y++) {
+    const b = bot.blockAt(new Vec3(feet.x, y, feet.z))
+    if (!b) break
+    if (roof(b)) return false
+  }
   if (world.isWater(bot.blockAt(bot.entity.position.offset(0, 1.62, 0).floored()))) return false
   // the bottom of an open shaft is not the surface: walled in on all four sides by ground higher than the head
   // (one high side is just a cliff)
+  const top = Math.min(319, feet.y + 24)
   return !world.HORIZONTAL.every((d) => {
-    const around = world.surfaceY(bot, feet.x + d.x, feet.z + d.z, { top: Math.min(319, feet.y + 24), bottom: feet.y - 1, ground: roof })
-    return around !== null && around > feet.y + 2
+    for (let y = feet.y + 2; y <= top; y++) {
+      const b = bot.blockAt(new Vec3(feet.x + d.x, y, feet.z + d.z))
+      if (!b) break
+      if (roof(b)) return true
+    }
+    return false
   })
 }
 
@@ -435,6 +443,11 @@ function safetyMsSince (safety, since) {
 
 /** whether any liquid is in the column above `y` (up to the top of the world) */
 function columnWet (bot, x, z, y) {
+  if (y + 2 <= 62) {
+    const sea = bot.blockAt(new Vec3(x, 62, z))
+    if (!sea) return false
+    if (world.isLiquid(sea)) return true
+  }
   for (let yy = y + 2; yy < 320; yy++) {
     const b = bot.blockAt(new Vec3(x, yy, z))
     if (!b) return false
@@ -445,15 +458,27 @@ function columnWet (bot, x, z, y) {
 
 /** the nearest column (≤ 16 blocks) with no liquid above the bot's level */
 function dryColumn (bot, feet, radius = 16) {
+  const wetMemo = new Map()
+  const isWet = (x, z) => {
+    const k = `${x},${z}`
+    if (!wetMemo.has(k)) wetMemo.set(k, columnWet(bot, x, z, feet.y))
+    return wetMemo.get(k)
+  }
   let best = null
-  for (let dx = -radius; dx <= radius; dx++) {
-    for (let dz = -radius; dz <= radius; dz++) {
-      const d = Math.abs(dx) + Math.abs(dz)
-      if (!d || (best && d >= best.d)) continue
-      if (columnWet(bot, feet.x + dx, feet.z + dz, feet.y)) continue
-      // and nothing liquid next to that column on the way up
-      if ([[1, 0], [-1, 0], [0, 1], [0, -1]].some(([ax, az]) => columnWet(bot, feet.x + dx + ax, feet.z + dz + az, feet.y))) continue
-      best = { x: feet.x + dx, z: feet.z + dz, d }
+  for (let r = 1; r <= radius; r++) {
+    if (best && r >= best.d) break
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dz = -r; dz <= r; dz++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue
+        const d = Math.abs(dx) + Math.abs(dz)
+        if (best && d >= best.d) continue
+        const x = feet.x + dx
+        const z = feet.z + dz
+        if (isWet(x, z)) continue
+        // and nothing liquid next to that column on the way up
+        if ([[1, 0], [-1, 0], [0, 1], [0, -1]].some(([ax, az]) => isWet(x + ax, z + az))) continue
+        best = { x, z, d }
+      }
     }
   }
   return best
@@ -682,4 +707,4 @@ const surfaceSkill = defineSkill('surface', (bot, args) => surface(bot, args), {
 const fishSkill = defineSkill('fish', (bot, args) => fish(bot, args), { description: 'fish with a rod on a shore (bot.fish)' })
 const escapeSkill = defineSkill('escape', (bot, args) => escape(bot, args), { description: 'out of the water, up to the sky, away from a spot (last-resort unstick)' })
 
-module.exports = { skills: { food: foodSkill, surface: surfaceSkill, fish: fishSkill, escape: escapeSkill }, food, surface, escape, fish, fishingSpot, nearestBank, swimToBank, climbUp, pillarStep, stairStepUp, swimUp, inWater, foodPoints, foodItems, safetyMsSince, underOpenSky, nearestPrey, PREY, COOKED }
+module.exports = { skills: { food: foodSkill, surface: surfaceSkill, fish: fishSkill, escape: escapeSkill }, food, surface, escape, fish, fishingSpot, nearestBank, swimToBank, climbUp, pillarStep, stairStepUp, swimUp, inWater, foodPoints, foodItems, safetyMsSince, underOpenSky, dryColumn, nearestPrey, PREY, COOKED }

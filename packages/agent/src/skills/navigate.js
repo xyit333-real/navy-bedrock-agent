@@ -43,31 +43,47 @@ function optimizePathfinder (bot) {
 
   if (typeof pathfinder.bestHarvestTool !== 'function') return
   const cache = new Map()
+  const hasInvEvents = typeof bot.inventory?.on === 'function'
+  let invVersion = 0
+  let cachedVersion = -1
+  let cachedTools = []
   let lastSig = ''
-  let lastSweep = 0
+  if (hasInvEvents) {
+    const bump = () => { invVersion++ }
+    bot.inventory.on('updateSlot', bump)
+    bot.on?.('entityEffect', (e) => { if (e === bot.entity) invVersion++ })
+    bot.on?.('entityEffectEnd', (e) => { if (e === bot.entity) invVersion++ })
+  }
   const digFn = bot._bedrock?.digging?.blockDigTime
   pathfinder.bestHarvestTool = (block) => {
-    const items = bot.inventory?.items?.() || []
-    const tools = []
-    let sig = ''
-    for (const item of items) {
-      if (item && TOOL_ITEM_RE.test(item.name || '')) {
-        tools.push(item)
-        sig += `${item.type}:${item.slot};`
+    if (hasInvEvents) {
+      if (cachedVersion !== invVersion) {
+        cache.clear()
+        cachedTools = (bot.inventory?.items?.() || []).filter((item) => item && TOOL_ITEM_RE.test(item.name || ''))
+        cachedVersion = invVersion
       }
-    }
-    const now = Date.now()
-    if (sig !== lastSig || now - lastSweep > 500) {
-      cache.clear()
-      lastSig = sig
-      lastSweep = now
+    } else {
+      const items = bot.inventory?.items?.() || []
+      const tools = []
+      let sig = ''
+      for (const item of items) {
+        if (item && TOOL_ITEM_RE.test(item.name || '')) {
+          tools.push(item)
+          sig += `${item.type}:${item.slot}:${item.enchants?.length || 0};`
+        }
+      }
+      if (sig !== lastSig) {
+        cache.clear()
+        lastSig = sig
+      }
+      cachedTools = tools
     }
     if (cache.has(block.type)) return cache.get(block.type)
 
     let bestTool = null
     let fastest = Number.MAX_VALUE
     const effects = bot.entity?.effects || {}
-    for (const tool of [null, ...tools]) {
+    for (const tool of [null, ...cachedTools]) {
       let digTime = Number.MAX_VALUE
       try {
         digTime = typeof digFn === 'function'
@@ -124,39 +140,45 @@ function isStructureBlock (name) {
 function movements (bot, overrides) {
   ensurePathfinder(bot)
   const { Movements } = pf()
-  if (!overrides && baseMovements.has(bot)) return baseMovements.get(bot)
-  const moves = new Movements(bot)
-  moves.canOpenDoors = true
-  moves.allowParkour = false // a missed jump in survival costs health; the gaps it saves are small
-  moves.allowSprinting = true
-  moves.allow1by1towers = false // avoid casually covering paths with dirt towers during normal navigation
-  moves.placeCost = 8 // strongly prefer walking existing terrain over placing blocks across paths
-  moves.maxDropDown = 3 // fall damage starts above 3 blocks
-  moves.digCost = 3 // keeps doors cheaper than breaking walls without causing A* cutoffs on natural terrain
-  moves.liquidCost = 10 // swimming is slow and long underwater stretches drown the bot
-  moves.allowFreeMotion = false
-  for (const b of Object.values(bot.registry.blocksByName || {})) {
-    if (b && isStructureBlock(b.name)) moves.blocksCantBreak.add(b.id)
-  }
-  const scaffold = []
-  for (const name of inventory.FILLER) {
-    const item = bot.registry.itemsByName[name]
-    if (item) scaffold.push(item.id)
-  }
-  moves.scafoldingBlocks = scaffold
-  // never dig through or place blocks inside protected zones (builds, paths, farms)
-  moves.exclusionAreasBreak.push((block) => world.isProtected(bot, block.position) ? 1000 : 0)
-  moves.exclusionAreasPlace.push((block) => world.isProtected(bot, block.position) ? 1000 : 0)
-  if (overrides) {
-    overrides = { ...overrides }
-    for (const k of ['exclusionAreasBreak', 'exclusionAreasPlace', 'exclusionAreasStep']) {
-      if (overrides[k]) { moves[k].push(...overrides[k]); delete overrides[k] }
+  let base = baseMovements.get(bot)
+  if (!base) {
+    base = new Movements(bot)
+    base.canOpenDoors = true
+    base.allowParkour = false // a missed jump in survival costs health; the gaps it saves are small
+    base.allowSprinting = true
+    base.allow1by1towers = false // avoid casually covering paths with dirt towers during normal navigation
+    base.placeCost = 8 // strongly prefer walking existing terrain over placing blocks across paths
+    base.maxDropDown = 3 // fall damage starts above 3 blocks
+    base.digCost = 3 // keeps doors cheaper than breaking walls without causing A* cutoffs on natural terrain
+    base.liquidCost = 10 // swimming is slow and long underwater stretches drown the bot
+    base.allowFreeMotion = false
+    for (const b of Object.values(bot.registry.blocksByName || {})) {
+      if (b && isStructureBlock(b.name)) base.blocksCantBreak.add(b.id)
     }
-    Object.assign(moves, overrides)
-  } else {
-    baseMovements.set(bot, moves)
+    const scaffold = []
+    for (const name of inventory.FILLER) {
+      const item = bot.registry.itemsByName[name]
+      if (item) scaffold.push(item.id)
+    }
+    base.scafoldingBlocks = scaffold
+    // never dig through or place blocks inside protected zones (builds, paths, farms)
+    base.exclusionAreasBreak.push((block) => world.isProtected(bot, block.position) ? 1000 : 0)
+    base.exclusionAreasPlace.push((block) => world.isProtected(bot, block.position) ? 1000 : 0)
+    baseMovements.set(bot, base)
   }
-  return moves
+  if (!overrides) return base
+  const clone = Object.assign(Object.create(Object.getPrototypeOf(base)), base)
+  clone.exclusionAreasBreak = (base.exclusionAreasBreak || []).slice()
+  clone.exclusionAreasPlace = (base.exclusionAreasPlace || []).slice()
+  clone.exclusionAreasStep = (base.exclusionAreasStep || []).slice()
+  clone.blocksCantBreak = new Set(base.blocksCantBreak || [])
+  clone.scafoldingBlocks = (base.scafoldingBlocks || []).slice()
+  const rest = { ...overrides }
+  for (const k of ['exclusionAreasBreak', 'exclusionAreasPlace', 'exclusionAreasStep']) {
+    if (rest[k]) { clone[k].push(...rest[k]); delete rest[k] }
+  }
+  Object.assign(clone, rest)
+  return clone
 }
 
 /** a pathfinder goal from a plain spec */

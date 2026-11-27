@@ -47,15 +47,22 @@ function sleep (ms, signal) {
   })
 }
 
+const storageMovementsCache = new WeakMap()
+
 function createStorageWalkMovements (bot) {
   navigate.ensurePathfinder(bot)
-  return navigate.movements(bot, {
+  if (storageMovementsCache.has(bot)) return storageMovementsCache.get(bot)
+  const moves = navigate.movements(bot, {
     canDig: false,
     allow1by1towers: false,
     allowSprinting: true,
     scafoldingBlocks: [],
     liquidCost: 4
   })
+  if (Array.isArray(moves?.exclusionAreasBreak)) {
+    storageMovementsCache.set(bot, moves)
+  }
+  return moves
 }
 
 /**

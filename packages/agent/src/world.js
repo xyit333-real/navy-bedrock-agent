@@ -45,7 +45,15 @@ function findBlocks (bot, names, { maxDistance = 64, count = 64, point, filter }
   const ids = blockIds(bot, names)
   if (!ids.length) return []
   const found = bot.findBlocks({ matching: ids, maxDistance, count: filter ? Math.max(count * 8, 256) : count, point })
-  return (filter ? found.filter(filter) : found).slice(0, count)
+  if (!filter) return found.slice(0, count)
+  const out = []
+  for (const p of found) {
+    if (filter(p)) {
+      out.push(p)
+      if (out.length >= count) break
+    }
+  }
+  return out
 }
 
 /** neighbours of `pos` holding lava (any face) */

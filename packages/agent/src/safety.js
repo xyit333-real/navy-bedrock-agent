@@ -766,17 +766,22 @@ class Safety extends EventEmitter {
     const bot = this.bot
     const here = bot.entity.position.floored()
     let best = null
-    for (let dx = -radius; dx <= radius; dx++) {
-      for (let dz = -radius; dz <= radius; dz++) {
-        for (let dy = -2; dy <= radius; dy++) {
-          const p = here.offset(dx, dy, dz)
-          const feet = bot.blockAt(p)
-          const head = bot.blockAt(p.offset(0, 1, 0))
-          if (!feet || !head || !world.isPassable(feet) || !world.isPassable(head)) continue
-          const below = bot.blockAt(p.offset(0, -1, 0))
-          if (!below || !(world.isSolid(below) || world.isWater(below))) continue
-          const d = Math.abs(dx) + Math.abs(dy) + Math.abs(dz)
-          if (!best || d < best.d) best = { p, d }
+    for (let r = 0; r <= radius; r++) {
+      if (best && r >= best.d) break
+      for (let dx = -r; dx <= r; dx++) {
+        for (let dz = -r; dz <= r; dz++) {
+          if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue
+          for (let dy = -2; dy <= radius; dy++) {
+            const d = Math.abs(dx) + Math.abs(dy) + Math.abs(dz)
+            if (best && d >= best.d) continue
+            const p = here.offset(dx, dy, dz)
+            const feet = bot.blockAt(p)
+            const head = bot.blockAt(p.offset(0, 1, 0))
+            if (!feet || !head || !world.isPassable(feet) || !world.isPassable(head)) continue
+            const below = bot.blockAt(p.offset(0, -1, 0))
+            if (!below || !(world.isSolid(below) || world.isWater(below))) continue
+            best = { p, d }
+          }
         }
       }
     }
