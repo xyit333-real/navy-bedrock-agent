@@ -1022,8 +1022,140 @@ describe('@bedboo/realm-ai soak & locator', () => {
         assert.strictEqual(res.ok, true, `${t} must pass in mock battery run: ${res.note}`)
         assert.strictEqual(ctrl.batteryResults.get(t)?.status, 'pass')
       }
+      const scoutDetail = ctrl.batteryResults.get('scout_sitrep_and_craft')?.detail || ''
+      assert.match(scoutDetail, /biome=plains/)
+      assert.doesNotMatch(scoutDetail, /sitrepLen=15\b/)
+
+      const origExecuteTool = brain.executeTool.bind(brain)
+      const navigateMod = require('@bedboo/agent/src/skills/navigate')
+      const origGoto = navigateMod.goto
+      const origEnsurePf = navigateMod.ensurePathfinder
+      const origMovements = navigateMod.movements
+      let movedBackAfterGo = false
+      brain.executeTool = async (name, args, opts) => {
+        if (name === 'manage_landmarks' && args?.action === 'go') {
+          const lm = mem.getLandmark(args.name, { dimension: bot.game?.dimension || 'overworld' })
+          if (!lm) return { ok: false, error: 'not found' }
+          bot.entity.position = new Vec3(lm.x, lm.y, lm.z)
+          return { ok: true, arrived: true }
+        }
+        return origExecuteTool(name, args, opts)
+      }
+      navigateMod.ensurePathfinder = () => {}
+      navigateMod.movements = () => ({ openable: new Set() })
+      // Simulate finally's return-to-anchor walk in landmark_save_go_cleanup moving bot back to (100,64,100)
+      navigateMod.goto = async (b) => {
+        movedBackAfterGo = true
+        b.entity.position = new Vec3(100, 64, 100)
+        return { ms: 1 }
+      }
+      try {
+        const lmRes = await ctrl._runBatteryTest('landmark_save_go_cleanup', bot, new AbortController().signal)
+        assert.strictEqual(lmRes.ok, true, `landmark_save_go_cleanup must pass: ${lmRes.note}`)
+        assert.strictEqual(movedBackAfterGo, true, 'expected finally walkToPosition to return bot to anchor')
+        const lmDetail = ctrl.batteryResults.get('landmark_save_go_cleanup')?.detail || ''
+        assert.match(lmDetail, /distTarget=0\.0m/)
+        assert.match(lmDetail, /removedAfter=true/)
+      } finally {
+        navigateMod.goto = origGoto
+        navigateMod.ensurePathfinder = origEnsurePf
+        navigateMod.movements = origMovements
+      }
     } finally {
       fs.rmSync(memPath, { force: true })
     }
+  })
+
+  it('detours laterally and caps unstick calls when followPlayer hits a river-bank water loop', async () => {
+    const { followPlayer } = require('../src/skills/navigation')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const { Vec3 } = require('vec3')
+
+    const origUnstick = navigateMod.unstick
+    const origDryNear = navigateMod.dryNear
+    const origEnsurePf = navigateMod.ensurePathfinder
+    const origMovements = navigateMod.movements
+
+    let unstickCalls = 0
+    const recordedGoals = []
+    const events = []
+    const ac = new AbortController()
+    const pathHandlers = []
+
+    navigateMod.ensurePathfinder = () => {}
+    navigateMod.movements = () => ({ openable: new Set() })
+    navigateMod.dryNear = (_b, wp) => wp
+    navigateMod.unstick = async () => {
+      unstickCalls++
+      return true
+    }
+
+    const bot = {
+      game: { dimension: 'overworld' },
+      entity: { position: new Vec3(1869.5, 62, 1692.5), yaw: 0, pitch: 0 },
+      entities: {},
+      players: {},
+      inventory: { items: () => [], slots: [], emptySlotCount: () => 36 },
+      registry: { blocksByName: {}, itemsByName: {} },
+      on: (ev, fn) => { if (ev === 'path_update') pathHandlers.push(fn) },
+      removeListener: () => {},
+      clearControlStates: () => {},
+      blockAt: (p) => {
+        const fx = Math.floor(p.x)
+        const fy = Math.floor(p.y)
+        const fz = Math.floor(p.z)
+        if (fy === 62 && fx === 1869 && fz === 1692) {
+          return { name: 'water', position: new Vec3(fx, fy, fz), boundingBox: 'empty', getProperties: () => ({}) }
+        }
+        return {
+          name: fy <= 61 ? 'grass_block' : 'air',
+          position: new Vec3(fx, fy, fz),
+          boundingBox: fy <= 61 ? 'block' : 'empty',
+          getProperties: () => ({})
+        }
+      },
+      _playerLocator: {
+        getLocation: () => ({ x: 2049, y: 64, z: 1692, dimension: 'overworld' })
+      },
+      pathfinder: {
+        setMovements: () => {},
+        setGoal: (g) => {
+          if (!g) return
+          recordedGoals.push(g)
+          if (recordedGoals.length >= 6) {
+            ac.abort()
+            return
+          }
+          setTimeout(() => {
+            for (const fn of pathHandlers) fn({ status: 'noPath' })
+          }, 15)
+        }
+      }
+    }
+
+    const guardTimer = setTimeout(() => ac.abort(), 8000)
+    try {
+      await followPlayer(
+        { bot, event: (k, d) => events.push({ k, d }) },
+        { username: 'lamerpy', protect: false, signal: ac.signal }
+      ).catch(() => {})
+    } finally {
+      clearTimeout(guardTimer)
+      navigateMod.unstick = origUnstick
+      navigateMod.dryNear = origDryNear
+      navigateMod.ensurePathfinder = origEnsurePf
+      navigateMod.movements = origMovements
+    }
+
+    assert.ok(recordedGoals.length >= 5, `expected >=5 leg goals recorded, got ${recordedGoals.length}`)
+    assert.strictEqual(unstickCalls, 2, `expected unstick capped at 2 before water-bank detour kicks in, got ${unstickCalls}`)
+    assert.ok(
+      recordedGoals.some((g) => Math.abs((g.z ?? 1692) - 1692) >= 15),
+      'expected lateral leg detour away from z=1692 after noPath/water stalls'
+    )
+    assert.ok(
+      events.some((e) => e.k === 'log' && /water-bank loop/.test(e.d?.msg || '')),
+      'expected water-bank loop diagnostic log event'
+    )
   })
 })

@@ -558,8 +558,9 @@ class SoakTestController {
         const sitrep = buildSitrep(this.brain.agent, { activeTask: 'battery scout', memory: mem })
         const craft = whatCanICraft(this.brain.agent, { item: 'torch', count: 4, includeStorage: true, memory: mem })
         const stalls = delta('physicsStalls')
-        const pass = Boolean(scan?.ok && sitrep && craft?.ok) && stalls === 0
-        const detail = `biome=${scan?.biome || '?'} creatures=${scan?.creatureCount ?? 0} sitrepLen=${String(sitrep || '').length} canCraftTorch=${Boolean(craft?.canCraft)} stalls=${stalls}`
+        const sitrepText = typeof sitrep === 'string' ? sitrep : (sitrep?.reply || '')
+        const pass = Boolean(scan?.ok && sitrep?.ok && sitrepText.length > 0 && craft?.ok) && stalls === 0
+        const detail = `biome=${scan?.currentBiome || sitrep?.biome || '?'} creatures=${scan?.totalCreatures ?? sitrep?.creatures ?? 0} sitrepLen=${sitrepText.length} canCraftTorch=${Boolean(craft?.canCraft)} stalls=${stalls}`
         return record(pass ? 'pass' : 'fail', detail)
       }
 
@@ -569,6 +570,7 @@ class SoakTestController {
         let saved = null
         let wentOk = false
         let goErr = ''
+        let distTarget = 999
         try {
           const saveRes = await this.brain.executeTool('manage_landmarks', {
             action: 'save',
@@ -589,6 +591,7 @@ class SoakTestController {
               return { ok: false }
             })
             wentOk = Boolean(goRes?.ok)
+            distTarget = bot.entity?.position ? distXZ(bot.entity.position, wpTarget) : 999
           }
         } finally {
           await this.brain.executeTool('manage_landmarks', { action: 'remove', name: testNameKey }, { signal }).catch(() => {
@@ -596,7 +599,6 @@ class SoakTestController {
           })
           await walkToPosition(this.brain.agent, anchor, { range: 5, goal: 'xz', timeout: 30000, signal, allowDigFallback: false }).catch(() => {})
         }
-        const distTarget = bot.entity?.position ? distXZ(bot.entity.position, wpTarget) : 999
         const pass = Boolean(saved && wentOk) && distTarget <= 12 && delta('physicsStalls') === 0
         const detail = `saved=${Boolean(saved)} wentOk=${wentOk} distTarget=${distTarget.toFixed(1)}m removedAfter=${!this.brain?.memory?.getLandmark?.(testNameKey)}${goErr ? ` err="${goErr.slice(0, 50)}"` : ''}`
         return record(pass ? 'pass' : 'fail', detail)

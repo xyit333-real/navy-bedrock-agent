@@ -436,6 +436,11 @@ async function followPlayer (agent, {
   let activeWpGoalId = null
   let activeWpPrevId = null
   let activeWpStallAt = 0
+  let legSideways = 0
+  let bestLegDist = Infinity
+  let lastLegTarget = null
+  let lastWaterUnstickPos = null
+  let waterLoopCount = 0
 
   const onPathUpdate = (r) => {
     if (r?.status === 'noPath' || r?.status === 'timeout') lastPathStatus = r.status
@@ -652,6 +657,18 @@ async function followPlayer (agent, {
       const dist = pos.distanceTo(targetPos)
       const targetDy = Math.abs(targetPos.y - pos.y)
       const trackingEntity = entity && targetPos === entity.position
+      if (!lastLegTarget || Math.hypot(targetPos.x - lastLegTarget.x, targetPos.z - lastLegTarget.z) > 20) {
+        lastLegTarget = targetPos.clone ? targetPos.clone() : new Vec3(targetPos.x, targetPos.y, targetPos.z)
+        bestLegDist = dist
+        legSideways = 0
+        waterLoopCount = 0
+        lastWaterUnstickPos = null
+      } else if (dist < bestLegDist - 8) {
+        bestLegDist = dist
+        legSideways = 0
+        waterLoopCount = 0
+        lastWaterUnstickPos = null
+      }
 
       // Route over learned 3D waypoint graph (e.g. mine staircases) when target is far or on another elevation
       let currentWpHop = null
@@ -707,6 +724,10 @@ async function followPlayer (agent, {
       if (dist <= range + 1.5) {
         lastMovedAt = now
         lastPathStatus = null
+        legSideways = 0
+        waterLoopCount = 0
+        lastWaterUnstickPos = null
+        bestLegDist = dist
       } else if (currentWpHop) {
         if (lastPathStatus === 'noPath' || lastPathStatus === 'timeout' || now - lastMovedAt > 8000) {
           lastPathStatus = null
@@ -729,11 +750,33 @@ async function followPlayer (agent, {
         if (dig.nearStructure(bot)) {
           await navigate.throughDoor(bot, pos.floored(), signal, targetPos).catch(() => {})
         } else {
-          if (usingTerrain) {
-            try { bot.pathfinder.setGoal(null) } catch {}
-            await navigate.unstick(bot, { signal, toward: targetPos, canDig: true }).catch(() => {})
+          const feetBlock = typeof bot.blockAt === 'function' ? bot.blockAt(pos.floored()) : null
+          const inWaterNow = Boolean(survive.inWater?.(bot) || (feetBlock && world.isWater(feetBlock)))
+          if (inWaterNow && (usingTerrain || waterLoopCount > 0)) {
+            const sameSpot = lastWaterUnstickPos && Math.hypot(pos.x - lastWaterUnstickPos.x, pos.z - lastWaterUnstickPos.z) <= 10
+            if (sameSpot) {
+              waterLoopCount++
+            } else {
+              waterLoopCount = 1
+              lastWaterUnstickPos = pos.clone()
+            }
           }
-          terrainUntil = Date.now() + 10000
+          if (activeMode === 'leg' || !trackingEntity || dist > 24 || inWaterNow) {
+            legSideways = (legSideways % 6) + 1
+          }
+          if (waterLoopCount >= 3) {
+            try { bot.pathfinder.setGoal(null) } catch {}
+            terrainUntil = 0
+            if (waterLoopCount === 3 || waterLoopCount === 6) {
+              agent.event?.('log', { msg: `follow: water-bank loop (${waterLoopCount}x) — detouring laterally (sideways=${legSideways})` })
+            }
+          } else {
+            if (usingTerrain) {
+              try { bot.pathfinder.setGoal(null) } catch {}
+              await navigate.unstick(bot, { signal, toward: targetPos, canDig: true }).catch(() => {})
+            }
+            terrainUntil = Date.now() + 10000
+          }
         }
         goalActive = false
       }
@@ -758,8 +801,21 @@ async function followPlayer (agent, {
           const dz = targetPos.z - pos.z
           const xz = Math.hypot(dx, dz) || 1
           const step = Math.min(20, xz)
-          const wx = pos.x + (dx / xz) * step
-          const wz = pos.z + (dz / xz) * step
+          let wx = pos.x + (dx / xz) * step
+          let wz = pos.z + (dz / xz) * step
+          if (legSideways > 0) {
+            const offset = legSideways <= 2 ? 16 : legSideways <= 4 ? 28 : 40
+            const side = (legSideways % 2 ? 1 : -1) * offset
+            wx += -(dz / xz) * side
+            wz += (dx / xz) * side
+          }
+          if (waterLoopCount < 3 && typeof bot.blockAt === 'function' && typeof navigate.dryNear === 'function') {
+            const dry = navigate.dryNear(bot, { x: wx, z: wz })
+            if (dry) {
+              wx = dry.x
+              wz = dry.z
+            }
+          }
           if (Math.abs(dy) > 6) {
             const wy = Math.round(pos.y + Math.sign(dy) * Math.min(12, Math.abs(dy)))
             bot.pathfinder.setGoal(new goals.GoalNear(wx, wy, wz, 3), false)
