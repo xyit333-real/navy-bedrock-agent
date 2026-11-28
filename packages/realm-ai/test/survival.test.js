@@ -1267,7 +1267,8 @@ describe('@bedboo/realm-ai survival & recovery', () => {
     const combatMod = require('@bedboo/agent/src/skills/combat')
     const agentInv = require('@bedboo/agent/src/inventory')
     const { walkToPosition, containerAction, stripMine } = require('../src/skills')
-    const { canFitItem } = require('../src/skills/containers')
+    const { surfaceIfNeededFor } = require('../src/skills/navigation')
+    const { canFitItem, computeTransferDelta } = require('../src/skills/containers')
 
     const origEnsure = navigateMod.ensurePathfinder
     const origMoves = navigateMod.movements
@@ -1536,6 +1537,66 @@ describe('@bedboo/realm-ai survival & recovery', () => {
       assert.strictEqual(smRes.deposited.raw_iron, 20)
       assert.strictEqual(smRes.depositedStone.cobblestone, 64)
       assert.strictEqual(smInv.filter(i => i.name === 'copper_pickaxe').length, 2)
+
+      // 6. Phase 2 precision guards:
+      //    - surfaceIfNeededFor skips digging to surface when known 3D stair waypoints exist
+      //    - solo walkToPosition self-learns stair span + reportWaypointEdgeFailure prunes blocked edge on 2nd failure
+      //    - computeTransferDelta returns 0 (never phantom count) on live Bedrock bots when 0 items move
+      //    - visitSupplyChest refuses out-of-range (>6m) openContainer when walk fails
+      let surfaceCalls = 0
+      await surfaceIfNeededFor({
+        bot: {
+          game: { dimension: 'overworld' },
+          entity: { position: new Vec3(1524.5, -59, 1760.5) },
+          blockAt: () => ({ name: 'deepslate', boundingBox: 'block' })
+        },
+        _memory: reloaded,
+        run: async (skill) => { if (skill === 'surface') surfaceCalls++ }
+      }, { x: 1611, y: 16, z: 1788 })
+      assert.strictEqual(surfaceCalls, 0, 'surfaceIfNeededFor must skip digging upward when waypoint path exists')
+
+      const soloMem = new MemoryStore(path.join(tmpDir, 'solo.json'))
+      const soloBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(100.5, 16, 100.5) },
+        blockAt: () => ({ name: 'air', boundingBox: 'empty' })
+      }
+      await walkToPosition({ bot: soloBot, _memory: soloMem }, { x: 120, y: 32, z: 100 }, { allowDigFallback: false })
+      const learned = soloMem.getWaypoints('overworld')
+      assert.strictEqual(learned.nodes.length, 2, 'solo multi-level walk should record connected start/end stair waypoints')
+      assert.strictEqual(learned.edges.length, 1)
+      assert.strictEqual(soloMem.reportWaypointEdgeFailure(learned.nodes[0].id, learned.nodes[1].id), false)
+      assert.strictEqual(soloMem.reportWaypointEdgeFailure(learned.nodes[0].id, learned.nodes[1].id), true, '2nd consecutive hop failure should prune blocked edge')
+      assert.strictEqual(soloMem.getWaypoints('overworld').edges.length, 0)
+
+      assert.strictEqual(computeTransferDelta({ _bedrock: {} }, 10, 10, 16, 'withdraw'), 0, 'live Bedrock bot with 0 inventory delta must report 0 moved')
+      assert.strictEqual(computeTransferDelta({ _bedrock: {} }, 20, 12, 16, 'deposit'), 8, 'live Bedrock bot reports exact delta moved')
+
+      // Out-of-range supply chest (>6m away when walk fails) must NOT call openContainer
+      let outOfRangeOpens = 0
+      navigateMod.goto = async () => { throw new Error('NoPath') }
+      const farBot = {
+        ...smBot,
+        entity: { position: new Vec3(1650.5, 16, 1788.5), yaw: 0 },
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => 2,
+          items: () => [{ type: 901, name: 'copper_pickaxe', count: 1 }, { type: 18, name: 'raw_iron', count: 20 }]
+        },
+        openContainer: async () => { outOfRangeOpens++; throw new Error('should not open from 39m away') }
+      }
+      await stripMine({
+        bot: farBot,
+        run: async () => { throw new Error('NoPath') }
+      }, {
+        ore: 'iron',
+        count: 32,
+        maxLength: 1,
+        direction: 'east',
+        supplyChest: { x: 1611, y: 16, z: 1788, dimension: 'overworld' },
+        depositThreshold: 16
+      })
+      assert.strictEqual(outOfRangeOpens, 0, 'visitSupplyChest must not call openContainer when >6 blocks away')
     } finally {
       navigateMod.ensurePathfinder = origEnsure
       navigateMod.movements = origMoves

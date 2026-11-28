@@ -4,8 +4,9 @@ const { isPreserveOrePickaxe } = require('./skill')
 
 /** items the bot carries: main inventory + hotbar, the off-hand and the armor slots too */
 function allItems (bot) {
-  const items = bot.inventory.items()
-  const extra = [bot.inventory.slots[45], ...[5, 6, 7, 8].map((s) => bot.inventory.slots[s])].filter(Boolean)
+  const items = bot.inventory?.items?.() || []
+  const slots = bot.inventory?.slots || []
+  const extra = [slots[45], ...[5, 6, 7, 8].map((s) => slots[s])].filter(Boolean)
   return items.concat(extra)
 }
 

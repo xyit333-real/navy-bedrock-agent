@@ -88,6 +88,7 @@ class MemoryStore {
     this._dirty = false
     this._lastLocSaveAt = 0
     this._lastCrumbSaveAt = 0
+    this._edgeFailures = new Map()
     this.data = {
       nicknames: {},
       notes: { ...DEFAULT_NOTES },
@@ -163,9 +164,7 @@ class MemoryStore {
         storage: cloneStorage(parsed.storage || DEFAULT_STORAGE),
         waypoints: cloneWaypoints(parsed.waypoints || DEFAULT_WAYPOINTS)
       }
-      if (!this.data.waypoints.nodes.length) {
-        this._seedWaypointsFromHubs()
-      }
+      this._seedWaypointsFromHubs()
       if (!hadRules) this.save()
     }
   }
@@ -694,14 +693,16 @@ class MemoryStore {
     const addEdge = (a, b) => {
       if (!a || !b || a === b) return
       const pair = a < b ? [a, b] : [b, a]
-      if (!wp.edges.some(([ea, eb]) => ea === pair[0] && eb === pair[1])) {
-        wp.edges.push(pair)
+      const existingIdx = wp.edges.findIndex(([ea, eb]) => ea === pair[0] && eb === pair[1])
+      if (existingIdx !== -1) {
+        wp.edges.splice(existingIdx, 1)
       }
+      wp.edges.push(pair)
     }
 
     if (connectFromId && connectFromId !== node.id) {
       const prev = wp.nodes.find(n => n.id === connectFromId && (n.dimension || 'overworld') === dim)
-      if (prev && Math.hypot(prev.x - node.x, prev.y - node.y, prev.z - node.z) <= 40) {
+      if (prev && Math.hypot(prev.x - node.x, prev.y - node.y, prev.z - node.z) <= 56) {
         addEdge(prev.id, node.id)
       }
     }
@@ -729,7 +730,21 @@ class MemoryStore {
       }
     }
     if (wp.edges.length > MAX_WAYPOINT_EDGES) {
-      wp.edges = wp.edges.slice(-MAX_WAYPOINT_EDGES)
+      const byId = new Map(wp.nodes.map(n => [n.id, n]))
+      let excessEdges = wp.edges.length - MAX_WAYPOINT_EDGES
+      const nextEdges = []
+      for (const pair of wp.edges) {
+        if (excessEdges > 0) {
+          const na = byId.get(pair[0])
+          const nb = byId.get(pair[1])
+          if (na?.kind === 'crumb' && nb?.kind === 'crumb') {
+            excessEdges--
+            continue
+          }
+        }
+        nextEdges.push(pair)
+      }
+      wp.edges = nextEdges.length > MAX_WAYPOINT_EDGES ? nextEdges.slice(-MAX_WAYPOINT_EDGES) : nextEdges
     }
 
     if (saveNow) {
@@ -739,6 +754,28 @@ class MemoryStore {
       }
     }
     return { ...node }
+  }
+
+  reportWaypointEdgeSuccess (idA, idB) {
+    if (!idA || !idB || idA === idB) return
+    const k = idA < idB ? `${idA}|${idB}` : `${idB}|${idA}`
+    this._edgeFailures?.delete(k)
+  }
+
+  reportWaypointEdgeFailure (idA, idB) {
+    if (!idA || !idB || idA === idB || !this.data.waypoints?.edges) return false
+    const pair = idA < idB ? [idA, idB] : [idB, idA]
+    const k = `${pair[0]}|${pair[1]}`
+    this._edgeFailures ||= new Map()
+    const fails = (this._edgeFailures.get(k) || 0) + 1
+    this._edgeFailures.set(k, fails)
+    if (fails < 2) return false
+    const idx = this.data.waypoints.edges.findIndex(([a, b]) => a === pair[0] && b === pair[1])
+    if (idx === -1) return false
+    this.data.waypoints.edges.splice(idx, 1)
+    this._edgeFailures.delete(k)
+    this.scheduleSave(2000)
+    return true
   }
 
   findWaypointPath (fromPos, toPos, { dimension = 'overworld', maxAttachDist = 36 } = {}) {

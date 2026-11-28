@@ -463,7 +463,7 @@ function runOnce (bot, goal, { ms, signal, stuckMs, noProgressMs = 30000 }) {
           bestDy = curDy
           lastProgress = now
           freshCellCount = 0
-        } else if (now - lastProgress > noProgressMs) {
+        } else if (!busy && now - lastProgress > noProgressMs) {
           const switchbackActive = Boolean(bot.pathfinder.isMoving?.()) && freshCellCount >= 6 && now - lastFreshAt < 4000
           if (!(switchbackActive && now - lastProgress < noProgressMs * 2.5)) {
             stopPathfinder(bot)

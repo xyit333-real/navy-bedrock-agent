@@ -11,7 +11,7 @@ const stations = require('@bedboo/agent/src/stations')
 const craftMod = require('@bedboo/agent/src/skills/craft')
 const { setPreserveOrePickaxe } = require('@bedboo/agent/src/skill')
 const { sleep, clampInt, findPlayer, CONTAINER_BLOCKS, MINED_VALUABLE_ITEMS, MINED_STONE_ITEMS, createWalkMovements, pickFillerItem, findPlacementRef } = require('./common')
-const { containerAction, canFitItem, buildMiningKitPlan } = require('./containers')
+const { containerAction, canFitItem, computeTransferDelta, buildMiningKitPlan } = require('./containers')
 const { discoverStorageContainers, withContainer } = require('../storage')
 const { walkToPosition, goToPlayer } = require('./navigation')
 const { maybeAutoPlaceTorch } = require('./lighting')
@@ -724,10 +724,12 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
               const beforeCnt = inventory.count(bot, stackName)
               await win.deposit(stack.type, stack.metadata ?? null, put, stack.nbt)
               const afterCnt = inventory.count(bot, stackName)
-              const moved = beforeCnt > afterCnt ? (beforeCnt - afterCnt) : put
-              depositedStoneTotals[stackName] = (depositedStoneTotals[stackName] || 0) + moved
-              depositedCount += moved
-              emptySlots -= Math.max(1, Math.ceil(moved / 64))
+              const moved = computeTransferDelta(bot, beforeCnt, afterCnt, put, 'deposit')
+              if (moved > 0) {
+                depositedStoneTotals[stackName] = (depositedStoneTotals[stackName] || 0) + moved
+                depositedCount += moved
+                emptySlots -= Math.max(1, Math.ceil(moved / 64))
+              }
             } catch (err) {
               if (/full|no space|destination full/i.test(err?.message || '')) break
               continue
@@ -791,6 +793,9 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       Math.floor(validSupplyChest.y ?? bot.entity?.position?.y ?? 0),
       Math.floor(validSupplyChest.z)
     )
+    if (bot.entity?.position && bot.entity.position.distanceTo(primaryVec.offset(0.5, 0.5, 0.5)) > 6.0) {
+      return false
+    }
     const primaryBlock = typeof bot.blockAt === 'function' ? bot.blockAt(primaryVec) : null
     if (!primaryBlock || !CONTAINER_BLOCKS.includes(primaryBlock.name) || typeof bot.openContainer !== 'function') {
       return false
@@ -800,7 +805,38 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
     let touched = false
     let depositedAny = false
     let primaryStoneDeposited = 0
+    let skippedForSpace = false
     const hadSurplusStone = deposit && depositStone !== false && getSurplusStonePlan().length > 0
+
+    const restockFromWindow = async (openWin) => {
+      const prevCoal = inventory.count(bot, 'coal')
+      const contents = (openWin.containerItems?.() || []).filter(Boolean)
+      const desiredList = buildMiningKitPlan(bot, contents, { mode: 'mining_kit' })
+      let withdrewCount = 0
+      let spaceBlocked = false
+      for (const { stack, want } of desiredList) {
+        if (signal?.aborted) break
+        if (!canFitItem(bot, stack.name, stack.stackSize || 64)) {
+          spaceBlocked = true
+          continue
+        }
+        const take = Math.min(stack.count || 1, want)
+        if (take <= 0) continue
+        const stackName = stack.name
+        try {
+          const beforeCnt = inventory.count(bot, stackName)
+          await openWin.withdraw(stack.type, stack.metadata ?? null, take, stack.nbt)
+          const afterCnt = inventory.count(bot, stackName)
+          const moved = computeTransferDelta(bot, beforeCnt, afterCnt, take, 'withdraw')
+          if (moved > 0) withdrewCount += moved
+        } catch {}
+      }
+      const afterCoal = inventory.count(bot, 'coal')
+      if (afterCoal > prevCoal) {
+        startValuables.coal = (startValuables.coal || 0) + (afterCoal - prevCoal)
+      }
+      return { withdrewCount, spaceBlocked }
+    }
 
     let win = null
     try {
@@ -820,9 +856,11 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
             const beforeCnt = inventory.count(bot, stackName)
             await win.deposit(stack.type, stack.metadata ?? null, put, stack.nbt)
             const afterCnt = inventory.count(bot, stackName)
-            const moved = beforeCnt > afterCnt ? (beforeCnt - afterCnt) : put
-            depositedTotals[stackName] = (depositedTotals[stackName] || 0) + moved
-            valMoved += moved
+            const moved = computeTransferDelta(bot, beforeCnt, afterCnt, put, 'deposit')
+            if (moved > 0) {
+              depositedTotals[stackName] = (depositedTotals[stackName] || 0) + moved
+              valMoved += moved
+            }
           } catch (err) {
             if (/full|no space|destination full/i.test(err?.message || '')) break
             continue
@@ -853,10 +891,12 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
                   const beforeCnt = inventory.count(bot, stackName)
                   await win.deposit(stack.type, stack.metadata ?? null, put, stack.nbt)
                   const afterCnt = inventory.count(bot, stackName)
-                  const moved = beforeCnt > afterCnt ? (beforeCnt - afterCnt) : put
-                  depositedStoneTotals[stackName] = (depositedStoneTotals[stackName] || 0) + moved
-                  primaryStoneDeposited += moved
-                  slotBudget -= Math.max(1, Math.ceil(moved / 64))
+                  const moved = computeTransferDelta(bot, beforeCnt, afterCnt, put, 'deposit')
+                  if (moved > 0) {
+                    depositedStoneTotals[stackName] = (depositedStoneTotals[stackName] || 0) + moved
+                    primaryStoneDeposited += moved
+                    slotBudget -= Math.max(1, Math.ceil(moved / 64))
+                  }
                 } catch (err) {
                   if (/full|no space|destination full/i.test(err?.message || '')) break
                   continue
@@ -869,32 +909,12 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
 
       // 3. Restock mining_kit in the exact same open container window
       if (restock && restockFromSupply && !restockEmpty && !signal?.aborted && needsSupplyRestock()) {
-        const prevCoal = inventory.count(bot, 'coal')
-        const contents = (win.containerItems?.() || []).filter(Boolean)
-        const desiredList = buildMiningKitPlan(bot, contents, { mode: 'mining_kit' })
-        let withdrewCount = 0
-        for (const { stack, want } of desiredList) {
-          if (signal?.aborted) break
-          if (!canFitItem(bot, stack.name, stack.stackSize || 64)) continue
-          const take = Math.min(stack.count || 1, want)
-          if (take <= 0) continue
-          const stackName = stack.name
-          try {
-            const beforeCnt = inventory.count(bot, stackName)
-            await win.withdraw(stack.type, stack.metadata ?? null, take, stack.nbt)
-            const afterCnt = inventory.count(bot, stackName)
-            const moved = afterCnt > beforeCnt ? (afterCnt - beforeCnt) : take
-            withdrewCount += moved
-          } catch {}
-        }
+        const { withdrewCount, spaceBlocked } = await restockFromWindow(win)
+        skippedForSpace = spaceBlocked
         if (withdrewCount > 0) {
           touched = true
-        } else {
+        } else if (!spaceBlocked) {
           restockEmpty = true
-        }
-        const afterCoal = inventory.count(bot, 'coal')
-        if (afterCoal > prevCoal) {
-          startValuables.coal = (startValuables.coal || 0) + (afterCoal - prevCoal)
         }
       }
     } catch {} finally {
@@ -904,13 +924,10 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       }
     }
 
-    if (restock && restockFromSupply && !signal?.aborted) {
-      await combat.equipForCombat(bot, { armor: true, shield: true }).catch(() => {})
-    }
-
     // 4. Overflow remaining surplus stone into adjacent chests within 5 blocks (if any)
+    let stoneMoved = false
     if (deposit && depositStone !== false && hadSurplusStone && !signal?.aborted) {
-      const stoneMoved = await depositOverflowStoneAtAdjacent(primaryVec, primaryStoneDeposited)
+      stoneMoved = await depositOverflowStoneAtAdjacent(primaryVec, primaryStoneDeposited)
       if (stoneMoved) {
         touched = true
         depositedAny = true
@@ -919,6 +936,37 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       stoneStationFull = false
       touched = true
       depositedAny = true
+    }
+
+    // 5. If inventory was 100% full before adjacent stone overflow freed slots, complete skipped tool restock now
+    if (
+      skippedForSpace &&
+      stoneMoved &&
+      restock &&
+      restockFromSupply &&
+      !restockEmpty &&
+      !signal?.aborted &&
+      needsSupplyRestock() &&
+      bot.entity?.position &&
+      bot.entity.position.distanceTo(primaryVec.offset(0.5, 0.5, 0.5)) <= 6.0
+    ) {
+      let retryWin = null
+      try {
+        if (agent.safety?.busy) await agent.safety.idle(signal).catch(() => {})
+        retryWin = await bot.openContainer(primaryBlock)
+        const { withdrewCount, spaceBlocked } = await restockFromWindow(retryWin)
+        if (withdrewCount > 0) touched = true
+        else if (!spaceBlocked) restockEmpty = true
+      } catch {} finally {
+        if (retryWin) {
+          await Promise.resolve(retryWin.close?.()).catch(() => {})
+          await sleep(80, signal)
+        }
+      }
+    }
+
+    if (restock && restockFromSupply && !signal?.aborted) {
+      await combat.equipForCombat(bot, { armor: true, shield: true }).catch(() => {})
     }
 
     if (depositedAny) depositTrips++

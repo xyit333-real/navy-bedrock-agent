@@ -132,6 +132,9 @@ async function walkToPosition (agent, position, { range = 2, goal = 'near', time
   const mem = memory || agent?._memory || null
   const dim = bot.game?.dimension || 'overworld'
   const here = bot.entity?.position
+  const startOrigin = here?.clone ? here.clone() : (here ? new Vec3(here.x, here.y, here.z) : null)
+  const deadline = Date.now() + timeout
+  const timeLeft = () => Math.max(5000, deadline - Date.now())
   const destVec = new Vec3(Math.floor(position.x), Math.floor(position.y ?? here?.y ?? 64), Math.floor(position.z))
   const inProtectedBase = Boolean(
     (here && world.isProtected(bot, here.floored())) ||
@@ -139,7 +142,20 @@ async function walkToPosition (agent, position, { range = 2, goal = 'near', time
   )
   const effectiveDigFallback = allowDigFallback && !inProtectedBase
 
+  const maybeRecordWalkedSpan = (fromP, toP) => {
+    if (!mem || typeof mem.recordWaypoint !== 'function' || !fromP || !toP || bot.vehicle) return
+    const movedXZ = Math.hypot(toP.x - fromP.x, toP.z - fromP.z)
+    const movedY = Math.abs(toP.y - fromP.y)
+    const moved3D = Math.hypot(movedXZ, movedY)
+    if (moved3D <= 54 && (movedXZ >= 18 || movedY >= 8)) {
+      const kind = movedY >= 6 ? 'stair' : 'crumb'
+      const startWp = mem.recordWaypoint({ x: fromP.x, y: fromP.y, z: fromP.z, dimension: dim, kind, saveNow: false })
+      mem.recordWaypoint({ x: toP.x, y: toP.y, z: toP.z, dimension: dim, kind, connectFromId: startWp?.id })
+    }
+  }
+
   // Route hop-by-hop over learned 3D waypoint graph for long or multi-level journeys (e.g. mine staircases)
+  let routedViaWaypoints = false
   if (useWaypoints && mem && typeof mem.findWaypointPath === 'function' && here) {
     const startDistXZ = Math.hypot(destVec.x - here.x, destVec.z - here.z)
     const startDy = Math.abs(destVec.y - here.y)
@@ -147,23 +163,41 @@ async function walkToPosition (agent, position, { range = 2, goal = 'near', time
     if (startDist3D > 36 || startDy > 14) {
       const hops = mem.findWaypointPath(here, destVec, { dimension: dim })
       if (hops.length) {
-        const perHopTimeout = Math.min(35000, Math.max(15000, Math.floor(timeout / (hops.length + 1))))
-        for (const hop of hops) {
-          if (signal?.aborted) break
+        routedViaWaypoints = true
+        let prevHopId = null
+        if (typeof mem.getWaypoints === 'function') {
+          const nearStart = (mem.getWaypoints(dim).nodes || []).find(n => Math.hypot(n.x - here.x, n.y - here.y, n.z - here.z) <= 8)
+          if (nearStart) prevHopId = nearStart.id
+        }
+        for (let hi = 0; hi < hops.length; hi++) {
+          if (signal?.aborted || Date.now() >= deadline) break
+          const hop = hops[hi]
           const curP = bot.entity?.position
-          if (curP && Math.hypot(hop.x - curP.x, hop.y - curP.y, hop.z - curP.z) <= 3.5) continue
+          if (curP && Math.hypot(hop.x - curP.x, hop.y - curP.y, hop.z - curP.z) <= 3.5) {
+            if (prevHopId) mem.reportWaypointEdgeSuccess?.(prevHopId, hop.id)
+            prevHopId = hop.id
+            continue
+          }
+          const hopDy = curP ? Math.abs(hop.y - curP.y) : 0
+          const remLegs = Math.max(1, hops.length - hi + 1)
+          const hopBudget = hopDy > 10
+            ? Math.min(45000, timeLeft())
+            : Math.min(35000, Math.max(15000, Math.floor(timeLeft() / remLegs)))
           try {
             await walkToPosition(agent, hop, {
               range: 3,
               goal: 'near',
-              timeout: perHopTimeout,
+              timeout: hopBudget,
               signal,
               allowDigFallback: false,
               useWaypoints: false,
               memory: mem
             })
+            if (prevHopId) mem.reportWaypointEdgeSuccess?.(prevHopId, hop.id)
+            prevHopId = hop.id
           } catch (err) {
             if (signal?.aborted || err?.code === 'ABORTED' || /preempted|aborted/i.test(err?.message || '')) throw err
+            if (prevHopId) mem.reportWaypointEdgeFailure?.(prevHopId, hop.id)
             break
           }
         }
@@ -172,8 +206,10 @@ async function walkToPosition (agent, position, { range = 2, goal = 'near', time
   }
 
   const curHere = bot.entity?.position || here
+  const legStart = curHere?.clone ? curHere.clone() : (curHere ? new Vec3(curHere.x, curHere.y, curHere.z) : null)
   const distXZ = curHere ? Math.hypot(position.x - curHere.x, position.z - curHere.z) : 0
   const distY = curHere ? Math.abs(destVec.y - curHere.y) : 0
+  const remTimeout = routedViaWaypoints ? timeLeft() : timeout
   if (distXZ > 48) {
     if (effectiveDigFallback) {
       if (dig.nearStructure(bot) || world.isProtected(bot, curHere?.floored?.())) {
@@ -181,23 +217,24 @@ async function walkToPosition (agent, position, { range = 2, goal = 'near', time
           if (signal?.aborted || err?.code === 'ABORTED') throw err
         })
       }
-      return runAgentSkill(agent, 'navigate', { position, range, goal, timeout }, { signal, timeout })
+      return runAgentSkill(agent, 'navigate', { position, range, goal, timeout: remTimeout }, { signal, timeout: remTimeout })
     }
     const walkMovesLong = createWalkMovements(bot)
     const r = await navigate.goto(bot, navigate.goalFor({ position, range, goal }, bot), {
       signal,
       movements: walkMovesLong,
-      timeout,
+      timeout: remTimeout,
       attempts: 2,
       legs: true,
       escape: false
     })
     const p = bot.entity.position
+    if (useWaypoints) maybeRecordWalkedSpan(legStart || startOrigin, p)
     return { reached: true, position: { x: p.x, y: p.y, z: p.z }, ms: r.ms }
   }
 
   const walkMoves = createWalkMovements(bot)
-  const shortTimeout = distY > 14 ? Math.min(timeout, 45000) : Math.min(timeout, 12000)
+  const shortTimeout = distY > 14 ? Math.min(remTimeout, 45000) : Math.min(remTimeout, 12000)
   const shortAttempts = distY > 14 ? 2 : 1
   try {
     const r = await navigate.goto(bot, navigate.goalFor({ position, range, goal }, bot), {
@@ -209,11 +246,12 @@ async function walkToPosition (agent, position, { range = 2, goal = 'near', time
       escape: false
     })
     const p = bot.entity.position
+    if (useWaypoints) maybeRecordWalkedSpan(legStart || startOrigin, p)
     return { reached: true, position: { x: p.x, y: p.y, z: p.z }, ms: r.ms }
   } catch (err) {
     if (signal?.aborted || err?.code === 'ABORTED' || /preempted|aborted/i.test(err?.message || '')) throw err
     if (!effectiveDigFallback) throw err
-    return runAgentSkill(agent, 'navigate', { position, range, goal, timeout }, { signal, timeout })
+    return runAgentSkill(agent, 'navigate', { position, range, goal, timeout: remTimeout }, { signal, timeout: remTimeout })
   }
 }
 
@@ -255,6 +293,7 @@ async function followPlayer (agent, {
   const wpMem = memory || agent?._memory || null
   let lastCrumbPos = bot.entity?.position?.clone?.() || null
   let lastCrumbId = null
+  let lastCrumbDim = bot.game?.dimension || 'overworld'
 
   const onPathUpdate = (r) => {
     if (r?.status === 'noPath' || r?.status === 'timeout') lastPathStatus = r.status
@@ -283,20 +322,39 @@ async function followPlayer (agent, {
 
       // Auto-record 3D breadcrumb waypoints while following players (especially up/down mine staircases)
       if (wpMem && typeof wpMem.recordWaypoint === 'function' && !bot.vehicle && pos) {
+        const curDim = bot.game?.dimension || 'overworld'
+        if (curDim !== lastCrumbDim || (lastCrumbPos && pos.distanceTo(lastCrumbPos) > 48)) {
+          lastCrumbPos = pos.clone()
+          lastCrumbId = null
+          lastCrumbDim = curDim
+        }
         const horizMoved = lastCrumbPos ? Math.hypot(pos.x - lastCrumbPos.x, pos.z - lastCrumbPos.z) : Infinity
         const vertMoved = lastCrumbPos ? Math.abs(pos.y - lastCrumbPos.y) : Infinity
         if (horizMoved >= 18 || vertMoved >= 8) {
+          const kind = vertMoved >= 6 ? 'stair' : 'crumb'
+          if (!lastCrumbId && lastCrumbPos) {
+            const anchor = wpMem.recordWaypoint({
+              x: lastCrumbPos.x,
+              y: lastCrumbPos.y,
+              z: lastCrumbPos.z,
+              dimension: curDim,
+              kind,
+              saveNow: false
+            })
+            lastCrumbId = anchor?.id || null
+          }
           const wp = wpMem.recordWaypoint({
             x: pos.x,
             y: pos.y,
             z: pos.z,
-            dimension: bot.game?.dimension || 'overworld',
-            kind: vertMoved >= 6 ? 'stair' : 'crumb',
+            dimension: curDim,
+            kind,
             connectFromId: lastCrumbId
           })
           if (wp) {
             lastCrumbPos = pos.clone()
             lastCrumbId = wp.id
+            lastCrumbDim = curDim
           }
         }
       }
@@ -581,6 +639,11 @@ async function surfaceIfNeededFor (agent, targetPos, signal) {
   const distXZ = Math.hypot((targetPos.x ?? 0) - bot.entity.position.x, (targetPos.z ?? 0) - bot.entity.position.z)
   if (hasTargetY && targetPos.y < 40 && myY < 40 && targetPos.y - myY <= 24 && distXZ <= 128) return
   if (hasTargetY && targetPos.y < myY - 6 && distXZ <= 96) return
+  const mem = agent?._memory || null
+  if (mem && typeof mem.findWaypointPath === 'function') {
+    const knownHops = mem.findWaypointPath(bot.entity.position, targetPos, { dimension: bot.game?.dimension || 'overworld' })
+    if (knownHops.length > 0) return
+  }
   if (((hasTargetY && targetPos.y - myY > 10) || (distXZ > 48 && (!hasTargetY || targetPos.y >= 40))) && !survive.underOpenSky(bot)) {
     await runAgentSkill(agent, 'surface', {}, { signal, timeout: 120000 }).catch(() => {})
   }

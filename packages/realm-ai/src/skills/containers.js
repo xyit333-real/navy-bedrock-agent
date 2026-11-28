@@ -135,6 +135,13 @@ function canFitItem (bot, itemName, stackSize = 64) {
   return (bot?.inventory?.items?.() || []).some(it => it && it.name === itemName && (it.count || 0) < (it.stackSize || stackSize))
 }
 
+function computeTransferDelta (bot, beforeCnt, afterCnt, requested, dir = 'withdraw') {
+  const raw = dir === 'withdraw' ? (afterCnt - beforeCnt) : (beforeCnt - afterCnt)
+  if (raw > 0) return raw
+  if (bot?._client || bot?._bedrock) return 0
+  return requested
+}
+
 function buildMiningKitPlan (bot, contents = [], { mode = 'essentials' } = {}) {
   const carriedCounts = inventory.counts(bot)
   const slots = bot.inventory?.slots || []
@@ -284,10 +291,12 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
             const beforeCnt = inventory.count(bot, stName)
             await win.withdraw(st.type, st.metadata ?? null, take, st.nbt)
             const afterCnt = inventory.count(bot, stName)
-            const moved = afterCnt > beforeCnt ? (afterCnt - beforeCnt) : take
-            withdrewFood[stName] = (withdrewFood[stName] || 0) + moved
-            remainingFood -= moved
-            tookReady += moved
+            const moved = computeTransferDelta(bot, beforeCnt, afterCnt, take, 'withdraw')
+            if (moved > 0) {
+              withdrewFood[stName] = (withdrewFood[stName] || 0) + moved
+              remainingFood -= moved
+              tookReady += moved
+            }
           } catch {}
         }
         let tookRaw = 0
@@ -301,10 +310,12 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
             const beforeCnt = inventory.count(bot, stName)
             await win.withdraw(st.type, st.metadata ?? null, take, st.nbt)
             const afterCnt = inventory.count(bot, stName)
-            const moved = afterCnt > beforeCnt ? (afterCnt - beforeCnt) : take
-            withdrewFood[stName] = (withdrewFood[stName] || 0) + moved
-            remainingFood -= moved
-            tookRaw += moved
+            const moved = computeTransferDelta(bot, beforeCnt, afterCnt, take, 'withdraw')
+            if (moved > 0) {
+              withdrewFood[stName] = (withdrewFood[stName] || 0) + moved
+              remainingFood -= moved
+              tookRaw += moved
+            }
           } catch {}
         }
         if (tookRaw > 0 && inventory.count(bot, 'coal') + inventory.count(bot, 'charcoal') < 4) {
@@ -318,9 +329,11 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
               const beforeCnt = inventory.count(bot, stName)
               await win.withdraw(st.type, st.metadata ?? null, take, st.nbt)
               const afterCnt = inventory.count(bot, stName)
-              const moved = afterCnt > beforeCnt ? (afterCnt - beforeCnt) : take
-              withdrewFood[stName] = (withdrewFood[stName] || 0) + moved
-              break
+              const moved = computeTransferDelta(bot, beforeCnt, afterCnt, take, 'withdraw')
+              if (moved > 0) {
+                withdrewFood[stName] = (withdrewFood[stName] || 0) + moved
+                break
+              }
             } catch {}
           }
         }
@@ -347,8 +360,8 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
             const beforeCnt = inventory.count(bot, stackName)
             await win.withdraw(stack.type, stack.metadata ?? null, take, stack.nbt)
             const afterCnt = inventory.count(bot, stackName)
-            const moved = afterCnt > beforeCnt ? (afterCnt - beforeCnt) : take
-            withdrew[stackName] = (withdrew[stackName] || 0) + moved
+            const moved = computeTransferDelta(bot, beforeCnt, afterCnt, take, 'withdraw')
+            if (moved > 0) withdrew[stackName] = (withdrew[stackName] || 0) + moved
           } catch {}
         }
         await combat.equipForCombat(bot, { armor: true, shield: true }).catch(() => {})
@@ -381,9 +394,11 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
           const beforeCnt = inventory.count(bot, stackName)
           await win.withdraw(stack.type, stack.metadata ?? null, take, stack.nbt)
           const afterCnt = inventory.count(bot, stackName)
-          const moved = afterCnt > beforeCnt ? (afterCnt - beforeCnt) : take
-          withdrew[stackName] = (withdrew[stackName] || 0) + moved
-          remainingBudget -= moved
+          const moved = computeTransferDelta(bot, beforeCnt, afterCnt, take, 'withdraw')
+          if (moved > 0) {
+            withdrew[stackName] = (withdrew[stackName] || 0) + moved
+            remainingBudget -= moved
+          }
         } catch (err) {
           if (Object.keys(withdrew).length === 0) {
             return { ok: false, error: err.message }
@@ -516,9 +531,11 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
           const beforeCnt = inventory.count(bot, stackName)
           await win.deposit(stack.type, stack.metadata ?? null, put, stack.nbt)
           const afterCnt = inventory.count(bot, stackName)
-          const moved = beforeCnt > afterCnt ? (beforeCnt - afterCnt) : put
-          deposited[stackName] = (deposited[stackName] || 0) + moved
-          remainingBudget -= moved
+          const moved = computeTransferDelta(bot, beforeCnt, afterCnt, put, 'deposit')
+          if (moved > 0) {
+            deposited[stackName] = (deposited[stackName] || 0) + moved
+            remainingBudget -= moved
+          }
         } catch (err) {
           if (/full|no space|destination full/i.test(err?.message || '')) break
           continue
@@ -619,6 +636,7 @@ module.exports = {
   dropItems,
   summarizeContainerItems,
   canFitItem,
+  computeTransferDelta,
   buildMiningKitPlan,
   containerAction,
   tidyInventory

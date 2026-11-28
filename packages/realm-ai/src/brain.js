@@ -60,6 +60,7 @@ class RealmBrain {
     this.llm = llm
     this.config = config
     this.memory = memory || new MemoryStore()
+    if (this.agent) this.agent._memory = this.memory
     this.log = log
     this.mode = 'idle'
     this.activeTaskLabel = null
