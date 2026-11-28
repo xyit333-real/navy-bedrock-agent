@@ -25,6 +25,55 @@ const DEFAULT_STORAGE = {
 const DEFAULT_WAYPOINTS = { nodes: [], edges: [] }
 const MAX_WAYPOINT_NODES = 64
 const MAX_WAYPOINT_EDGES = 192
+const MAX_NOTES = 40
+const MAX_SPAWNER_NOTES = 12
+const MAX_PLAYER_LOCATIONS = 32
+const PLAYER_LOCATION_TTL_MS = 14 * 24 * 60 * 60 * 1000
+const PINNED_NOTE_KEYS = new Set([
+  'proximity_protocol',
+  'door_protocol',
+  'home_bed',
+  'my_chest',
+  'home_chest',
+  'personal_chest',
+  'home_location',
+  'chest_room_center',
+  'mine_entrance_stairs'
+])
+
+function pruneNotesObject (notes = {}) {
+  const out = { ...(notes || {}) }
+  const spawnerKeys = Object.keys(out).filter(k => /^spawner_/i.test(k))
+  while (spawnerKeys.length > MAX_SPAWNER_NOTES) {
+    const oldest = spawnerKeys.shift()
+    delete out[oldest]
+  }
+  const allKeys = Object.keys(out)
+  if (allKeys.length > MAX_NOTES) {
+    const evictable = allKeys.filter(k => !PINNED_NOTE_KEYS.has(k))
+    let excess = allKeys.length - MAX_NOTES
+    for (const k of evictable) {
+      if (excess <= 0) break
+      delete out[k]
+      excess--
+    }
+  }
+  return out
+}
+
+function prunePlayerLocations (locs = {}, now = Date.now()) {
+  const entries = Object.entries(locs || {}).filter(([, v]) => v && Number.isFinite(v.x) && Number.isFinite(v.z))
+  let fresh = entries.length > 8
+    ? entries.filter(([, v]) => !Number.isFinite(v.updatedAt) || (now - v.updatedAt) <= PLAYER_LOCATION_TTL_MS)
+    : entries
+  if (fresh.length > MAX_PLAYER_LOCATIONS) {
+    fresh = fresh
+      .slice()
+      .sort((a, b) => (Number(b[1]?.updatedAt) || 0) - (Number(a[1]?.updatedAt) || 0))
+      .slice(0, MAX_PLAYER_LOCATIONS)
+  }
+  return Object.fromEntries(fresh)
+}
 
 function cloneWaypoints (w = {}) {
   const nodes = Array.isArray(w?.nodes)
@@ -86,6 +135,9 @@ class MemoryStore {
     this.filePath = filePath
     this._saveTimer = null
     this._dirty = false
+    this._saveSeq = 0
+    this._asyncPending = 0
+    this._asyncSaveQueue = Promise.resolve()
     this._lastLocSaveAt = 0
     this._lastCrumbSaveAt = 0
     this._edgeFailures = new Map()
@@ -150,9 +202,9 @@ class MemoryStore {
       }
       this.data = {
         nicknames: { ...(parsed.nicknames || {}) },
-        notes: { ...DEFAULT_NOTES, ...(parsed.notes || {}) },
+        notes: pruneNotesObject({ ...DEFAULT_NOTES, ...(parsed.notes || {}) }),
         rules: cleanRules,
-        playerLocations: { ...(parsed.playerLocations || {}) },
+        playerLocations: prunePlayerLocations(parsed.playerLocations || {}),
         lastBed: parsed.lastBed && Number.isFinite(parsed.lastBed.x) ? { ...parsed.lastBed } : null,
         mineEntrance: parsed.mineEntrance && Number.isFinite(parsed.mineEntrance.x) ? { ...parsed.mineEntrance } : null,
         mineSupplyChest: parsed.mineSupplyChest && Number.isFinite(parsed.mineSupplyChest.x) ? { ...parsed.mineSupplyChest } : null,
@@ -194,6 +246,7 @@ class MemoryStore {
       this._saveTimer = null
     }
     this._dirty = false
+    this._saveSeq++
     const payload = JSON.stringify(this.data, null, 2)
     const tmpPath = `${this.filePath}.tmp`
     const bakPath = `${this.filePath}.bak`
@@ -215,18 +268,62 @@ class MemoryStore {
     }
   }
 
+  /**
+   * Non-blocking atomic disk write for debounced/background updates so Bedrock physics ticks never hitch on I/O.
+   */
+  saveAsync () {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer)
+      this._saveTimer = null
+    }
+    this._dirty = false
+    const seq = ++this._saveSeq
+    const payload = JSON.stringify(this.data, null, 2)
+    const filePath = this.filePath
+    const tmpPath = `${filePath}.async.${seq}.tmp`
+    const bakPath = `${filePath}.bak`
+    this._asyncPending++
+    const run = async () => {
+      try {
+        if (seq !== this._saveSeq) return
+        await fs.promises.mkdir(path.dirname(filePath), { recursive: true })
+        await fs.promises.writeFile(tmpPath, payload, 'utf8')
+        if (seq !== this._saveSeq) {
+          await fs.promises.rm(tmpPath, { force: true }).catch(() => {})
+          return
+        }
+        await fs.promises.copyFile(filePath, bakPath).catch(() => {})
+        try {
+          await fs.promises.rename(tmpPath, filePath)
+        } catch {
+          if (seq === this._saveSeq) {
+            await fs.promises.writeFile(filePath, payload, 'utf8')
+          }
+          await fs.promises.rm(tmpPath, { force: true }).catch(() => {})
+        }
+      } catch (err) {
+        await fs.promises.rm(tmpPath, { force: true }).catch(() => {})
+        console.warn(`[memory] Failed async save ${filePath}: ${err.message}`)
+      } finally {
+        this._asyncPending = Math.max(0, this._asyncPending - 1)
+      }
+    }
+    this._asyncSaveQueue = this._asyncSaveQueue.then(run, run)
+    return this._asyncSaveQueue
+  }
+
   scheduleSave (delayMs = 2000) {
     this._dirty = true
     if (this._saveTimer) return
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null
-      if (this._dirty) this.save()
+      if (this._dirty) this.saveAsync()
     }, delayMs)
     this._saveTimer.unref?.()
   }
 
   flush () {
-    if (this._saveTimer || this._dirty) this.save()
+    if (this._saveTimer || this._dirty || this._asyncPending > 0) this.save()
   }
 
   setNickname (username, nickname) {
@@ -246,6 +343,7 @@ class MemoryStore {
       }
     }
     const now = Date.now()
+    const hadPrevLoc = Object.prototype.hasOwnProperty.call(this.data.playerLocations, cleanName)
     this.data.playerLocations[cleanName] = {
       x: Math.round(x * 10) / 10,
       y: Math.round(y * 10) / 10,
@@ -254,9 +352,13 @@ class MemoryStore {
       source: source || 'chat',
       updatedAt: now
     }
-    if (immediate || source === 'chat' || now - this._lastLocSaveAt >= 2000) {
+    this.data.playerLocations = prunePlayerLocations(this.data.playerLocations, now)
+    if (immediate || source === 'chat' || !hadPrevLoc) {
       this._lastLocSaveAt = now
       this.save()
+    } else if (now - this._lastLocSaveAt >= 2000) {
+      this._lastLocSaveAt = now
+      this.saveAsync()
     } else {
       this.scheduleSave(2000)
     }
@@ -484,7 +586,14 @@ class MemoryStore {
 
   setNote (key, value) {
     if (!key) return
-    this.data.notes[String(key).trim().slice(0, 40)] = String(value ?? '').trim().slice(0, 140)
+    const cleanKey = String(key).trim().slice(0, 40)
+    if (!cleanKey) return
+    // Touch key on update so insertion order maintains LRU ordering
+    if (Object.prototype.hasOwnProperty.call(this.data.notes, cleanKey)) {
+      delete this.data.notes[cleanKey]
+    }
+    this.data.notes[cleanKey] = String(value ?? '').trim().slice(0, 140)
+    this.data.notes = pruneNotesObject(this.data.notes)
     this.save()
   }
 

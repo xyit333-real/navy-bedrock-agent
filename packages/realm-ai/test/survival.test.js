@@ -2028,4 +2028,154 @@ describe('@bedboo/realm-ai survival & recovery', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('adds Voyager state deltas, low-durability/order context, bounded async memory, clean LLM fallbacks, and strict tool validation (Phase 4 v1.6.0)', async () => {
+    const { Vec3 } = require('vec3')
+    const { buildWorldState, buildCompactStateDelta, findLowDurabilityTools } = require('../src/state')
+    const { GEMINI_FALLBACK_MODELS } = require('../src/llm')
+    const { executeTool, normalizeItemAlias } = require('../src/tool_executor')
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'realm-ai-p4-'))
+    const memPath = path.join(tmpDir, 'mem.json')
+    try {
+      // 1. State richness: activeOrder, standingEscort, holdPosition, lowDurabilityTools (<20% only)
+      const slots = new Array(46).fill(null)
+      slots[6] = { name: 'iron_chestplate', slot: 6, type: 307, maxDurability: 240, durabilityUsed: 216 } // 10% left
+      const stateBot = {
+        username: 'NavyBench6484',
+        game: { dimension: 'overworld' },
+        time: { timeOfDay: 1000 },
+        health: 18.5,
+        food: 16,
+        heldItem: { name: 'iron_pickaxe' },
+        entity: { position: new Vec3(10.2, 64, 20.8) },
+        entities: {},
+        registry: { blocksByName: {}, items: {} },
+        blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+        inventory: {
+          slots,
+          items: () => [
+            { name: 'iron_pickaxe', slot: 36, type: 257, count: 1, maxDurability: 250, durabilityUsed: 225 }, // 10% left
+            { name: 'diamond_sword', slot: 37, type: 276, count: 1, maxDurability: 1561, durabilityUsed: 100 } // 94% left
+          ]
+        }
+      }
+      const lowDur = findLowDurabilityTools(stateBot)
+      assert.strictEqual(lowDur.length, 2)
+      assert.ok(lowDur.some(t => t.name === 'iron_pickaxe' && t.remainingPct === 10))
+      assert.ok(lowDur.some(t => t.name === 'iron_chestplate' && t.remainingPct === 10))
+
+      const ws = buildWorldState({ bot: stateBot }, {
+        mode: 'command',
+        activeTask: 'mining iron',
+        activeOrder: { item: 'raw_iron', targetCount: 64, totalDeposited: 16, targetY: 16 },
+        standingEscort: { name: 'follow_player', args: { username: 'vinifishy' }, sender: 'vinifishy' },
+        holdPosition: true
+      })
+      assert.deepStrictEqual(ws.activeOrder, { item: 'raw_iron', targetCount: 64, deposited: 16, targetY: 16 })
+      assert.strictEqual(ws.standingEscort, 'follow_player:vinifishy')
+      assert.strictEqual(ws.holdPosition, true)
+      assert.strictEqual(ws.lowDurabilityTools.length, 2)
+
+      const delta = buildCompactStateDelta({ bot: stateBot }, { activeOrder: { item: 'raw_iron', targetCount: 64, totalDeposited: 16 } })
+      assert.deepStrictEqual(delta.pos, { x: 10, y: 64, z: 21 })
+      assert.strictEqual(delta.hp, 18.5)
+      assert.strictEqual(delta.heldItem, 'iron_pickaxe')
+      assert.strictEqual(delta.activeOrder.deposited, 16)
+
+      // 2. Multi-step brain executeCommand attaches _stateAfter to non-say tool results on steps 2..5
+      const mem = new MemoryStore(memPath)
+      let llmTurn = 0
+      let observedToolResult = null
+      const cmdBot = new EventEmitter()
+      Object.assign(cmdBot, stateBot)
+      cmdBot.chat = () => {}
+      const cmdBrain = new RealmBrain({
+        agent: { bot: cmdBot, _memory: mem, run: async () => ({ ok: true }) },
+        llm: {
+          configured: true,
+          complete: async ({ messages }) => {
+            llmTurn++
+            if (llmTurn === 1) {
+              return { text: '', calls: [{ id: 'c1', name: 'remember', args: { kind: 'note', key: 'step_test', value: 'ok' } }] }
+            }
+            const toolMsg = messages.find(m => m.role === 'tool_result')
+            observedToolResult = toolMsg?.results?.[0]?.output || null
+            return { text: 'Done.', calls: [] }
+          }
+        },
+        memory: mem,
+        config: { autonomousPlay: false, joinGreeting: false, botTrigger: 'navy', owners: [] },
+        log: () => {}
+      })
+      const origExec = cmdBrain.executeTool.bind(cmdBrain)
+      cmdBrain.executeTool = async (n, a, c) => {
+        const res = await origExec(n, a, c)
+        cmdBot.entity.position = new Vec3(42, 70, -15)
+        cmdBot.health = 14
+        return res
+      }
+      await cmdBrain.executeCommand('vinifishy', 'remember step_test')
+      assert.deepStrictEqual(observedToolResult?._stateAfter?.pos, { x: 42, y: 70, z: -15 })
+      assert.strictEqual(observedToolResult?._stateAfter?.hp, 14)
+
+      // 3. MemoryStore LRU caps on notes & spawner_* notes, stale playerLocations pruning, and async saveAsync()
+      mem.setNote('home_bed', 'Bed at 1701 79 1769')
+      for (let i = 0; i < 18; i++) mem.setNote(`spawner_${i}`, `zombie spawner #${i}`)
+      for (let i = 0; i < 45; i++) mem.setNote(`note_${i}`, `memo ${i}`)
+      const snapNotes = mem.snapshot().notes
+      const spawnerCount = Object.keys(snapNotes).filter(k => k.startsWith('spawner_')).length
+      assert.ok(spawnerCount <= 12, `expected <= 12 spawner notes, got ${spawnerCount}`)
+      assert.ok(Object.keys(snapNotes).length <= 40, `expected <= 40 total notes, got ${Object.keys(snapNotes).length}`)
+      assert.strictEqual(snapNotes.home_bed, 'Bed at 1701 79 1769', 'pinned home_bed note must never be evicted')
+      assert.strictEqual(snapNotes.note_44, 'memo 44', 'newest note must be retained')
+
+      // Stale + overflow playerLocations pruning
+      const oldTs = Date.now() - 20 * 24 * 60 * 60 * 1000
+      mem.data.playerLocations = {}
+      for (let i = 0; i < 10; i++) {
+        mem.data.playerLocations[`stale_${i}`] = { x: i, y: 64, z: 0, dimension: 'overworld', source: 'locator', updatedAt: oldTs }
+      }
+      for (let i = 0; i < 36; i++) {
+        mem.setPlayerLocation(`fresh_${i}`, { x: i, y: 64, z: i, source: 'locator' })
+      }
+      const allLocs = mem.getAllPlayerLocations()
+      assert.ok(Object.keys(allLocs).length <= 32, `expected <= 32 playerLocations, got ${Object.keys(allLocs).length}`)
+      assert.strictEqual(allLocs.stale_0, undefined, 'stale >14d player locations must be pruned')
+
+      // Async atomic save persists cleanly without leaving temp files
+      mem.data.notes.async_marker = 'persisted_async'
+      await mem.saveAsync()
+      const reloaded = new MemoryStore(memPath)
+      assert.strictEqual(reloaded.snapshot().notes.async_marker, 'persisted_async')
+      const leftovers = fs.readdirSync(tmpDir).filter(f => f.includes('.tmp'))
+      assert.strictEqual(leftovers.length, 0, `expected no leftover tmp files, got ${leftovers}`)
+
+      // 4. LLM fallback list has no speculative non-existent gemini-3.8/3.7/3.6 IDs
+      assert.ok(Array.isArray(GEMINI_FALLBACK_MODELS) && GEMINI_FALLBACK_MODELS.length >= 2)
+      for (const id of ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash']) {
+        assert.strictEqual(GEMINI_FALLBACK_MODELS.includes(id), false, `fallback list must not contain speculative ${id}`)
+      }
+
+      // 5. Strict tool arg validation + context-aware item alias normalization
+      assert.strictEqual(normalizeItemAlias('minecraft:iron', 'mine_blocks'), 'raw_iron')
+      assert.strictEqual(normalizeItemAlias('iron_ore', 'mine_blocks'), 'raw_iron')
+      assert.strictEqual(normalizeItemAlias('iron', 'smelt_item'), 'iron_ingot')
+      assert.strictEqual(normalizeItemAlias('steak', 'smelt_item'), 'cooked_beef')
+      assert.strictEqual(normalizeItemAlias('cobble', 'obtain_item'), 'cobblestone')
+      assert.strictEqual(normalizeItemAlias('logs', 'gather_blocks'), 'log')
+
+      const badPos = await executeTool(cmdBrain, 'go_to_position', {})
+      assert.strictEqual(badPos.ok, false)
+      assert.match(badPos.error, /finite numeric x and z/i)
+      const nanPos = await executeTool(cmdBrain, 'go_to_position', { x: 'nope', z: 12 })
+      assert.strictEqual(nanPos.ok, false)
+      assert.strictEqual((await executeTool(cmdBrain, 'obtain_item', {})).ok, false)
+      assert.strictEqual((await executeTool(cmdBrain, 'mine_blocks', {})).ok, false)
+      assert.strictEqual((await executeTool(cmdBrain, 'craft_item', {})).ok, false)
+      assert.strictEqual((await executeTool(cmdBrain, 'smelt_item', {})).ok, false)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

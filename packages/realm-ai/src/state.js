@@ -7,6 +7,76 @@ const { isVeryDark } = require('./skills/lighting')
 const { SORTABLE_CONTAINERS } = require('./storage')
 
 const STATION_BLOCKS = ['crafting_table', 'furnace', 'lit_furnace', 'bed', 'composter', 'smoker', 'blast_furnace', 'anvil', 'enchanting_table']
+const DURABLE_ITEM_RE = /_(?:pickaxe|axe|shovel|sword|hoe|helmet|chestplate|leggings|boots)$|^(?:bow|crossbow|shield|shears|fishing_rod|flint_and_steel|elytra|trident)$/
+
+/**
+ * Scan carried + worn tools/armor for items below `threshold` (default 20%) remaining durability.
+ */
+function findLowDurabilityTools (bot, threshold = 0.2) {
+  const out = []
+  const seen = new Set()
+  const items = [
+    ...(bot?.inventory?.items?.() || []),
+    ...[5, 6, 7, 8, 45].map(idx => bot?.inventory?.slots?.[idx]).filter(Boolean)
+  ]
+  for (const it of items) {
+    if (!it?.name || !DURABLE_ITEM_RE.test(it.name)) continue
+    const key = `${it.slot ?? 'x'}:${it.name}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const maxDur = Number(it.maxDurability ?? bot?.registry?.items?.[it.type]?.maxDurability ?? 0)
+    if (!(maxDur > 0)) continue
+    const used = Number(
+      it.durabilityUsed ??
+      it.nbt?.value?.Damage?.value ??
+      it.nbt?.Damage ??
+      (Number.isFinite(it.metadata) && it.metadata > 0 ? it.metadata : 0)
+    )
+    if (!Number.isFinite(used) || used <= 0) continue
+    const remRatio = Math.max(0, (maxDur - used) / maxDur)
+    if (remRatio < threshold) {
+      out.push({ name: it.name, remainingPct: Math.round(remRatio * 100) })
+      if (out.length >= 6) break
+    }
+  }
+  return out
+}
+
+function formatCompactActiveOrder (activeOrder) {
+  if (!activeOrder || !activeOrder.item) return null
+  return {
+    item: activeOrder.item,
+    targetCount: activeOrder.targetCount,
+    deposited: activeOrder.totalDeposited || 0,
+    ...(Number.isFinite(activeOrder.targetY) ? { targetY: activeOrder.targetY } : {})
+  }
+}
+
+function formatStandingEscort (escort) {
+  if (!escort?.name) return null
+  const who = escort.args?.username || escort.sender || 'area'
+  return `${escort.name}:${who}`
+}
+
+/**
+ * Ultra-compact O(1) state snapshot appended to multi-step tool results so LLM steps 2–5 never act on stale step-0 state.
+ */
+function buildCompactStateDelta (agent, ctx = {}) {
+  const bot = agent?.bot
+  if (!bot?.entity?.position) return null
+  const pos = bot.entity.position
+  const order = formatCompactActiveOrder(ctx.activeOrder)
+  const lowDur = findLowDurabilityTools(bot)
+  return {
+    pos: { x: Math.round(pos.x), y: Math.round(pos.y), z: Math.round(pos.z) },
+    hp: Math.round((bot.health ?? 20) * 10) / 10,
+    food: Math.round((bot.food ?? 20) * 10) / 10,
+    freeSlots: typeof bot.inventory?.items === 'function' ? inventory.freeSlots(bot) : null,
+    heldItem: bot.heldItem?.name || null,
+    ...(order ? { activeOrder: order } : {}),
+    ...(lowDur.length ? { lowDurabilityTools: lowDur } : {})
+  }
+}
 
 /**
  * Build a compact, high-signal world snapshot for the LLM planner.
@@ -131,11 +201,18 @@ function buildWorldState (agent, ctx = {}) {
   const trimmedRemote = remotePlayers.slice(0, 6)
   const trimmedPhobia = nearbyCatsAndDogs.slice(0, 6)
 
+  const lowDurabilityTools = findLowDurabilityTools(bot)
+  const compactOrder = formatCompactActiveOrder(ctx.activeOrder)
+  const escortLabel = formatStandingEscort(ctx.standingEscort)
+
   return {
     spawned: true,
     username: bot.username,
     mode: ctx.mode || 'idle',
     ...(ctx.activeTask ? { activeTask: ctx.activeTask } : {}),
+    ...(compactOrder ? { activeOrder: compactOrder } : {}),
+    ...(escortLabel ? { standingEscort: escortLabel } : {}),
+    ...(ctx.holdPosition ? { holdPosition: true } : {}),
     ...(bot.vehicle ? { inVehicle: bot.vehicle.name || 'vehicle' } : {}),
     dimension: bot.game?.dimension || 'overworld',
     timeOfDay: bot.time?.timeOfDay ?? null,
@@ -147,6 +224,7 @@ function buildWorldState (agent, ctx = {}) {
     food: Math.round((bot.food ?? 20) * 10) / 10,
     heldItem: bot.heldItem?.name || null,
     ...(armor.length ? { armor } : {}),
+    ...(lowDurabilityTools.length ? { lowDurabilityTools } : {}),
     freeInventorySlots: typeof bot.inventory?.items === 'function' ? inventory.freeSlots(bot) : null,
     inventory: inv,
     ...(recentItemGains.length ? { recentItemGains } : {}),
@@ -167,4 +245,4 @@ function buildWorldState (agent, ctx = {}) {
   }
 }
 
-module.exports = { buildWorldState }
+module.exports = { buildWorldState, buildCompactStateDelta, findLowDurabilityTools }

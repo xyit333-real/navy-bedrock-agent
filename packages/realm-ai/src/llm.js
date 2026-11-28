@@ -103,10 +103,8 @@ async function fetchWithRetry (url, init, { retries = 2, timeoutMs = DEFAULT_REQ
 const GEMINI_FALLBACK_MODELS = [
   'gemini-3.5-flash-lite',
   'gemini-flash-lite-latest',
-  'gemini-3.8-flash',
-  'gemini-3.7-flash',
-  'gemini-3.6-flash',
-  'gemini-3.1-flash-lite'
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite'
 ]
 
 async function callGeminiOnce ({ apiKey, model, thinkingLevel, systemPrompt, messages, tools, signal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }) {
@@ -373,5 +371,6 @@ module.exports = {
   toOpenAITools,
   toAnthropicTools,
   rankGeminiCandidates,
+  GEMINI_FALLBACK_MODELS,
   modelCooldowns
 }

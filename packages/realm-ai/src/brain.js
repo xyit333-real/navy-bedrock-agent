@@ -6,7 +6,7 @@ const { isWorthRecovering, hasHighValueDrops } = require('@bedboo/agent/src/runn
 const restSkill = require('@bedboo/agent/src/skills/rest')
 const { isNight } = restSkill
 const { setAutoLight } = require('@bedboo/agent/src/skill')
-const { buildWorldState } = require('./state')
+const { buildWorldState, buildCompactStateDelta } = require('./state')
 const { QuirkMonitor, fleeFromEntity, checkChatEasterEgg } = require('./quirks')
 const { MemoryStore } = require('./memory')
 const { SoakTestController } = require('./soak')
@@ -936,6 +936,9 @@ class RealmBrain {
       const state = buildWorldState(this.agent, {
         mode: this.mode,
         activeTask: this.activeTaskLabel,
+        activeOrder: this.activeOrder,
+        standingEscort: this.standingEscort,
+        holdPosition: this._holdPosition,
         memory: this.memory.snapshot(),
         storage: this.memory.storageSummary?.(),
         recentActions: this.recentActions,
@@ -1127,6 +1130,9 @@ class RealmBrain {
       const state = buildWorldState(this.agent, {
         mode: this.mode,
         activeTask: this.activeTaskLabel,
+        activeOrder: this.activeOrder,
+        standingEscort: this.standingEscort,
+        holdPosition: this._holdPosition,
         memory: this.memory.snapshot(),
         storage: this.memory.storageSummary?.(),
         recentActions: this.recentActions,
@@ -1230,10 +1236,13 @@ class RealmBrain {
           }
 
           if (!saidSomething && !reply.text && !reply.calls.some(c => c.name === 'say')) {
-            if (call.name === 'go_to_player' || call.name === 'go_to_position') {
+            const validGoToPos = call.name === 'go_to_position' &&
+              call.args?.x !== undefined && call.args?.x !== null && call.args?.x !== '' && Number.isFinite(Number(call.args.x)) &&
+              call.args?.z !== undefined && call.args?.z !== null && call.args?.z !== '' && Number.isFinite(Number(call.args.z))
+            if (call.name === 'go_to_player' || validGoToPos) {
               const dest = call.name === 'go_to_player'
                 ? (call.args?.username || username)
-                : `(${Math.round(call.args?.x ?? 0)}, ${Math.round(call.args?.y ?? 0)}, ${Math.round(call.args?.z ?? 0)})`
+                : `(${Math.round(Number(call.args.x))}, ${Math.round(Number.isFinite(Number(call.args?.y)) ? Number(call.args.y) : (this.agent?.bot?.entity?.position?.y ?? 64))}, ${Math.round(Number(call.args.z))})`
               this.saySafe(`Affirmative. En route to ${dest}.`)
               saidSomething = true
               saidSinceLastAction = true
@@ -1290,7 +1299,12 @@ class RealmBrain {
           }
           saidSinceLastAction = false
           this.recordAction(`${call.name} -> ${output?.ok === false ? output.error : 'ok'}`)
-          results.push({ id: call.id, name: call.name, output })
+          let toolResultOutput = output
+          if (call.name !== 'say' && output && typeof output === 'object' && !Array.isArray(output)) {
+            const stateAfter = buildCompactStateDelta(this.agent, { activeOrder: this.activeOrder })
+            if (stateAfter) toolResultOutput = { ...output, _stateAfter: stateAfter }
+          }
+          results.push({ id: call.id, name: call.name, output: toolResultOutput })
         }
 
         messages.push({ role: 'tool_result', results })
@@ -1657,6 +1671,9 @@ class RealmBrain {
           const state = buildWorldState(this.agent, {
             mode: 'idle',
             activeTask: null,
+            activeOrder: this.activeOrder,
+            standingEscort: this.standingEscort,
+            holdPosition: this._holdPosition,
             memory: this.memory.snapshot(),
             storage: this.memory.storageSummary?.(),
             recentActions: this.recentActions,

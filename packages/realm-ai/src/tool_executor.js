@@ -45,6 +45,81 @@ const {
 
 const NO_HAND_MINING_MSG = 'Cannot dig stone underground with 0 pickaxes and no wood or reachable supply chests (bare-handed stone mining is disabled).'
 
+const MINE_ALIASES = {
+  iron: 'raw_iron',
+  iron_ingot: 'raw_iron',
+  iron_ore: 'raw_iron',
+  copper: 'raw_copper',
+  copper_ingot: 'raw_copper',
+  copper_ore: 'raw_copper',
+  gold: 'raw_gold',
+  gold_ingot: 'raw_gold',
+  gold_ore: 'raw_gold',
+  stone: 'cobblestone',
+  cobble: 'cobblestone',
+  lapis: 'lapis_lazuli',
+  lapis_ore: 'lapis_lazuli',
+  diamonds: 'diamond',
+  diamond_ore: 'diamond',
+  emeralds: 'emerald',
+  emerald_ore: 'emerald',
+  coals: 'coal',
+  coal_ore: 'coal',
+  redstone_ore: 'redstone'
+}
+
+const SMELT_ALIASES = {
+  iron: 'iron_ingot',
+  raw_iron: 'iron_ingot',
+  copper: 'copper_ingot',
+  raw_copper: 'copper_ingot',
+  gold: 'gold_ingot',
+  raw_gold: 'gold_ingot',
+  steak: 'cooked_beef',
+  beef: 'cooked_beef',
+  pork: 'cooked_porkchop',
+  porkchop: 'cooked_porkchop',
+  mutton: 'cooked_mutton',
+  chicken: 'cooked_chicken',
+  sand: 'glass',
+  cobble: 'stone',
+  cobblestone: 'stone'
+}
+
+const OBTAIN_CRAFT_ALIASES = {
+  iron: 'iron_ingot',
+  copper: 'copper_ingot',
+  gold: 'gold_ingot',
+  cobble: 'cobblestone',
+  torches: 'torch',
+  sticks: 'stick',
+  lapis: 'lapis_lazuli',
+  steak: 'cooked_beef',
+  diamonds: 'diamond',
+  emeralds: 'emerald'
+}
+
+const GATHER_ALIASES = {
+  logs: 'log',
+  wood: 'log',
+  trees: 'log',
+  cobble: 'cobblestone'
+}
+
+/**
+ * Normalize raw LLM item strings (strip `minecraft:`, snake_case) and resolve common aliases by tool context.
+ */
+function normalizeItemAlias (rawItem, toolName = '') {
+  if (rawItem === undefined || rawItem === null) return ''
+  const clean = String(rawItem).trim().toLowerCase().replace(/^minecraft:/, '').replace(/[\s-]+/g, '_')
+  if (!clean) return ''
+  if (toolName === 'mine_blocks') return MINE_ALIASES[clean] || clean
+  if (toolName === 'smelt_item') return SMELT_ALIASES[clean] || clean
+  if (toolName === 'obtain_item' || toolName === 'craft_item') return OBTAIN_CRAFT_ALIASES[clean] || clean
+  if (toolName === 'gather_blocks') return GATHER_ALIASES[clean] || clean
+  return clean
+}
+
 function isStrandedBareHandedUnderground (brain, bot) {
   if (!bot?.entity?.position || typeof bot.blockAt !== 'function') return false
   if (brain.memory?.getRules?.()?.noHandMining === false) return false
@@ -212,7 +287,8 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       return { ok: false, error: `Unknown work_order action "${args.action}". Use start, status, or cancel.` }
     }
     case 'obtain_item': {
-      const req = String(args.item || '').trim().toLowerCase()
+      const req = normalizeItemAlias(args.item, 'obtain_item')
+      if (!req) return { ok: false, error: 'obtain_item requires an item name.' }
       const wantCount = args.count ?? 1
       if (['log', 'logs', 'wood'].includes(req)) {
         const wantLogs = args.count ?? 6
@@ -251,7 +327,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           signal
         }).catch(() => null)
         if (pulled?.satisfied) {
-          return { ok: true, item: args.item, count: inventory.count(bot, req), via: 'storage', fromChests: pulled.fromChests }
+          return { ok: true, item: req, count: inventory.count(bot, req), via: 'storage', fromChests: pulled.fromChests }
         }
       }
       if (req === 'torch' && (inventory.count(bot, 'coal') > 0 || inventory.count(bot, 'charcoal') > 0)) {
@@ -281,9 +357,11 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           return { ok: false, error: NO_HAND_MINING_MSG }
         }
       }
-      return runAgentSkill(agent, 'obtain', { item: args.item, count: wantCount }, { signal, timeout: 300000 })
+      return runAgentSkill(agent, 'obtain', { item: req, count: wantCount }, { signal, timeout: 300000 })
     }
     case 'mine_blocks': {
+      const mineItem = normalizeItemAlias(args.item, 'mine_blocks')
+      if (!mineItem) return { ok: false, error: 'mine_blocks requires an item/ore name.' }
       await ensureTaskSupplies(agent, {
         needTools: ['pickaxe'],
         memory: brain.memory,
@@ -301,7 +379,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         entrance &&
         here &&
         (entrance.dimension || 'overworld') === curDim &&
-        !['cobblestone', 'stone', 'andesite', 'diorite', 'granite'].includes(String(args.item || '').toLowerCase()) &&
+        !['cobblestone', 'stone', 'andesite', 'diorite', 'granite'].includes(mineItem) &&
         Math.hypot(entrance.x - here.x, entrance.z - here.z) > 12 &&
         here.y > 48
       ) {
@@ -309,10 +387,11 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           if (signal?.aborted || /aborted|preempted/i.test(err?.message || '')) throw err
         })
       }
-      return runAgentSkill(agent, 'mine', { item: args.item, count: args.count ?? 4 }, { signal, timeout: 240000 })
+      return runAgentSkill(agent, 'mine', { item: mineItem, count: args.count ?? 4 }, { signal, timeout: 240000 })
     }
     case 'gather_blocks': {
-      const gatherTarget = String(args.item || '').toLowerCase()
+      const gatherTarget = normalizeItemAlias(args.item, 'gather_blocks')
+      if (!gatherTarget) return { ok: false, error: 'gather_blocks requires a block/item name.' }
       const gatherCount = args.count ?? 6
       if (gatherTarget === 'log' || isLogItemName(gatherTarget)) {
         // Skip axe provisioning for small log counts (<= 4: faster by hand), and never hunt trees to craft an axe
@@ -334,18 +413,24 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         }).catch(() => {})
       }
       try {
-        return await runAgentSkill(agent, 'gather', { item: args.item, count: gatherCount }, { signal, timeout: 180000 })
+        return await runAgentSkill(agent, 'gather', { item: gatherTarget, count: gatherCount }, { signal, timeout: 180000 })
       } catch (err) {
-        if (err?.code === 'NO_PLAN' && args.item && bot.registry.blocksByName?.[args.item]) {
-          return runAgentSkill(agent, 'gather', { blocks: [args.item], count: gatherCount }, { signal, timeout: 180000 })
+        if (err?.code === 'NO_PLAN' && gatherTarget && bot.registry.blocksByName?.[gatherTarget]) {
+          return runAgentSkill(agent, 'gather', { blocks: [gatherTarget], count: gatherCount }, { signal, timeout: 180000 })
         }
         throw err
       }
     }
-    case 'craft_item':
-      return runAgentSkill(agent, 'craft', { item: args.item, count: args.count ?? 1 }, { signal, timeout: 90000 })
-    case 'smelt_item':
-      return runAgentSkill(agent, 'smelt', { item: args.item, count: args.count ?? 1 }, { signal, timeout: 180000 })
+    case 'craft_item': {
+      const craftTarget = normalizeItemAlias(args.item, 'craft_item')
+      if (!craftTarget) return { ok: false, error: 'craft_item requires an item name.' }
+      return runAgentSkill(agent, 'craft', { item: craftTarget, count: args.count ?? 1 }, { signal, timeout: 90000 })
+    }
+    case 'smelt_item': {
+      const smeltTarget = normalizeItemAlias(args.item, 'smelt_item')
+      if (!smeltTarget) return { ok: false, error: 'smelt_item requires an output item name.' }
+      return runAgentSkill(agent, 'smelt', { item: smeltTarget, count: args.count ?? 1 }, { signal, timeout: 180000 })
+    }
     case 'build_structure':
       return runAgentSkill(agent, 'build', { blueprint: args.blueprint || 'house5x5' }, { signal, timeout: 360000 })
     case 'go_to_player': {
@@ -354,10 +439,20 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       return res
     }
     case 'go_to_position': {
-      await surfaceIfNeededFor(agent, { x: args.x, y: args.y, z: args.z }, signal)
-      const dist = bot?.entity?.position ? Math.hypot((args.x ?? 0) - bot.entity.position.x, (args.z ?? 0) - bot.entity.position.z) : 0
+      const hasX = args.x !== undefined && args.x !== null && args.x !== '' && Number.isFinite(Number(args.x))
+      const hasZ = args.z !== undefined && args.z !== null && args.z !== '' && Number.isFinite(Number(args.z))
+      if (!hasX || !hasZ) {
+        return { ok: false, error: 'go_to_position requires finite numeric x and z coordinates.' }
+      }
+      const tx = Number(args.x)
+      const tz = Number(args.z)
+      const ty = (args.y !== undefined && args.y !== null && args.y !== '' && Number.isFinite(Number(args.y)))
+        ? Number(args.y)
+        : (bot?.entity?.position?.y ?? 64)
+      await surfaceIfNeededFor(agent, { x: tx, y: ty, z: tz }, signal)
+      const dist = bot?.entity?.position ? Math.hypot(tx - bot.entity.position.x, tz - bot.entity.position.z) : 0
       const navTimeout = Math.min(480000, Math.max(120000, Math.round(dist * 550)))
-      const res = await walkToPosition(agent, { x: args.x, y: args.y, z: args.z }, { range: args.range ?? 2, goal: 'near', timeout: navTimeout, signal })
+      const res = await walkToPosition(agent, { x: tx, y: ty, z: tz }, { range: args.range ?? 2, goal: 'near', timeout: navTimeout, signal })
       if (sender && res?.ok !== false && bot?.entity?.position) brain.soak?.setAnchor(bot.entity.position, 'go_to_position')
       return res
     }
@@ -1072,4 +1167,4 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
   }
 }
 
-module.exports = { executeTool }
+module.exports = { executeTool, normalizeItemAlias }
