@@ -18,8 +18,25 @@ const inventory = require('../inventory')
 const data = require('../data')
 const stations = require('../stations')
 
-/** cooking time of one item in a furnace (ms) */
+/** cooking time of one item in a standard furnace (ms); blast_furnace / smoker run at 2x speed */
 const ITEM_MS = 10000
+const SMELTER_BLOCKS = new Set([
+  'furnace', 'lit_furnace',
+  'blast_furnace', 'lit_blast_furnace',
+  'smoker', 'lit_smoker'
+])
+const BLAST_INPUT_RE = /^(?:raw_(?:iron|gold|copper)|(?:deepslate_)?(?:iron|gold|copper|coal|lapis|redstone|diamond|emerald)_ore|ancient_debris|nether_gold_ore|nether_quartz_ore)$/
+const SMOKER_INPUT_RE = /^(?:beef|porkchop|mutton|chicken|rabbit|cod|salmon|potato|kelp)$/
+
+function preferredSmelterKind (inputName) {
+  if (BLAST_INPUT_RE.test(inputName || '')) return 'blast_furnace'
+  if (SMOKER_INPUT_RE.test(inputName || '')) return 'smoker'
+  return 'furnace'
+}
+
+function itemMsForBlock (blockName) {
+  return /^(?:lit_)?(?:blast_furnace|smoker)$/.test(blockName || '') ? ITEM_MS / 2 : ITEM_MS
+}
 
 /** the fuel to burn: given, else the carried one that smelts the most (never the input itself when short) */
 function chooseFuel (bot, { fuel, input, inputCount }) {
@@ -65,7 +82,7 @@ async function withFurnace (bot, f, fn, signal) {
     checkAbort(signal)
     await safety?.idle(signal)
     const block = bot.blockAt(f.block.position)
-    if (!block || !stations.STATION_BLOCKS.furnace.includes(block.name)) throw new SkillError(`the furnace at ${navigate.fmt(f.block.position)} is gone`, { code: 'FAILED' })
+    if (!block || !SMELTER_BLOCKS.has(block.name)) throw new SkillError(`the furnace at ${navigate.fmt(f.block.position)} is gone`, { code: 'FAILED' })
     if (bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0).distanceTo(block.position.offset(0.5, 0.5, 0.5)) > 4.2) {
       await navigate.goto(bot, new goals.GoalLookAtBlock(block.position, bot.world, { reach: 4 }), { signal, timeout: 30000, attempts: 2 })
     }
@@ -104,7 +121,20 @@ function fuelFor (parts, perFuel) {
  * from the inventory (crafted from cobblestone / cobbled deepslate when 8 spare are carried). @returns {Promise<object[]>}
  */
 async function furnacesFor (bot, want, { signal, input, inputCount = 0 }) {
-  const first = await stations.ensureStation(bot, 'furnace', { signal })
+  const prefKind = preferredSmelterKind(input)
+  let first = null
+  if (prefKind !== 'furnace') {
+    const specPos = stations.stationNear(bot, prefKind)
+    if (specPos) {
+      const specBlock = bot.blockAt(specPos)
+      if (specBlock && SMELTER_BLOCKS.has(specBlock.name)) {
+        first = { block: specBlock, placed: false, kind: prefKind }
+      }
+    }
+  }
+  if (!first) {
+    first = await stations.ensureStation(bot, 'furnace', { signal })
+  }
   const out = [first]
   for (let k = 1; k < want; k++) {
     try {
@@ -160,14 +190,28 @@ async function smeltItem (bot, { item, count = 1, input, fuel, signal, keepFurna
   const placed = list.filter((f) => f.placed)
   let fuelPut = 0
   try {
-    // load every furnace (and empty what another job left in it)
+    // load every furnace (leaving foreign items untouched in shared player furnaces)
     for (let i = 0; i < list.length; i++) {
       const share = parts[i] ?? 0
       list[i].share = share
       await withFurnace(bot, list[i], async (furnace) => {
-        if (furnace.outputItem()) await retry(bot, () => furnace.outputItem() ? furnace.takeOutput() : null, signal)
-        if (furnace.inputItem() && furnace.inputItem().name !== source.input) await retry(bot, () => furnace.inputItem() ? furnace.takeInput() : null, signal)
-        if (furnace.fuelItem() && furnace.fuelItem().name !== fuelName) await retry(bot, () => furnace.fuelItem() ? furnace.takeFuel() : null, signal)
+        const curOut = furnace.outputItem()
+        const curIn = furnace.inputItem()
+        const curFuel = furnace.fuelItem()
+        if (!list[i].placed) {
+          const foreignIn = curIn && curIn.name !== source.input
+          const foreignOut = curOut && curOut.name !== item
+          if (foreignIn || foreignOut) {
+            log(bot, `smelt: leaving shared furnace at ${list[i].block.position} untouched (contains ${curIn?.name || curOut?.name})`)
+            list[i].skippedForeign = true
+            return
+          }
+          if (curOut && curOut.name === item) await retry(bot, () => furnace.outputItem() ? furnace.takeOutput() : null, signal)
+        } else {
+          if (curOut) await retry(bot, () => furnace.outputItem() ? furnace.takeOutput() : null, signal)
+          if (curIn && curIn.name !== source.input) await retry(bot, () => furnace.inputItem() ? furnace.takeInput() : null, signal)
+          if (curFuel && curFuel.name !== fuelName) await retry(bot, () => furnace.fuelItem() ? furnace.takeFuel() : null, signal)
+        }
         const want = () => Math.min(Math.max(0, share - (furnace.inputItem()?.count ?? 0)), inventory.count(bot, source.input))
         if (want() > 0) {
           await retry(bot, () => want() > 0 ? furnace.putInput(reg.itemsByName[source.input].id, null, want()) : null, signal)
@@ -177,17 +221,22 @@ async function smeltItem (bot, { item, count = 1, input, fuel, signal, keepFurna
         const fuelNeed = () => Math.max(0, Math.ceil(inside / perFuel) - (furnace.fuelItem()?.count ?? 0))
         // the inputs are in the furnace already: what is left of the fuel item is all fuel (also when fuel = input)
         const put = () => Math.min(fuelNeed(), inventory.count(bot, fuelName))
-        if (put() > 0) {
+        if (put() > 0 && (!furnace.fuelItem() || furnace.fuelItem().name === fuelName)) {
           const k = put()
           await retry(bot, () => put() > 0 ? furnace.putFuel(reg.itemsByName[fuelName].id, null, put()) : null, signal)
           fuelPut += k
         }
       }, signal)
     }
-    log(bot, `smelting ${n} ${source.input} → ${item} with ${fuelPut} ${fuelName} in ${list.length} furnace(s) (${placed.length} placed)`)
+    const activeList = list.filter((f) => !f.skippedForeign)
+    if (!activeList.length) {
+      throw new SkillError('nearby furnace is in use with foreign items; left untouched', { code: 'FAILED' })
+    }
+    const maxItemMs = Math.max(...activeList.map((f) => itemMsForBlock(f.block?.name)))
+    log(bot, `smelting ${n} ${source.input} → ${item} with ${fuelPut} ${fuelName} in ${activeList.length} furnace(s) (${placed.length} placed)`)
     // wait next to the furnaces, unload them when they should be done; again while input is left
-    const deadline = Date.now() + Math.max(...parts) * ITEM_MS + 40000
-    let doneAt = Date.now() + Math.max(...parts) * ITEM_MS + 1000
+    const deadline = Date.now() + Math.max(...parts) * maxItemMs + 40000
+    let doneAt = Date.now() + Math.max(...parts) * maxItemMs + 1000
     for (;;) {
       checkAbort(signal)
       if (Date.now() < doneAt && Date.now() < deadline) {
@@ -197,9 +246,10 @@ async function smeltItem (bot, { item, count = 1, input, fuel, signal, keepFurna
       }
       // the longest queue still burning; furnaces out of fuel with input left get any fuel carried
       let left = 0
-      for (const f of list) {
+      for (const f of activeList) {
         await withFurnace(bot, f, async (furnace) => {
-          if (furnace.outputItem()) await retry(bot, () => furnace.outputItem() ? furnace.takeOutput() : null, signal)
+          const outIt = furnace.outputItem()
+          if (outIt && (f.placed || outIt.name === item)) await retry(bot, () => furnace.outputItem() ? furnace.takeOutput() : null, signal)
           const inside = furnace.inputItem()?.count ?? 0
           if (inside && !furnace.fuelItem() && !furnace.fuel) {
             const more = chooseFuel(bot, { input: source.input, inputCount: 0 })
@@ -213,21 +263,33 @@ async function smeltItem (bot, { item, count = 1, input, fuel, signal, keepFurna
         })
       }
       if (!left || Date.now() >= deadline) break
-      doneAt = Date.now() + left * ITEM_MS + 1000
+      doneAt = Date.now() + left * maxItemMs + 1000
     }
-    // leave nothing behind in a furnace we take with us
-    for (const f of list) {
+    // leave nothing behind in a furnace we take with us; never take foreign items from shared furnaces
+    for (const f of activeList) {
       if (keepFurnace && !f.placed) continue
       await withFurnace(bot, f, async (furnace) => {
-        if (furnace.outputItem()) await furnace.takeOutput().catch(() => {})
-        if (furnace.inputItem()) await furnace.takeInput().catch(() => {})
+        const outIt = furnace.outputItem()
+        if (outIt && (f.placed || outIt.name === item)) await furnace.takeOutput().catch(() => {})
+        const inIt = furnace.inputItem()
+        if (inIt && (f.placed || inIt.name === source.input)) await furnace.takeInput().catch(() => {})
         if (f.placed && furnace.fuelItem()) await furnace.takeFuel().catch(() => {})
         f.emptied = !furnace.inputItem()
       }, signal).catch((err) => { if (isAbort(err)) throw err })
     }
   } finally {
     try { if (bot.currentWindow) bot.closeWindow(bot.currentWindow) } catch {}
-    // an aborted / timed-out smelt leaves loaded furnaces intact: the next task must not fight over the controls
+    // an aborted / timed-out smelt leaves loaded furnaces intact and records their coordinates for recovery
+    if (signal?.aborted && placed.length) {
+      const state = agentOf(bot)?.state
+      const bucket = state ? (state.placedFurnaces ||= []) : (bot._placedFurnaces ||= [])
+      for (const f of placed) {
+        const p = f.block?.position
+        if (p && !bucket.some(e => e.x === p.x && e.y === p.y && e.z === p.z)) {
+          bucket.push({ x: p.x, y: p.y, z: p.z, item, at: Date.now() })
+        }
+      }
+    }
     if (!keepFurnace && !signal?.aborted) {
       for (const f of placed) {
         if (!f.loaded || f.emptied === true) {
@@ -247,4 +309,4 @@ const smelt = defineSkill('smelt', async (bot, args) => {
   return smeltItem(bot, { ...args, count: args.count ?? 1 })
 }, { description: 'smelt items in a furnace (placing the carried one if none is nearby)' })
 
-module.exports = Object.assign(smelt, { smeltItem, chooseFuel, split, fuelFor })
+module.exports = Object.assign(smelt, { smeltItem, chooseFuel, split, fuelFor, preferredSmelterKind, itemMsForBlock })

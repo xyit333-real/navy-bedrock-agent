@@ -290,7 +290,7 @@ async function followPlayer (agent, {
   let lastFoodAskAt = 0
   let waitingForFoodAck = false
   let foodPickupUntil = 0
-  let sleepRetryAfter = 0
+  let sleepRetryAfter = agent?._sleepRetryAfter || 0
   const wpMem = memory || agent?._memory || null
   let lastCrumbPos = bot.entity?.position?.clone?.() || null
   let lastCrumbId = null
@@ -411,7 +411,7 @@ async function followPlayer (agent, {
         }
       }
 
-      if (autoSleep && !bot.vehicle && isNight(bot) && now >= sleepRetryAfter && entity?.position && pos.distanceTo(entity.position) <= 18) {
+      if (autoSleep && !bot.vehicle && isNight(bot) && now >= Math.max(sleepRetryAfter, agent?._sleepRetryAfter || 0) && entity?.position && pos.distanceTo(entity.position) <= 18) {
         const nearBed = hasCarriedBedItem(bot) || restSkill.bedNear(bot, 28)
         if (nearBed) {
           if (goalActive) {
@@ -421,6 +421,7 @@ async function followPlayer (agent, {
           activeEntity = null
           activeMode = null
           sleepRetryAfter = Date.now() + 90000
+          if (agent) agent._sleepRetryAfter = sleepRetryAfter
           const restRes = await runAgentSkill(agent, 'rest', { shelter: false }, { signal, timeout: 18000 }).catch(() => null)
           if (restRes?.rested === 'slept' && bot.entity?.position) {
             const b = restSkill.bedNear(bot, 8)
@@ -432,6 +433,7 @@ async function followPlayer (agent, {
           continue
         } else {
           sleepRetryAfter = now + 15000
+          if (agent) agent._sleepRetryAfter = Math.max(agent._sleepRetryAfter || 0, sleepRetryAfter)
         }
       }
 

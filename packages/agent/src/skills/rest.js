@@ -183,13 +183,15 @@ async function sleepIn (bot, bed, { signal, deadline }) {
     } catch (err) {
       if (isAbort(err)) throw err
       log(bot, `rest: cannot sleep yet: ${err.message}`)
-      if (attempt >= 5) return false
       if (/monsters/i.test(err.message)) {
+        if (attempt >= 5) return false
         // the safety behaviours deal with them (they come close); wait a little
         heartbeat(bot)
         await sleep(4000, signal)
         continue
       }
+      // Occupied/obstructed/daytime bed: fail fast after 2 attempts instead of locking the bot for 18s
+      if (attempt >= 1) return false
       await sleep(1500, signal)
     } finally {
       if (timer) clearTimeout(timer)

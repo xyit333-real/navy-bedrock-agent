@@ -100,7 +100,8 @@ class MemoryStore {
       mineSupplyChests: [],
       protectedZones: [],
       storage: cloneStorage(DEFAULT_STORAGE),
-      waypoints: cloneWaypoints(DEFAULT_WAYPOINTS)
+      waypoints: cloneWaypoints(DEFAULT_WAYPOINTS),
+      activeOrder: null
     }
     this.load()
   }
@@ -162,7 +163,25 @@ class MemoryStore {
           ? parsed.protectedZones.filter(z => z && z.name && z.min && z.max).map(z => ({ ...z, min: { ...z.min }, max: { ...z.max }, ...(z.center ? { center: { ...z.center } } : {}) }))
           : [],
         storage: cloneStorage(parsed.storage || DEFAULT_STORAGE),
-        waypoints: cloneWaypoints(parsed.waypoints || DEFAULT_WAYPOINTS)
+        waypoints: cloneWaypoints(parsed.waypoints || DEFAULT_WAYPOINTS),
+        activeOrder: (parsed.activeOrder && typeof parsed.activeOrder === 'object' && parsed.activeOrder.item && Number.isFinite(Number(parsed.activeOrder.targetCount)) && (!parsed.activeOrder.updatedAt || Date.now() - Number(parsed.activeOrder.updatedAt) < 24 * 60 * 60 * 1000))
+          ? {
+              item: String(parsed.activeOrder.item),
+              ore: parsed.activeOrder.ore ? String(parsed.activeOrder.ore) : null,
+              mode: parsed.activeOrder.mode === 'gather_blocks' ? 'gather_blocks' : 'strip_mine',
+              targetCount: Math.max(1, Math.min(512, Math.round(Number(parsed.activeOrder.targetCount)))),
+              targetY: Number.isFinite(Number(parsed.activeOrder.targetY)) ? Math.round(Number(parsed.activeOrder.targetY)) : null,
+              depositThreshold: Number.isFinite(Number(parsed.activeOrder.depositThreshold)) ? Math.max(1, Math.min(64, Math.round(Number(parsed.activeOrder.depositThreshold)))) : 16,
+              depositSurplus: parsed.activeOrder.depositSurplus !== false,
+              depositChest: (parsed.activeOrder.depositChest && Number.isFinite(Number(parsed.activeOrder.depositChest.x)))
+                ? { x: Math.round(Number(parsed.activeOrder.depositChest.x)), y: Math.round(Number(parsed.activeOrder.depositChest.y ?? 64)), z: Math.round(Number(parsed.activeOrder.depositChest.z)) }
+                : null,
+              owner: parsed.activeOrder.owner ? String(parsed.activeOrder.owner) : null,
+              totalDeposited: Math.max(0, Math.round(Number(parsed.activeOrder.totalDeposited) || 0)),
+              startedAt: Number(parsed.activeOrder.startedAt) || Date.now(),
+              updatedAt: Number(parsed.activeOrder.updatedAt) || Date.now()
+            }
+          : null
       }
       this._seedWaypointsFromHubs()
       if (!hadRules) this.save()
@@ -864,6 +883,42 @@ class MemoryStore {
       pathNodes.pop()
     }
     return pathNodes
+  }
+
+  setActiveOrder (order) {
+    if (!order || !order.item || !Number.isFinite(Number(order.targetCount))) {
+      if (this.data.activeOrder !== null) {
+        this.data.activeOrder = null
+        this.save()
+      }
+      return null
+    }
+    const clean = {
+      item: String(order.item),
+      ore: order.ore ? String(order.ore) : null,
+      mode: order.mode === 'gather_blocks' ? 'gather_blocks' : 'strip_mine',
+      targetCount: Math.max(1, Math.min(512, Math.round(Number(order.targetCount)))),
+      targetY: (order.targetY !== null && order.targetY !== undefined && Number.isFinite(Number(order.targetY))) ? Math.round(Number(order.targetY)) : null,
+      depositThreshold: Number.isFinite(Number(order.depositThreshold)) ? Math.max(1, Math.min(64, Math.round(Number(order.depositThreshold)))) : 16,
+      depositSurplus: order.depositSurplus !== false,
+      depositChest: (order.depositChest && Number.isFinite(Number(order.depositChest.x)))
+        ? { x: Math.round(Number(order.depositChest.x)), y: Math.round(Number(order.depositChest.y ?? 64)), z: Math.round(Number(order.depositChest.z)) }
+        : null,
+      owner: order.owner ? String(order.owner) : null,
+      totalDeposited: Math.max(0, Math.round(Number(order.totalDeposited) || 0)),
+      startedAt: Number(order.startedAt) || Date.now(),
+      updatedAt: Date.now()
+    }
+    this.data.activeOrder = clean
+    this.save()
+    return { ...clean, ...(clean.depositChest ? { depositChest: { ...clean.depositChest } } : {}) }
+  }
+
+  getActiveOrder () {
+    const o = this.data.activeOrder
+    if (!o) return null
+    if (o.updatedAt && Date.now() - o.updatedAt >= 24 * 60 * 60 * 1000) return null
+    return { ...o, ...(o.depositChest ? { depositChest: { ...o.depositChest } } : {}) }
   }
 
   snapshot () {

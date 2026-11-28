@@ -11,7 +11,12 @@ const inventory = require('./inventory')
 const navigate = require('./skills/navigate')
 
 const goals = () => require('mineflayer-pathfinder').goals
-const STATION_BLOCKS = { crafting_table: ['crafting_table'], furnace: ['furnace', 'lit_furnace'] }
+const STATION_BLOCKS = {
+  crafting_table: ['crafting_table'],
+  furnace: ['furnace', 'lit_furnace'],
+  blast_furnace: ['blast_furnace', 'lit_blast_furnace'],
+  smoker: ['smoker', 'lit_smoker']
+}
 
 /** stations the bot just failed to reach (per bot → position → until): skipped for a few minutes */
 const unreachable = new WeakMap()

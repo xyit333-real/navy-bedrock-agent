@@ -90,6 +90,19 @@ function checkStatusQuery (commandText, { bot, activeTask = null } = {}) {
   return { reply: `Affirmative. Current position: ${coords}.${taskPart}${hp}`.slice(0, 120) }
 }
 
+const READ_ONLY_QUERY_RE = /^(?:what|where|how|why|who|when|which|do you|did you|are you|have you|is there|are there|tell me|list|show|inventory|status|progress|report)\b|\?$/i
+const READ_ONLY_MUTATION_RE = /\b(?:come|head|go|walk|move|travel|follow|mine|dig|gather|chop|farm|plant|harvest|till|drop|give|toss|bring|fetch|grab|take|deliver|sort|organize|tidy|dump|empty|file|clear|flatten|tunnel|terraform|breed|feed|shear|milk|compost|torch|light|place|put|stay|stop|halt|wait|pause|resume|build|sleep|craft|smelt|fish|hunt|explore|guard|protect|defend|boat|board|dismount|row|remember|save|register|set|mark|designate|remove|delete|unprotect|scan|index|restock|resupply|withdraw|deposit|store|unload|cancel|start)\b/i
+
+/**
+ * True when a chat message is a pure read-only question/conversation that can be answered without preempting the bot's active task.
+ */
+function isReadOnlyQuery (commandText) {
+  const clean = String(commandText || '').trim()
+  if (!clean || clean.length > 160) return false
+  if (READ_ONLY_MUTATION_RE.test(clean)) return false
+  return READ_ONLY_QUERY_RE.test(clean)
+}
+
 /**
  * Turn raw HTTP/timeout errors into concise, readable in-game chat lines.
  */
@@ -368,6 +381,7 @@ module.exports = {
   cleanCommandText,
   checkSocialAck,
   checkStatusQuery,
+  isReadOnlyQuery,
   formatCommandError,
   summarizeFallbackResult,
   parseFallbackCommand

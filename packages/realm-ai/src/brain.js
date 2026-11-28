@@ -22,7 +22,7 @@ const {
   stripMine
 } = require('./skills')
 const { hasCarriedBed } = require('./skills/common')
-const { COPPER_CHESTS, discoverStorageContainers, fileDumpChest } = require('./storage')
+const { COPPER_CHESTS, discoverStorageContainers, fileDumpChest, findInStorage } = require('./storage')
 const {
   RESUMABLE_TOOLS,
   TASK_REPLACING_TOOLS,
@@ -38,6 +38,7 @@ const {
   cleanCommandText,
   checkSocialAck,
   checkStatusQuery,
+  isReadOnlyQuery,
   formatCommandError,
   summarizeFallbackResult,
   parseFallbackCommand
@@ -93,6 +94,7 @@ class RealmBrain {
     this._smeltCooldownUntil = 0
     this._sleepCooldownUntil = 0
     this._woodCooldownUntil = 0
+    this._obtainCooldownUntil = 0
     this._dumpCheckCooldownUntil = 0
     this._declutterCooldownUntil = 0
     this._lastInventory = null
@@ -448,6 +450,13 @@ class RealmBrain {
 
     this.syncBedNotesToLastBed()
     this.syncProtectedZonesToAgent()
+    if (!this.soak && !this.activeOrder) {
+      const savedOrder = this.memory?.getActiveOrder?.()
+      if (savedOrder) {
+        this.activeOrder = savedOrder
+        this.log(`[order] Restored persisted work order: ${savedOrder.item} (${savedOrder.totalDeposited}/${savedOrder.targetCount}${savedOrder.targetY != null ? ` @ Y=${savedOrder.targetY}` : ''})`)
+      }
+    }
     const rememberNearbyBed = () => {
       try {
         const b = restSkill.bedNear(bot, 14)
@@ -479,7 +488,7 @@ class RealmBrain {
       const inAgentRun = Boolean(this.agent?.isRunning || (this.agent?.tasks || []).some(t => t && t.ms == null))
       this._needsManualRecover = !inAgentRun
       this._needsPostDeathRestock = true
-      this.activeOrder = null
+      this.setActiveOrder(null)
       this.resumableTask = null
       this.abortCurrentTask('died')
 
@@ -784,8 +793,37 @@ class RealmBrain {
         await this.runForeground(`flee ${phobia.kind}`, 'phobia', (signal) =>
           fleeFromEntity(this.agent, phobia.entity, { safeDistance: 13, signal })
         ).catch(() => {})
-        if (this._running && fleeSeq === this._commandSeq && this.config.autonomousPlay && this.mode === 'idle') {
-          this.scheduleIdle(3000)
+        if (this._running && fleeSeq === this._commandSeq && !this._taskAbort) {
+          if (!this.activeOrder && this.resumableTask) {
+            const taskToResume = this.resumableTask
+            const resumeMode = taskToResume.name === 'follow_player' ? 'follow' : taskToResume.name === 'guard' ? 'guard' : 'command'
+            this.log(`[brain] Resuming task after phobia escape: ${taskToResume.name}(${JSON.stringify(taskToResume.args)})`)
+            this.runForeground(`resumed ${taskToResume.name}`, resumeMode, async (sig) => {
+              try {
+                await this.executeTool(taskToResume.name, taskToResume.args, { sender: taskToResume.sender || null, signal: sig })
+                if (!sig.aborted && this.resumableTask === taskToResume) this.resumableTask = null
+              } catch (err) {
+                if (!sig.aborted && this.resumableTask === taskToResume) this.resumableTask = null
+                throw err
+              }
+            }).then(() => {
+              if (this._running && this.config.autonomousPlay && !this._taskAbort) this.scheduleIdle(2000)
+            }).catch(err => {
+              if (!/aborted|preempted/i.test(err.message)) this.log(`[${taskToResume.name}] ended: ${err.message}`)
+              if (this._running && this.config.autonomousPlay && !this._taskAbort) this.scheduleIdle(3000)
+            })
+          } else if (!this.activeOrder && this.standingEscort && !this._holdPosition && !this.agent.bot?.vehicle) {
+            const escort = this.standingEscort
+            const escortMode = escort.name === 'guard' ? 'guard' : 'follow'
+            this.log(`[brain] Resuming standing escort after phobia escape: ${escort.name}(${JSON.stringify(escort.args)})`)
+            this.runForeground(`escort ${escort.name}`, escortMode, (sig) =>
+              this.executeTool(escort.name, escort.args, { sender: escort.sender || null, signal: sig })
+            ).catch(err => {
+              if (!/aborted|preempted/i.test(err.message)) this.log(`[${escort.name}] ended: ${err.message}`)
+            })
+          } else if (this.config.autonomousPlay && this.mode === 'idle') {
+            this.scheduleIdle(3000)
+          }
         }
       } finally {
         this._phobiaPending = false
@@ -856,6 +894,70 @@ class RealmBrain {
     this._idleTimer.unref?.()
   }
 
+  setActiveOrder (order) {
+    this.activeOrder = order || null
+    if (!this.soak) {
+      this.memory?.setActiveOrder?.(this.activeOrder)
+    }
+    return this.activeOrder
+  }
+
+  async answerReadOnlyQuery (username, command) {
+    const bot = this.agent?.bot
+    const lower = String(command || '').toLowerCase()
+    const storageMatch = lower.match(/\bwhere\s+(?:is|are)(?:\s+(?:my|the|all|our))?\s+([a-z0-9_ ]+)\??$/)
+    if (storageMatch && this.memory) {
+      const itemQuery = storageMatch[1].trim().replace(/\s+/g, '_')
+      const found = findInStorage(this.memory, { item: itemQuery })
+      if (found?.ok && found.matches?.length) {
+        const top = found.matches[0]
+        this.saySafe(`${found.totalCount} ${itemQuery.replace(/_/g, ' ')} indexed in ${top.label || top.category || 'storage'} at (${top.at.x}, ${top.at.y}, ${top.at.z}).`)
+        return
+      }
+    }
+    if (/\b(?:how\s+much|how\s+many|inventory|what\s+do\s+you\s+have)\b/.test(lower) && bot?.inventory) {
+      const counts = inventory.counts(bot)
+      const orderNote = this.activeOrder
+        ? ` Order: ${this.activeOrder.totalDeposited + countOrderItem(bot, this.activeOrder.item)}/${this.activeOrder.targetCount} ${this.activeOrder.item}.`
+        : ''
+      if (!this.llm?.configured) {
+        const top = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => `${v} ${k.replace(/_/g, ' ')}`).join(', ')
+        this.saySafe(`Carrying: ${top || 'nothing'}.${orderNote}`)
+        return
+      }
+    }
+    if (!this.llm?.configured) {
+      const p = bot?.entity?.position
+      const coords = p ? `(${Math.round(p.x)}, ${Math.round(p.y)}, ${Math.round(p.z)})` : 'unknown'
+      this.saySafe(`Standing at ${coords}. Active task: ${this.activeTaskLabel || this.mode}.`)
+      return
+    }
+    try {
+      const state = buildWorldState(this.agent, {
+        mode: this.mode,
+        activeTask: this.activeTaskLabel,
+        memory: this.memory.snapshot(),
+        storage: this.memory.storageSummary?.(),
+        recentActions: this.recentActions,
+        recentItemGains: this.recentItemGains
+      })
+      const sayOnlyTools = TOOL_DEFINITIONS.filter(t => t.name === 'say')
+      const reply = await this.llm.complete({
+        systemPrompt: COMMAND_SYSTEM_PROMPT,
+        messages: [{
+          role: 'user',
+          content: `Player "${username}" asked a read-only question (do NOT cancel current task; reply concisely in chat): ${command}\n\nWorld state:\n${JSON.stringify(state)}`
+        }],
+        tools: sayOnlyTools
+      })
+      const sayCall = (reply.calls || []).find(c => c.name === 'say' && c.args?.message)
+      const text = sayCall?.args?.message || reply.text
+      if (text) this.saySafe(text)
+    } catch (err) {
+      this.log(`[query] read-only answer failed: ${err.message}`)
+    }
+  }
+
   handlePlayerCommand (username, rawMessage, { fromChatEvent = false } = {}) {
     this._lastCommandAt = Date.now()
     if (!fromChatEvent) {
@@ -881,6 +983,11 @@ class RealmBrain {
     const status = checkStatusQuery(command, { bot: this.agent?.bot, activeTask: this.activeTaskLabel })
     if (status) {
       this.saySafe(status.reply)
+      return
+    }
+
+    if (isReadOnlyQuery(command)) {
+      this.answerReadOnlyQuery(username, command).catch(() => {})
       return
     }
 
@@ -1268,8 +1375,11 @@ class RealmBrain {
             if (!sig.aborted && this.resumableTask === taskToResume) this.resumableTask = null
             throw err
           }
+        }).then(() => {
+          if (this._running && this.config.autonomousPlay && !this._taskAbort) this.scheduleIdle(2000)
         }).catch(err => {
           if (!/aborted|preempted/i.test(err.message)) this.log(`[${taskToResume.name}] ended: ${err.message}`)
+          if (this._running && this.config.autonomousPlay && !this._taskAbort) this.scheduleIdle(4000)
         })
       } else if (this._running && !controller.signal.aborted && !this.activeOrder && !ranStopTask && !this._holdPosition && !this.agent.bot?.vehicle) {
         if (this.standingEscort) {
@@ -1393,7 +1503,7 @@ class RealmBrain {
               }
             })
           }
-          this.activeOrder = null
+          this.setActiveOrder(null)
           const returnTo = !this.soak ? this.findEscortTarget(order.owner) : null
           if (returnTo) {
             this._idlePausedUntil = 0
@@ -1465,16 +1575,21 @@ class RealmBrain {
             })
             if (res?.deposited) {
               order.totalDeposited += sumOrderDeposited(res.deposited, order.item)
+              this.setActiveOrder(order)
             }
             this.recordAction(`order:strip_mine(${order.ore}) -> gained=${res?.gained ?? 0}`)
           } else {
             res = await this.executeTool('gather_blocks', { item: order.item, count: Math.min(16, remaining) }, { signal })
           }
           if (bot.health <= 0 || res?.stoppedReason === 'died') {
-            this.activeOrder = null
+            this.setActiveOrder(null)
             return
           }
-          if (res?.ok === false) {
+          const zeroProgressStop = res?.ok !== false &&
+            order.mode === 'strip_mine' &&
+            (res?.gained ?? 0) <= 0 &&
+            ['blocked', 'blocked_by_hazard', 'inventory_full', 'water_hazard', 'pickaxe_depleted', 'ascent_blocked', 'descent_blocked', 'protected_zone'].includes(res?.stoppedReason)
+          if (res?.ok === false || zeroProgressStop) {
             this.log(`[order] step failed: ${res.error || res.stoppedReason || 'failed'}`)
             const needsPick = res.stoppedReason === 'pickaxe_depleted' || /requires at least a .*_pickaxe/i.test(res.error || '')
             const homeChest = this.getHomeChest()
@@ -1496,7 +1611,7 @@ class RealmBrain {
             }
             order.consecutiveFailures = (order.consecutiveFailures || 0) + 1
             if (order.consecutiveFailures >= 2) {
-              this.activeOrder = null
+              this.setActiveOrder(null)
               this._idlePausedUntil = Date.now() + 15000
               this.saySafe(`Work order paused: ${String(res.error || res.stoppedReason || 'missing required tools').slice(0, 90)}`)
             }
@@ -1508,7 +1623,7 @@ class RealmBrain {
             this.log(`[order] step failed: ${err.message}`)
             order.consecutiveFailures = (order.consecutiveFailures || 0) + 1
             if (order.consecutiveFailures >= 2) {
-              this.activeOrder = null
+              this.setActiveOrder(null)
               this.saySafe(`Work order paused: ${String(err.message).slice(0, 90)}`)
             }
           }
@@ -1580,7 +1695,7 @@ class RealmBrain {
                 }
               }
             }
-            if (!chosen && survivalOpts.autoSleep) {
+            if (!chosen && survivalOpts.autoSleep && Date.now() >= this._obtainCooldownUntil) {
               const freeBed = findOpportunisticBedCraft(bot, { allowNearbySheep: false })
               if (freeBed) chosen = { name: 'obtain_item', args: { item: freeBed.bedItem, count: 1 } }
             }
@@ -1594,11 +1709,24 @@ class RealmBrain {
               chosen = { name: 'go_to_player', args: { username: nearest.username, range: Math.min(16, Math.max(6, Math.round(maxWanderRadius / 3))) } }
             } else {
               chosen = nextSurvivalStep(bot, survivalOpts)
+              if (chosen?.name === 'obtain_item' && Date.now() < this._obtainCooldownUntil) {
+                chosen = null
+              }
             }
           }
         }
       }
       if (signal.aborted || !chosen) return
+
+      const applyIdleFailureCooldown = (step) => {
+        if (!step) return
+        if (step.name === 'get_food') this._foodCooldownUntil = Date.now() + 180000
+        if (step.name === 'mine_blocks') this._mineCooldownUntil = Date.now() + 180000
+        if (step.name === 'smelt_item') this._smeltCooldownUntil = Date.now() + 180000
+        if (step.name === 'sleep_or_shelter' || step.name === 'craft_opportunistic_bed') this._sleepCooldownUntil = Date.now() + 90000
+        if (step.name === 'gather_blocks' && step.args?.item === 'log') this._woodCooldownUntil = Date.now() + 180000
+        if (step.name === 'obtain_item') this._obtainCooldownUntil = Date.now() + 120000
+      }
 
       hadIdleWork = true
       this.activeIdleStep = chosen.name
@@ -1623,6 +1751,7 @@ class RealmBrain {
           })
         }
         if (res?.ok === false) {
+          applyIdleFailureCooldown(chosen)
           const streak = (this._failureStreak.get(chosen.name) || 0) + 1
           this._failureStreak.set(chosen.name, streak)
           if (!this.soak && streak >= 2) this.reportFailure(chosen.name, res.error)
@@ -1638,11 +1767,7 @@ class RealmBrain {
           })
         }
         if (!signal.aborted && !/aborted|preempted|proximity tether|soak anchor tether/i.test(err.message)) {
-          if (chosen.name === 'get_food') this._foodCooldownUntil = Date.now() + 180000
-          if (chosen.name === 'mine_blocks') this._mineCooldownUntil = Date.now() + 180000
-          if (chosen.name === 'smelt_item') this._smeltCooldownUntil = Date.now() + 180000
-          if (chosen.name === 'sleep_or_shelter' || chosen.name === 'craft_opportunistic_bed') this._sleepCooldownUntil = Date.now() + 90000
-          if (chosen.name === 'gather_blocks' && chosen.args?.item === 'log') this._woodCooldownUntil = Date.now() + 180000
+          applyIdleFailureCooldown(chosen)
           this.log(`[idle] ${chosen.name} failed: ${err.message}`)
           this.recordAction(`idle:${chosen.name} failed: ${err.message.slice(0, 60)}`)
           const streak = (this._failureStreak.get(chosen.name) || 0) + 1
@@ -1672,6 +1797,7 @@ module.exports = {
   cleanCommandText,
   checkSocialAck,
   checkStatusQuery,
+  isReadOnlyQuery,
   formatCommandError,
   summarizeFallbackResult,
   parseFallbackCommand,

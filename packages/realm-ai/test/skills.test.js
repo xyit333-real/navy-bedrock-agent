@@ -568,11 +568,17 @@ describe('@bedboo/realm-ai skills & containers', () => {
       assert.ok(spoken.some(s => /Affirmative\. Strip mining diamond/i.test(s)), `expected Affirmative, got ${JSON.stringify(spoken)}`)
       assert.strictEqual(rBrain.resumableTask?.name, 'strip_mine')
 
-      // Interrupt with a question -> answers question AND resumes strip_mine automatically!
+      // 1) Read-only question answers WITHOUT aborting the active strip_mine!
       rBrain.handlePlayerCommand('vinifishy', 'navy what ore is most plentiful?')
+      await new Promise(r => setTimeout(r, 25))
+      assert.ok(spoken.some(s => /Coal and copper are most plentiful/i.test(s)))
+      assert.strictEqual(stripMineRuns, 1, 'read-only question must not abort active strip_mine')
+
+      // 2) An actual interrupting command (e.g. remember) preempts strip_mine #1 and resumes strip_mine #2 automatically!
+      llmTurn = 1
+      rBrain.handlePlayerCommand('vinifishy', 'navy remember camp is at 10 64 10')
       await rBrain._commandQueue
       if (rBrain._taskPromise) await rBrain._taskPromise.catch(() => {})
-      assert.ok(spoken.some(s => /Coal and copper are most plentiful/i.test(s)))
       assert.strictEqual(stripMineRuns, 2)
       rBrain.stop()
 

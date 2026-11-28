@@ -1752,4 +1752,217 @@ describe('@bedboo/realm-ai survival & recovery', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('keeps active tasks running on read-only queries, persists activeOrder, routes stripMine via Y-level waypoints, checks y+2 gravity-liquid, and protects shared furnaces (Phase 3 v1.5.5)', async () => {
+    const { Vec3 } = require('vec3')
+    const world = require('@bedboo/agent/src/world')
+    const smeltMod = require('@bedboo/agent/src/skills/smelt')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const surviveMod = require('@bedboo/agent/src/skills/survive')
+    const digMod = require('@bedboo/agent/src/dig')
+    const agentInv = require('@bedboo/agent/src/inventory')
+    const { isReadOnlyQuery } = require('../src/chat_router')
+    const { stripMine } = require('../src/skills')
+
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    const origStepTo = navigateMod.stepTo
+    const origClimbUp = surviveMod.climbUp
+    const origNearStr = digMod.nearStructure
+    const origDigBlock = digMod.digBlock
+    const origPickup = digMod.pickupNear
+    const origMakeRoom = agentInv.makeRoom
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'realm-ai-p3-v155-'))
+    try {
+      // 1. Non-preempting read-only query classification & execution without abortCurrentTask()
+      assert.strictEqual(isReadOnlyQuery('what are your thoughts on the nether?'), true)
+      assert.strictEqual(isReadOnlyQuery('how much iron do you have?'), true)
+      assert.strictEqual(isReadOnlyQuery('where is the gold?'), true)
+      assert.strictEqual(isReadOnlyQuery('go mine 128 iron'), false)
+      assert.strictEqual(isReadOnlyQuery('can you craft a pickaxe?'), false)
+      assert.strictEqual(isReadOnlyQuery('stop'), false)
+
+      const spoken = []
+      const qBot = Object.assign(new EventEmitter(), {
+        username: 'NavyBench6484',
+        health: 20,
+        food: 20,
+        game: { dimension: 'overworld' },
+        time: { timeOfDay: 2000 },
+        entity: { position: new Vec3(1611, 16, 1788) },
+        entities: {},
+        players: {},
+        inventory: { items: () => [{ name: 'raw_iron', count: 24 }], slots: [], emptySlotCount: () => 30 },
+        registry: { blocksByName: {} },
+        pathfinder: { setGoal: () => {} },
+        clearControlStates: () => {},
+        chat: (m) => spoken.push(m)
+      })
+      const memFile = path.join(tmpDir, 'mem.json')
+      const mem = new MemoryStore(memFile)
+      mem.setActiveOrder({
+        item: 'raw_iron',
+        ore: 'iron',
+        mode: 'strip_mine',
+        targetCount: 128,
+        targetY: 16,
+        totalDeposited: 32,
+        owner: 'vinifishy'
+      })
+      // Reload MemoryStore & verify activeOrder survives restart and hydrates on RealmBrain#start()
+      const memReload = new MemoryStore(memFile)
+      assert.strictEqual(memReload.getActiveOrder()?.totalDeposited, 32)
+
+      let abortCalls = 0
+      const p3Brain = new RealmBrain({
+        agent: { bot: qBot, cancelTask: () => { abortCalls++ } },
+        llm: {
+          configured: true,
+          complete: async () => ({ text: 'Diamonds generate predominantly at Y-58.', calls: [] })
+        },
+        memory: memReload,
+        config: { autonomousPlay: false, joinGreeting: false, botTrigger: 'navy', owners: ['vinifishy'] },
+        log: () => {}
+      })
+      p3Brain.start()
+      assert.strictEqual(p3Brain.activeOrder?.targetCount, 128, 'RealmBrain#start() must restore persisted activeOrder')
+
+      p3Brain.handlePlayerCommand('vinifishy', 'navy what level is diamond at?')
+      await new Promise(r => setTimeout(r, 25))
+      assert.strictEqual(abortCalls, 0, 'read-only query must NOT abort the active foreground task')
+      assert.ok(spoken.some(s => /Y-58/i.test(s)), `expected non-preempting answer, got ${JSON.stringify(spoken)}`)
+      p3Brain.stop()
+
+      // 2. world.safeToDig y+2 gravity-liquid guard: refuses digging under gravel holding back lava/water
+      const gravBot = {
+        blockAt: (p) => {
+          if (p.x === 0 && p.y === 16 && p.z === 0) return { name: 'stone', position: p, boundingBox: 'block', diggable: true }
+          if (p.x === 0 && p.y === 17 && p.z === 0) return { name: 'gravel', position: p, boundingBox: 'block', diggable: true }
+          if (p.x === 0 && p.y === 18 && p.z === 0) return { name: 'lava', position: p, boundingBox: 'empty', diggable: false }
+          return { name: 'stone', position: p, boundingBox: 'block', diggable: true }
+        }
+      }
+      assert.strictEqual(world.safeToDig(gravBot, new Vec3(0, 16, 0)), false, 'safeToDig must reject digging under gravel with lava at y+2')
+
+      // 3. stripMine routes from Y=-59 to Y=-30 via learned Y=-33 staircase waypoint instead of building a noob dirt tower,
+      //    and rotates away from collapsing gravel floor over open air while recording blockedHeadings
+      const wpMem = new MemoryStore(path.join(tmpDir, 'wp.json'))
+      const w0 = wpMem.recordWaypoint({ x: 1530, y: -59, z: 1779, kind: 'stair', saveNow: false })
+      const w1 = wpMem.recordWaypoint({ x: 1545, y: -45, z: 1782, kind: 'stair', connectFromId: w0.id, saveNow: false })
+      wpMem.recordWaypoint({ x: 1559, y: -33, z: 1784, kind: 'stair', connectFromId: w1.id, saveNow: true })
+
+      let climbUpCalls = 0
+      const walkedGoals = []
+      navigateMod.ensurePathfinder = () => {}
+      navigateMod.movements = () => ({ exclusionAreasBreak: [] })
+      navigateMod.goto = async (b, goal) => {
+        walkedGoals.push({ x: Math.round(goal.x), y: Math.round(goal.y), z: Math.round(goal.z) })
+        b.entity.position = new Vec3(goal.x + 0.5, goal.y, goal.z + 0.5)
+        return { reached: true, ms: 1 }
+      }
+      const stepped = []
+      navigateMod.stepTo = async (b, dest) => {
+        stepped.push({ x: dest.x, y: dest.y, z: dest.z })
+        b.entity.position = new Vec3(dest.x + 0.5, dest.y, dest.z + 0.5)
+        return true
+      }
+      surviveMod.climbUp = async () => { climbUpCalls++ }
+      digMod.nearStructure = () => false
+      digMod.pickupNear = async () => {}
+      digMod.digBlock = async () => true
+      agentInv.makeRoom = async () => {}
+
+      const stairMineBot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(1530.5, -59, 1779.5), yaw: -Math.PI / 2 },
+        registry: { blocksByName: {}, itemsByName: {} },
+        findBlocks: () => [],
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          // Place collapsing gravel bridge over air directly east of (1559, -33, 1784) -> (1560, -34, 1784) gravel over (1560, -35, 1784) air
+          if (f.x === 1560 && f.y === -34 && f.z === 1784) return { name: 'gravel', position: f, boundingBox: 'block', diggable: true }
+          if (f.x === 1560 && f.y === -35 && f.z === 1784) return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+          return { name: 'deepslate', position: f, boundingBox: 'block', diggable: true }
+        },
+        canDigBlock: () => true,
+        equip: async () => {},
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => 20,
+          items: () => [
+            { type: 257, name: 'iron_pickaxe', count: 2 },
+            { type: 50, name: 'torch', count: 24 },
+            { type: 364, name: 'cooked_beef', count: 12 },
+            { type: 5, name: 'oak_planks', count: 16 }
+          ]
+        }
+      }
+      const smRes = await stripMine({ bot: stairMineBot, _memory: wpMem }, {
+        ore: 'any',
+        count: 16,
+        maxLength: 2,
+        targetY: -30,
+        direction: 'east'
+      })
+      assert.strictEqual(smRes.ok, true)
+      assert.strictEqual(climbUpCalls, 0, 'stripMine must use learned Y=-33 staircase waypoint instead of survive.climbUp noob dirt tower')
+      assert.ok(walkedGoals.some(g => g.x === 1559 && g.y === -33 && g.z === 1784), `expected walk to Y=-33 stair waypoint, got ${JSON.stringify(walkedGoals)}`)
+      assert.strictEqual(stepped.some(s => s.x === 1560 && s.z === 1784), false, 'must rotate away from unsupported gravel over open air drop')
+      assert.ok(stairMineBot._stripMineMemory?.blockedHeadings?.size >= 1, 'blocked gravel-drop heading should be recorded in spatial memory')
+
+      // 4. smelt.js: blast_furnace/smoker preference & shared player furnace protection
+      assert.strictEqual(smeltMod.preferredSmelterKind('raw_iron'), 'blast_furnace')
+      assert.strictEqual(smeltMod.preferredSmelterKind('beef'), 'smoker')
+      assert.strictEqual(smeltMod.preferredSmelterKind('cobblestone'), 'furnace')
+      assert.strictEqual(smeltMod.itemMsForBlock('blast_furnace'), 5000)
+      assert.strictEqual(smeltMod.itemMsForBlock('smoker'), 5000)
+      assert.strictEqual(smeltMod.itemMsForBlock('furnace'), 10000)
+
+      let tookForeign = false
+      const furnacePos = new Vec3(2, 64, 0)
+      const sharedFurnaceBot = {
+        entity: { position: new Vec3(0.5, 64, 0.5), eyeHeight: 1.62 },
+        registry: {
+          blocksByName: { furnace: { id: 61 }, lit_furnace: { id: 62 }, blast_furnace: { id: 451 } },
+          itemsByName: { raw_iron: { id: 18 }, coal: { id: 263 }, iron_ingot: { id: 265 } }
+        },
+        findBlocks: ({ matching }) => (Array.isArray(matching) && matching.includes(61) ? [furnacePos] : []),
+        blockAt: (p) => (p.floored().equals(furnacePos) ? { name: 'furnace', position: furnacePos } : { name: 'air' }),
+        inventory: {
+          slots: new Array(46).fill(null),
+          items: () => [{ type: 18, name: 'raw_iron', count: 4 }, { type: 263, name: 'coal', count: 4 }]
+        },
+        openFurnace: async () => ({
+          inputItem: () => ({ name: 'raw_gold', count: 16 }),
+          outputItem: () => ({ name: 'gold_ingot', count: 8 }),
+          fuelItem: () => ({ name: 'coal', count: 8 }),
+          takeInput: async () => { tookForeign = true },
+          takeOutput: async () => { tookForeign = true },
+          takeFuel: async () => { tookForeign = true },
+          putInput: async () => {},
+          putFuel: async () => {},
+          close: () => {}
+        })
+      }
+      await assert.rejects(
+        () => smeltMod.smeltItem(sharedFurnaceBot, { item: 'iron_ingot', count: 4, furnaces: 1 }),
+        /foreign items/i
+      )
+      assert.strictEqual(tookForeign, false, 'smeltItem must never steal or empty foreign items from a shared player furnace')
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+      navigateMod.stepTo = origStepTo
+      surviveMod.climbUp = origClimbUp
+      digMod.nearStructure = origNearStr
+      digMod.digBlock = origDigBlock
+      digMod.pickupNear = origPickup
+      agentInv.makeRoom = origMakeRoom
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

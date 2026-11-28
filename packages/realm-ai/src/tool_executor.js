@@ -73,7 +73,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       try { bot?.clearControlStates() } catch {}
       brain.mode = 'idle'
       brain.activeTaskLabel = null
-      brain.activeOrder = null
+      brain.setActiveOrder ? brain.setActiveOrder(null) : (brain.activeOrder = null)
       brain.resumableTask = null
       brain.standingEscort = null
       brain._holdPosition = true
@@ -140,7 +140,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
     case 'work_order': {
       const act = String(args.action || 'status').trim().toLowerCase()
       if (act === 'cancel' || act === 'stop') {
-        brain.activeOrder = null
+        brain.setActiveOrder ? brain.setActiveOrder(null) : (brain.activeOrder = null)
         return { ok: true, status: 'cancelled' }
       }
       if (act === 'status') {
@@ -187,7 +187,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
             depositChest = { x: Math.round(rc.x), y: Math.round(rc.y), z: Math.round(rc.z) }
           }
         }
-        brain.activeOrder = {
+        const nextOrder = {
           item,
           ore: spec ? spec.key : null,
           mode: spec ? 'strip_mine' : 'gather_blocks',
@@ -200,6 +200,8 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           totalDeposited: 0,
           startedAt: Date.now()
         }
+        if (typeof brain.setActiveOrder === 'function') brain.setActiveOrder(nextOrder)
+        else brain.activeOrder = nextOrder
         brain._idlePausedUntil = 0
         brain._lastCommandAt = 0
         return { ok: true, status: 'started', order: brain.activeOrder }

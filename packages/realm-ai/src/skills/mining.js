@@ -1037,9 +1037,51 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       }
     }
 
+    // If still not near goalY (no supply chest sits at goalY, e.g. Y=-30), walk to the nearest learned 3D staircase
+    // waypoint within ±8 blocks of goalY so Navy takes existing stairs instead of building a noob dirt tower or digging inside base!
+    if (
+      Math.abs(bot.entity.position.y - goalY) > 6 &&
+      agent?._memory &&
+      typeof agent._memory.getWaypoints === 'function'
+    ) {
+      const wpList = agent._memory.getWaypoints(curDim)?.nodes || []
+      let bestLevelWp = null
+      let bestLevelScore = Infinity
+      for (const wp of wpList) {
+        if (!wp || !Number.isFinite(wp.x) || !Number.isFinite(wp.y) || !Number.isFinite(wp.z)) continue
+        const yDiff = Math.abs(wp.y - goalY)
+        if (yDiff > 8) continue
+        const horiz = Math.hypot(wp.x - bot.entity.position.x, wp.z - bot.entity.position.z)
+        if (horiz > 220) continue
+        if (findBlockingProtectedZone(agent, new Vec3(Math.floor(wp.x), Math.floor(wp.y), Math.floor(wp.z)))) continue
+        const sc = yDiff * 8 + horiz * 0.25
+        if (sc < bestLevelScore) {
+          bestLevelScore = sc
+          bestLevelWp = wp
+        }
+      }
+      if (bestLevelWp) {
+        const wpDist = Math.hypot(
+          bestLevelWp.x - bot.entity.position.x,
+          bestLevelWp.y - bot.entity.position.y,
+          bestLevelWp.z - bot.entity.position.z
+        )
+        agent.event?.('log', { msg: `strip_mine: moving from Y=${Math.round(bot.entity.position.y)} to learned Y=${bestLevelWp.y} staircase waypoint at (${bestLevelWp.x}, ${bestLevelWp.y}, ${bestLevelWp.z}) for Y=${goalY}` })
+        await walkToPosition(agent, bestLevelWp, {
+          range: 2,
+          timeout: Math.max(120000, Math.min(300000, Math.round(wpDist * 1200))),
+          signal,
+          allowDigFallback: false
+        }).catch((err) => {
+          if (signal?.aborted || err?.code === 'ABORTED') throw err
+        })
+      }
+    }
+
     const supplyNearY = validSupplyChest && Math.abs(bot.entity.position.y - goalY) <= 12 &&
       Math.hypot(validSupplyChest.x - bot.entity.position.x, validSupplyChest.z - bot.entity.position.z) <= 96
-    const entranceSameLevel = !Number.isFinite(mineEntrance?.y) || Math.abs(bot.entity.position.y - mineEntrance.y) <= 24
+    const inBlockedZoneNow = Boolean(findBlockingProtectedZone(agent, bot.entity.position.floored()))
+    const entranceSameLevel = inBlockedZoneNow || !Number.isFinite(mineEntrance?.y) || Math.abs(bot.entity.position.y - mineEntrance.y) <= 24
     if (
       mineEntrance &&
       !supplyNearY &&
@@ -1047,7 +1089,7 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       Number.isFinite(mineEntrance.x) &&
       Number.isFinite(mineEntrance.z) &&
       (mineEntrance.dimension || 'overworld') === curDim &&
-      (bot.entity.position.y > goalY + 4 || Math.hypot(mineEntrance.x - bot.entity.position.x, mineEntrance.z - bot.entity.position.z) > 24) &&
+      (inBlockedZoneNow || bot.entity.position.y > goalY + 4 || Math.hypot(mineEntrance.x - bot.entity.position.x, mineEntrance.z - bot.entity.position.z) > 24) &&
       Math.hypot(mineEntrance.x - bot.entity.position.x, mineEntrance.z - bot.entity.position.z) > 10
     ) {
       const entDist = Math.hypot(mineEntrance.x - bot.entity.position.x, mineEntrance.z - bot.entity.position.z)
@@ -1203,6 +1245,24 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       return world.safeToDig(bot, p)
     }
 
+    // Spatial memory (20 min TTL) of blocked/flooded headings and explored parallel branch cells
+    const MINE_MEM_TTL = 20 * 60 * 1000
+    const mineMem = bot._stripMineMemory || (bot._stripMineMemory = { blockedHeadings: new Map(), visitedBranches: new Map() })
+    const nowMem = Date.now()
+    for (const [k, until] of mineMem.blockedHeadings) if (until <= nowMem) mineMem.blockedHeadings.delete(k)
+    for (const [k, until] of mineMem.visitedBranches) if (until <= nowMem) mineMem.visitedBranches.delete(k)
+    const headingKey = (p, idx) => `${Math.floor(p.x / 8)},${Math.floor(p.y / 6)},${Math.floor(p.z / 8)}|${idx}`
+    const branchKey = (p) => `${Math.floor(p.x / 3)},${Math.floor(p.y / 6)},${Math.floor(p.z / 3)}`
+    const isBlockedHeading = (p, idx) => (mineMem.blockedHeadings.get(headingKey(p, idx)) || 0) > Date.now()
+    const markBlockedHeading = (p, idx) => {
+      if (mineMem.blockedHeadings.size > 128) mineMem.blockedHeadings.clear()
+      mineMem.blockedHeadings.set(headingKey(p, idx), Date.now() + MINE_MEM_TTL)
+    }
+    const markVisitedBranch = (p) => {
+      if (mineMem.visitedBranches.size > 512) mineMem.visitedBranches.clear()
+      mineMem.visitedBranches.set(branchKey(p), Date.now() + MINE_MEM_TTL)
+    }
+
     let dirIdx = 0
     const dirStr = String(direction || 'forward').toLowerCase()
     if (dirStr === 'east') dirIdx = 0
@@ -1222,9 +1282,11 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       const scoreCardinal = (idx) => {
         const d = STRIP_CARDINALS[idx]
         let solid = 0
-        let nearHazard = 0
+        let nearHazard = isBlockedHeading(startFeet, idx) ? 2 : 0
+        let visitedPenalty = 0
         for (let k = 1; k <= 6; k++) {
           const pf = startFeet.plus(d.scaled(k))
+          if ((mineMem.visitedBranches.get(branchKey(pf)) || 0) > Date.now()) visitedPenalty++
           const ph = pf.offset(0, 1, 0)
           for (const p of [pf, ph]) {
             if (!isSafeTunnelCell(p)) {
@@ -1235,7 +1297,7 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
             if (b && !world.isPassable(b)) solid++
           }
         }
-        return { solid, nearHazard }
+        return { solid: Math.max(0, solid - visitedPenalty), nearHazard }
       }
       const facingScore = scoreCardinal(dirIdx)
       if (facingScore.nearHazard > 0 || facingScore.solid < 6) {
@@ -1523,7 +1585,9 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
 
       const floorPos = nextFeet.offset(0, -1, 0)
       const floorBlk = bot.blockAt(floorPos)
-      if (floorBlk && world.isLava(floorBlk)) {
+      const subFloorBlk = bot.blockAt(floorPos.offset(0, -1, 0))
+      if (floorBlk && (world.isLava(floorBlk) || (world.isFalling(floorBlk) && (!subFloorBlk || world.isPassable(subFloorBlk) || world.isLiquid(subFloorBlk))))) {
+        markBlockedHeading(curFeet, dirIdx)
         dirIdx = (dirIdx + 1) % 4
         turns++
         continue
@@ -1539,6 +1603,7 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
           pluggedWater = Boolean(afterFloor && !world.isPassable(afterFloor) && !world.isLiquid(afterFloor))
         }
         if (!pluggedWater) {
+          markBlockedHeading(curFeet, dirIdx)
           dirIdx = (dirIdx + 1) % 4
           turns++
           continue
@@ -1550,6 +1615,7 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
           await bot.equip(filler, 'hand').catch(() => {})
           await bot.placeBlock(pr.ref, pr.face).catch(() => {})
         } else {
+          markBlockedHeading(curFeet, dirIdx)
           dirIdx = (dirIdx + 1) % 4
           turns++
           continue
@@ -1564,6 +1630,7 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       if (stepped) {
         steps++
         consecutiveStepFails = 0
+        markVisitedBranch(nextFeet)
         if (!bot.entity.isInWater) {
           lastSafeTunnelPos = bot.entity.position.floored()
         }
