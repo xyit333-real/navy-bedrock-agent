@@ -971,4 +971,56 @@ describe('@bedboo/realm-ai Hybrid Quartermaster storage', () => {
       fs.rmSync(memPath, { force: true })
     }
   })
+
+  it('auto-indexes opened chests via recordOpenedChest/containerAction and sorts findInStorage nearest-first', async () => {
+    const { containerAction } = require('../src/skills/containers')
+    const { recordOpenedChest } = require('../src/storage')
+    const navigate = require('@bedboo/agent/src/skills/navigate')
+    const origMovements = navigate.movements
+    const origGoto = navigate.goto
+    navigate.movements = () => ({})
+    navigate.goto = async () => {}
+    const memPath = path.join(os.tmpdir(), `realm-ai-opened-index-${Date.now()}.json`)
+    try {
+      const mem = new MemoryStore(memPath)
+      const chestPos = new Vec3(2, 64, 0)
+      const farPos = new Vec3(40, 64, 0)
+      const nearPos = new Vec3(5, 64, 0)
+      const openBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(0, 64, 0) },
+        loadPlugin: () => {},
+        pathfinder: { setGoal: () => {}, setMovements: () => {} },
+        registry: { blocksByName: { chest: { id: 54 } } },
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if (f.equals(chestPos)) return { name: 'chest', position: f, boundingBox: 'block' }
+          return { name: 'air', position: f, boundingBox: 'empty' }
+        },
+        inventory: { items: () => [], slots: new Array(46).fill(null), emptySlotCount: () => 36 },
+        openContainer: async () => ({
+          inventoryStart: 27,
+          slots: new Array(63).fill(null),
+          containerItems: () => [{ type: ITEM_IDS.oak_planks || 5, name: 'oak_planks', count: 32 }],
+          close: async () => {}
+        })
+      }
+
+      const inspectRes = await containerAction({ bot: openBot }, { action: 'inspect', x: 2, y: 64, z: 0, memory: mem })
+      assert.strictEqual(inspectRes.ok, true)
+      assert.strictEqual(findInStorage(mem, { item: 'oak_planks' }).totalCount, 32, 'containerAction must auto-index opened chest into memory')
+
+      // Record a far chest and a closer chest and verify nearest-first ordering
+      recordOpenedChest(mem, openBot, { name: 'chest', position: farPos }, [{ name: 'oak_log', count: 16 }])
+      recordOpenedChest(mem, openBot, { name: 'chest', position: nearPos }, [{ name: 'oak_log', count: 8 }])
+      const ordered = findInStorage(mem, { item: 'oak_log', origin: { x: 4, y: 64, z: 0 } })
+      assert.strictEqual(ordered.locations.length, 2)
+      assert.strictEqual(ordered.locations[0].chestId, '5,64,0', 'nearest chest must be returned first')
+      assert.strictEqual(ordered.locations[1].chestId, '40,64,0')
+    } finally {
+      navigate.movements = origMovements
+      navigate.goto = origGoto
+      fs.rmSync(memPath, { force: true })
+    }
+  })
 })

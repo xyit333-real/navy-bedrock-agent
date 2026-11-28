@@ -26,17 +26,24 @@ function blocksFor (bot, item, kind) {
   return sources.map((s) => s.block)
 }
 
+const ANY_LOG_RE = /_(?:log|stem)$/
+
 async function run (bot, args, kind) {
   let blocks = args.blocks ? [].concat(args.blocks) : null
   let item = args.item ?? null
+  let itemMatch = null
   if (!blocks) {
     if (!item) throw new SkillError(`${kind} needs args.item or args.blocks`, { code: 'FAILED' })
     blocks = blocksFor(bot, item, null)
-    if (item === 'log') item = null // any log: count blocks
+    if (item === 'log') {
+      item = null // any overworld log: verify actual collected logs in inventory
+      itemMatch = (name) => ANY_LOG_RE.test(String(name || '')) && !/^stripped_/.test(String(name || ''))
+    }
     if (!blocks.length) throw new SkillError(`no block drops ${item}`, { code: 'NO_PLAN' })
   }
   const collect = () => dig.collectBlocks(bot, {
     item,
+    itemMatch,
     count: args.count ?? 1,
     blocks,
     maxDistance: args.maxDistance ?? (kind === 'mine' ? 128 : 64),

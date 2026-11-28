@@ -287,7 +287,7 @@ async function followPlayer (agent, {
   let lastKnownPos = null
   let lastSeenOnlineAt = Date.now()
   let waitingWithoutTargetSince = 0
-  let lastFoodAskAt = 0
+  let lastFoodAskAt = agent?._lastFoodAskAt || 0
   let waitingForFoodAck = false
   let foodPickupUntil = 0
   let sleepRetryAfter = agent?._sleepRetryAfter || 0
@@ -440,8 +440,10 @@ async function followPlayer (agent, {
       if (!bot.vehicle && entity?.position) {
         const playerDist = pos.distanceTo(entity.position)
         const hungry = (bot.food ?? 20) <= 12 || ((bot.health ?? 20) < 15 && (bot.food ?? 20) < 18)
-        if (foodPts <= 0 && hungry && playerDist <= 14 && onRequestFood && (lastFoodAskAt === 0 || now - lastFoodAskAt >= 180000)) {
+        const effectiveLastFoodAskAt = Math.max(lastFoodAskAt, agent?._lastFoodAskAt || 0)
+        if (foodPts <= 0 && hungry && playerDist <= 14 && onRequestFood && (effectiveLastFoodAskAt === 0 || now - effectiveLastFoodAskAt >= 180000)) {
           lastFoodAskAt = now
+          if (agent) agent._lastFoodAskAt = now
           waitingForFoodAck = true
           foodPickupUntil = now + 25000
           if (goalActive) {

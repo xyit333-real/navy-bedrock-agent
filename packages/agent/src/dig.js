@@ -163,11 +163,19 @@ function groundBelow (bot, p) {
  * @param {AbortSignal} [opts.signal]
  * @returns {Promise<{ mined: Record<string, number>, collected: Record<string, number>, ms: number }>}
  */
-async function collectBlocks (bot, { item = null, count = 1, blocks, maxDistance = 64, exploreDistance = 256, biomes, timeout = 480000, signal } = {}) {
+async function collectBlocks (bot, { item = null, itemMatch = null, count = 1, blocks, maxDistance = 64, exploreDistance = 256, biomes, timeout = 480000, signal } = {}) {
   if (!blocks?.length) throw new SkillError('collectBlocks needs block names', { code: 'FAILED' })
   const started = Date.now()
   const before = inventory.counts(bot)
-  const startCount = item ? inventory.count(bot, item) : 0
+  const countMatching = () => {
+    if (item) return inventory.count(bot, item)
+    if (typeof itemMatch === 'function') {
+      return (bot.inventory?.items?.() || []).reduce((s, it) => s + (it && itemMatch(it.name) ? (it.count || 0) : 0), 0)
+    }
+    return 0
+  }
+  const trackInventory = Boolean(item || typeof itemMatch === 'function')
+  const startCount = trackInventory ? countMatching() : 0
   const mined = {}
   let dug = 0
   const tried = new Set()
@@ -186,7 +194,7 @@ async function collectBlocks (bot, { item = null, count = 1, blocks, maxDistance
       await waitTicks(bot, 2, signal).catch(() => {})
     }
   }
-  const progressDone = () => item ? inventory.count(bot, item) - startCount >= count : dug >= count
+  const progressDone = () => trackInventory ? countMatching() - startCount >= count : dug >= count
   if (!biomes) {
     const hints = blocks.map((b) => data.NATURAL[b]?.biomes).filter(Boolean)
     if (hints.length === blocks.length) biomes = [...new Set(hints.flat())]
@@ -219,9 +227,9 @@ async function collectBlocks (bot, { item = null, count = 1, blocks, maxDistance
     }
     const pos = list[0]
     const name = bot.blockAt(pos)?.name
-    const had = item ? inventory.count(bot, item) : 0
+    const had = trackInventory ? countMatching() : 0
     try {
-      if (await mineAt(bot, pos, { signal, item, treePillars })) {
+      if (await mineAt(bot, pos, { signal, item: item || (typeof itemMatch === 'function' && name && itemMatch(name) ? name : null), treePillars })) {
         mined[name] = (mined[name] ?? 0) + 1
         if (name && /_log$/.test(name) && !/^stripped_/.test(name)) {
           const soil = bot.blockAt(pos.offset(0, -1, 0))?.name || ''
@@ -236,11 +244,14 @@ async function collectBlocks (bot, { item = null, count = 1, blocks, maxDistance
         if (autoLight) {
           await autoLight(signal).catch(() => {})
         }
-        if (item && inventory.count(bot, item) <= had && sureDrop(bot, name, item)) {
+        const expectedDrop = item
+          ? sureDrop(bot, name, item)
+          : (typeof itemMatch === 'function' && Boolean(name && itemMatch(name)))
+        if (trackInventory && countMatching() <= had && expectedDrop) {
           // dug, nothing picked up: three in a row → this spot loses its drops (water under the ore, a ledge):
           // leave it for ten minutes and look elsewhere
           if (++fruitless >= 3) {
-            log(bot, `${fruitless} ${name} dug around ${navigate.fmt(pos)} without a single ${item}: leaving the spot`)
+            log(bot, `${fruitless} ${name} dug around ${navigate.fmt(pos)} without a single ${item ?? 'matching drop'}: leaving the spot`)
             for (let dx = -5; dx <= 5; dx++) for (let dy = -5; dy <= 5; dy++) for (let dz = -5; dz <= 5; dz++) tried.add(key(pos.offset(dx, dy, dz)))
             agentOf(bot)?.state?.traps?.push({ x: pos.x, y: pos.y, z: pos.z, until: Date.now() + 10 * 60 * 1000 })
             fruitless = 0
@@ -937,6 +948,7 @@ function nearbyDrops (bot, center, radius, skip, want) {
 async function walkOnto (bot, entity, signal) {
   const deadline = Date.now() + 6000
   const pickupMoves = navigate.movements(bot, { canDig: false, allow1by1towers: false, scafoldingBlocks: [] })
+  let clearedLeaves = false
   let clearedNiche = false
   while (bot.entities[entity.id] && Date.now() < deadline) {
     checkAbort(signal)
@@ -960,10 +972,42 @@ async function walkOnto (bot, entity, signal) {
       if (err?.code === 'NO_PATH' || err?.name === 'NoPath' || err?.code === 'TIMEOUT') unreachable = true
     })
     if (unreachable) {
+      const distToDrop = bot.entity.position.distanceTo(p)
+      const cell = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+      // Low tree foliage blocking walk-only pickup: clear up to 3 non-protected leaf blocks between bot and drop
+      if (!clearedLeaves && bot.entities[entity.id] && distToDrop <= 5.5 && typeof bot.blockAt === 'function') {
+        clearedLeaves = true
+        const from = bot.entity.position
+        const steps = Math.max(1, Math.min(5, Math.ceil(distToDrop)))
+        const seenLeaves = new Set()
+        const leafTargets = []
+        for (let s = 1; s <= steps; s++) {
+          const frac = s / steps
+          const sx = Math.floor(from.x + (p.x - from.x) * frac)
+          const sy = Math.floor(from.y + (p.y - from.y) * frac)
+          const sz = Math.floor(from.z + (p.z - from.z) * frac)
+          for (const dy of [0, 1]) {
+            const lp = new Vec3(sx, sy + dy, sz)
+            const lk = key(lp)
+            if (seenLeaves.has(lk)) continue
+            seenLeaves.add(lk)
+            const lb = bot.blockAt(lp)
+            if (lb && LEAF_BLOCK_RE.test(lb.name || '') && !isProtected(bot, lp) && !navigate.isStructureBlock(lb.name) && world.safeToDig(bot, lp) && bot.canDigBlock?.(lb)) {
+              leafTargets.push(lb)
+            }
+          }
+        }
+        if (leafTargets.length) {
+          for (const lb of leafTargets.slice(0, 3)) {
+            await navigate.digSafe(bot, lb, signal).catch((err) => { if (isAbort(err)) throw err })
+          }
+          await navigate.stepTo(bot, cell, signal, { ticks: 20 }).catch((err) => { if (isAbort(err)) throw err })
+          continue
+        }
+      }
       // Drop sitting inside a 1-block-tall rock pocket right next to us: dig the overhanging non-structure block once
-      if (!clearedNiche && bot.entities[entity.id] && bot.entity.position.distanceTo(p) <= 4.2 && typeof bot.blockAt === 'function') {
+      if (!clearedNiche && bot.entities[entity.id] && distToDrop <= 4.2 && typeof bot.blockAt === 'function') {
         clearedNiche = true
-        const cell = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
         const over = bot.blockAt(cell.offset(0, 1, 0))
         if (over && !world.isPassable(over) && !navigate.isStructureBlock(over.name) && world.safeToDig(bot, over.position) && bot.canDigBlock?.(over)) {
           await navigate.digSafe(bot, over, signal).catch((err) => { if (isAbort(err)) throw err })

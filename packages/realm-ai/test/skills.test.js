@@ -2236,4 +2236,182 @@ describe('@bedboo/realm-ai skills & containers', () => {
       agentInv.makeRoom = origMakeRoom
     }
   })
+
+  it('v1.5.7 field-test fixes: unified storage resupply, storage-aware obtain_item, no axe pre-craft on small logs, go_to_position surfacing, and persisted food-ask cooldown', async () => {
+    const { Vec3 } = require('vec3')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const combatMod = require('@bedboo/agent/src/skills/combat')
+    const { executeTool } = require('../src/tool_executor')
+    const { followPlayer } = require('../src/skills')
+    const { recordOpenedChest } = require('../src/storage')
+
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    const origEquipCombat = combatMod.equipForCombat
+    const tmpMemPath = path.join(os.tmpdir(), `realm-ai-v157-${Date.now()}.json`)
+    try {
+      navigateMod.ensurePathfinder = () => {}
+      navigateMod.movements = () => ({})
+      navigateMod.goto = async (b, goal) => {
+        if (b?.entity && Number.isFinite(goal?.x) && Number.isFinite(goal?.z)) {
+          b.entity.position = new Vec3(goal.x + 0.5, goal.y ?? b.entity.position.y, goal.z + 0.5)
+        }
+        return { reached: true, ms: 1 }
+      }
+      combatMod.equipForCombat = async () => {}
+
+      const mem = new MemoryStore(tmpMemPath)
+      const supplyPos = new Vec3(1676, 74, 1785)
+      const storagePos = new Vec3(1680, 74, 1785)
+      const chests = {
+        '1676,74,1785': [{ type: 263, name: 'coal', metadata: 0, count: 2 }],
+        '1680,74,1785': [
+          { type: 257, name: 'iron_pickaxe', metadata: 0, count: 1 },
+          { type: 50, name: 'torch', metadata: 0, count: 24 },
+          { type: 364, name: 'cooked_beef', metadata: 0, count: 12 },
+          { type: 5, name: 'oak_planks', metadata: 0, count: 16 },
+          { type: 4, name: 'cobblestone', metadata: 0, count: 32 }
+        ]
+      }
+      const inv = []
+      const ranSkills = []
+      const bot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        food: 6,
+        entity: { position: new Vec3(1675.5, 74, 1785.5), yaw: 0 },
+        entities: {},
+        players: {},
+        registry: { blocksByName: { chest: { id: 54 }, oak_log: { id: 17 } }, itemsByName: {} },
+        findBlocks: () => [],
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          const k = `${f.x},${f.y},${f.z}`
+          if (chests[k]) return { name: 'chest', position: f, boundingBox: 'block' }
+          // Solid roof when testing underground go_to_position
+          if (bot.entity.position.y < 60 && f.y >= 61 && f.y <= 63) {
+            return { name: 'stone', position: f, boundingBox: 'block' }
+          }
+          return { name: f.y < 74 ? 'stone' : 'air', position: f, boundingBox: f.y < 74 ? 'block' : 'empty' }
+        },
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => Math.max(0, 36 - inv.length),
+          items: () => inv
+        },
+        openContainer: async (block) => {
+          const k = `${block.position.x},${block.position.y},${block.position.z}`
+          const stacks = chests[k] || []
+          return {
+            inventoryStart: 27,
+            slots: new Array(63).fill(null),
+            containerItems: () => stacks.filter(s => s.count > 0),
+            withdraw: async (type, _meta, count) => {
+              const st = stacks.find(s => s.type === type && s.count > 0)
+              if (!st) throw new Error('missing')
+              const take = Math.min(st.count, count)
+              st.count -= take
+              const ex = inv.find(i => i.name === st.name)
+              if (ex) ex.count += take
+              else inv.push({ type: st.type, name: st.name, metadata: 0, count: take })
+            },
+            close: async () => {}
+          }
+        }
+      }
+      const agent = {
+        bot,
+        _memory: mem,
+        run: async (skill, args) => {
+          ranSkills.push({ skill, args })
+          return { ok: true, skill, args }
+        }
+      }
+      const brain = {
+        agent,
+        memory: mem,
+        soak: null,
+        getMineSupplyChest: () => ({ x: supplyPos.x, y: supplyPos.y, z: supplyPos.z, dimension: 'overworld' }),
+        getHomeChest: () => null,
+        withSuppressedToolBreak: (fn) => fn(),
+        executeTool: (n, a, o) => executeTool(brain, n, a, o)
+      }
+
+      // Index main storage chest in memory
+      recordOpenedChest(mem, bot, { name: 'chest', position: storagePos }, chests['1680,74,1785'])
+
+      // 1. chest_interact resupply tops up from indexed storage chests when supply chest only has 2 coal
+      const resupply = await executeTool(brain, 'chest_interact', { chest: 'supply', item: 'essentials', action: 'withdraw' })
+      assert.strictEqual(resupply.ok, true)
+      assert.strictEqual(resupply.restockedFromStorage, true)
+      assert.ok(inv.some(i => i.name === 'iron_pickaxe'), 'should pull iron_pickaxe from main storage')
+      assert.ok(inv.some(i => i.name === 'torch' && i.count >= 16), 'should pull torches from main storage')
+      assert.ok(inv.some(i => i.name === 'cooked_beef' && i.count >= 8), 'should pull food from main storage')
+      assert.ok(inv.some(i => i.name === 'oak_planks' && i.count >= 8), 'should pull wood from main storage')
+      assert.strictEqual(ranSkills.length, 0, 'resupply must never trigger wild crafting/gathering')
+
+      // 2. obtain_item(stone_pickaxe) pulls missing planks + cobblestone from indexed storage BEFORE running obtain
+      inv.length = 0
+      chests['1680,74,1785'] = [
+        { type: 5, name: 'oak_planks', metadata: 0, count: 16 },
+        { type: 4, name: 'cobblestone', metadata: 0, count: 32 },
+        { type: 257, name: 'iron_pickaxe', metadata: 0, count: 1 }
+      ]
+      recordOpenedChest(mem, bot, { name: 'chest', position: storagePos }, chests['1680,74,1785'])
+      await executeTool(brain, 'obtain_item', { item: 'stone_pickaxe', count: 1 })
+      assert.ok(inv.some(i => i.name === 'oak_planks' && i.count >= 2), 'must pull planks from indexed storage before obtain(stone_pickaxe)')
+      assert.ok(inv.some(i => i.name === 'cobblestone' && i.count >= 3), 'must pull cobblestone from indexed storage before obtain(stone_pickaxe)')
+      assert.strictEqual(ranSkills.at(-1)?.skill, 'obtain')
+      assert.strictEqual(ranSkills.at(-1)?.args?.item, 'stone_pickaxe')
+
+      // Direct storage hit on obtain_item(iron_pickaxe) satisfies immediately without invoking obtain skill
+      const beforeObtainLen = ranSkills.length
+      const directRes = await executeTool(brain, 'obtain_item', { item: 'iron_pickaxe', count: 1 })
+      assert.strictEqual(directRes.ok, true)
+      assert.strictEqual(directRes.via, 'storage')
+      assert.strictEqual(ranSkills.length, beforeObtainLen, 'direct storage hit must skip obtain skill completely')
+
+      // 3. gather_blocks({ item: 'log', count: 2 }) skips axe pre-crafting (no 105s obtain stone_axe/wooden_axe)
+      inv.length = 0
+      ranSkills.length = 0
+      await executeTool(brain, 'gather_blocks', { item: 'log', count: 2 })
+      assert.strictEqual(ranSkills.some(r => r.skill === 'obtain'), false, 'must not try to craft an axe for 2 logs')
+      assert.strictEqual(ranSkills.some(r => r.skill === 'gather'), true)
+
+      // gather_blocks({ item: 'log', count: 8 }) with 0 wood also never calls obtain(stone_axe/wooden_axe)
+      ranSkills.length = 0
+      await executeTool(brain, 'gather_blocks', { item: 'log', count: 8 })
+      assert.strictEqual(ranSkills.some(r => r.skill === 'obtain'), false, 'must not hunt trees to craft an axe when carrying 0 wood')
+
+      // 4. go_to_position surfaces first when trapped underground far from surface goal
+      ranSkills.length = 0
+      bot.entity.position = new Vec3(1901, 59, 1852)
+      await executeTool(brain, 'go_to_position', { x: 1702, y: 79, z: 1769 })
+      assert.strictEqual(ranSkills[0]?.skill, 'surface', 'go_to_position must surface first when underground far from surface target')
+
+      // 5. followPlayer persists agent._lastFoodAskAt across restarts so hungry chat prompt does not spam
+      const pEnt = { id: 1, type: 'player', username: 'vinifishy', position: new Vec3(1705, 79, 1769) }
+      bot.entity.position = new Vec3(1702, 79, 1769)
+      bot.entities = { 1: pEnt }
+      bot.players = { vinifishy: { username: 'vinifishy', entity: pEnt } }
+      bot.pathfinder = { setGoal: () => {}, setMovements: () => {} }
+      bot.clearControlStates = () => {}
+      bot.lookAt = async () => {}
+      let foodAskCount = 0
+      const onRequestFood = () => { foodAskCount++ }
+      for (let run = 0; run < 2; run++) {
+        const ac = new AbortController()
+        setTimeout(() => ac.abort(), 80)
+        await followPlayer(agent, { username: 'vinifishy', protect: false, autoSleep: false, onRequestFood, signal: ac.signal })
+      }
+      assert.strictEqual(foodAskCount, 1, 'persisted agent._lastFoodAskAt must prevent duplicate food ask on follow restart')
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+      combatMod.equipForCombat = origEquipCombat
+      fs.rmSync(tmpMemPath, { force: true })
+    }
+  })
 })

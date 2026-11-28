@@ -262,8 +262,21 @@ async function withContainer (agent, container, fn, { signal } = {}) {
   for (const p of posList) {
     if (signal?.aborted) throw new Error('aborted')
     const dist = Math.hypot(p.x + 0.5 - bot.entity.position.x, p.y - bot.entity.position.y, p.z + 0.5 - bot.entity.position.z)
+    const distY = Math.abs(p.y - bot.entity.position.y)
     let gotoErr = null
-    if (dist > 3.2) {
+    if (dist > 14 || distY > 6) {
+      const { walkToPosition } = require('./skills/navigation')
+      await walkToPosition(agent, p, {
+        range: 2.5,
+        goal: 'near',
+        timeout: Math.min(90000, Math.max(20000, Math.round(dist * 1000))),
+        signal,
+        allowDigFallback: false
+      }).catch((err) => {
+        gotoErr = err
+        lastErr = err
+      })
+    } else if (dist > 3.2) {
       await navigate.goto(bot, new goals.GoalNear(p.x, p.y, p.z, 2.5), {
         signal,
         movements: walkMoves,
@@ -1398,9 +1411,61 @@ async function fileDumpChest (agent, { memory, x, y, z, radius = 14, signal } = 
 }
 
 /**
- * Instant memory lookup of stored items or categories without walking to every chest.
+ * Upsert any opened chest/barrel/copper chest into memory's storage index so every chest Navy has ever opened
+ * becomes searchable for resupply, crafting ingredients, and fetch operations.
  */
-function findInStorage (memory, { item, category, dimension = null } = {}) {
+function recordOpenedChest (memory, bot, block, contents = [], { capacity, freeSlots } = {}) {
+  if (!memory || typeof memory.getStorage !== 'function' || typeof memory.updateStorage !== 'function') return null
+  if (!block || !block.position || !SORTABLE_SET.has(block.name)) return null
+  const pair = getPairedChestBlock(bot, block)
+  const p1 = toVec3(block.position)
+  const p2 = pair ? toVec3(pair.position) : null
+  const k1 = posKey(p1)
+  const k2 = p2 ? posKey(p2) : null
+  const id = (k2 && k2 < k1) ? k2 : k1
+  const positions = p2
+    ? (k2 < k1 ? [{ x: p2.x, y: p2.y, z: p2.z }, { x: p1.x, y: p1.y, z: p1.z }] : [{ x: p1.x, y: p1.y, z: p1.z }, { x: p2.x, y: p2.y, z: p2.z }])
+    : [{ x: p1.x, y: p1.y, z: p1.z }]
+  const isDouble = Boolean(p2) || (Number.isFinite(capacity) && capacity > 27)
+  const isCopper = COPPER_CHEST_SET.has(block.name)
+  const dimension = bot?.game?.dimension || 'overworld'
+  const st = memory.getStorage() || {}
+  const prev = st.chests?.[id] || {}
+  const stacks = (contents || []).filter(Boolean)
+  const items = summarizeStacks(stacks)
+  const cap = Number.isFinite(capacity) ? capacity : (prev.capacity || (isDouble ? 54 : 27))
+  const free = Number.isFinite(freeSlots) ? freeSlots : Math.max(0, cap - stacks.length)
+  const entry = {
+    ...prev,
+    id,
+    dimension,
+    at: { ...positions[0] },
+    positions,
+    isDouble,
+    isCopper,
+    block: block.name,
+    role: prev.role || 'overflow',
+    category: prev.category || 'misc',
+    label: prev.label || formatCategoryLabel(prev.category || 'misc'),
+    fromSign: Boolean(prev.fromSign),
+    manual: Boolean(prev.manual),
+    signText: prev.signText || '',
+    capacity: cap,
+    freeSlots: free,
+    items
+  }
+  delete entry.unreachable
+  delete entry.unreachableAt
+  const nextChests = { ...(st.chests || {}), [id]: entry }
+  memory.updateStorage({ chests: nextChests })
+  return entry
+}
+
+/**
+ * Instant memory lookup of stored items or categories without walking to every chest.
+ * When `origin` is provided, matching chests are sorted nearest-first.
+ */
+function findInStorage (memory, { item, category, dimension = null, origin = null } = {}) {
   const st = memory?.getStorage?.() || {}
   const chests = Object.values(st.chests || {})
   if (!chests.length) {
@@ -1441,6 +1506,15 @@ function findInStorage (memory, { item, category, dimension = null } = {}) {
     }
   }
 
+  if (origin && Number.isFinite(origin.x) && Number.isFinite(origin.z) && locations.length > 1) {
+    const oy = Number.isFinite(origin.y) ? origin.y : 64
+    locations.sort((a, b) => {
+      const da = a?.at ? Math.hypot(a.at.x - origin.x, (a.at.y ?? oy) - oy, a.at.z - origin.z) : Infinity
+      const db = b?.at ? Math.hypot(b.at.x - origin.x, (b.at.y ?? oy) - oy, b.at.z - origin.z) : Infinity
+      return da - db
+    })
+  }
+
   return {
     ok: locations.length > 0,
     query: item || category,
@@ -1450,14 +1524,15 @@ function findInStorage (memory, { item, category, dimension = null } = {}) {
 }
 
 /**
- * Withdraw a requested item (exact or fuzzy match) from remembered storage chests.
+ * Withdraw a requested item (exact or fuzzy match) from remembered storage chests (nearest chest first).
  */
-async function fetchFromStorage (agent, { memory, item, count = 1, radius = 14, maxDistance = null, rescanOnMiss = true, signal } = {}) {
+async function fetchFromStorage (agent, { memory, item, count = 1, radius = 14, maxDistance = null, rescanOnMiss = true, exactOnly = false, signal } = {}) {
   const bot = agent.bot
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
   if (!item) return { ok: false, error: 'Specify which item to fetch from storage.' }
 
   const dimension = bot.game?.dimension || 'overworld'
+  const origin = bot.entity.position
   const filterLocs = (res) => {
     if (!Number.isFinite(maxDistance) || !res?.locations) return res
     const pos = bot.entity.position
@@ -1468,10 +1543,10 @@ async function fetchFromStorage (agent, { memory, item, count = 1, radius = 14, 
     return { ...res, ok: filtered.length > 0, locations: filtered }
   }
 
-  let lookup = filterLocs(findInStorage(memory, { item, dimension }))
+  let lookup = filterLocs(findInStorage(memory, { item, dimension, origin }))
   if ((!lookup.ok || !lookup.locations.length) && rescanOnMiss !== false) {
     const scan = await scanStorageRoom(agent, { memory, radius, signal })
-    if (scan.ok) lookup = filterLocs(findInStorage(memory, { item, dimension }))
+    if (scan.ok) lookup = filterLocs(findInStorage(memory, { item, dimension, origin }))
   }
   if (!lookup.ok || !lookup.locations.length) {
     return { ok: false, error: `Could not find "${item}" in storage.` }
@@ -1500,7 +1575,7 @@ async function fetchFromStorage (agent, { memory, item, count = 1, radius = 14, 
         stacks.sort((a, b) => (a.name === qLower ? 0 : 1) - (b.name === qLower ? 0 : 1))
         for (const stack of stacks) {
           if (remaining <= 0 || signal?.aborted || emptyInventorySlots(bot) === 0) break
-          if (stack.name !== qLower && !stack.name.includes(qLower)) continue
+          if (exactOnly ? stack.name !== qLower : (stack.name !== qLower && !stack.name.includes(qLower))) continue
           const take = Math.min(stack.count, remaining)
           await win.withdraw(stack.type, stack.metadata ?? null, take, stack.nbt)
           fetched += take
@@ -1846,6 +1921,7 @@ module.exports = {
   scanStorageRoom,
   sortStorageRoom,
   fileDumpChest,
+  recordOpenedChest,
   findInStorage,
   fetchFromStorage,
   setDumpChest,

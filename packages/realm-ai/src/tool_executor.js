@@ -4,12 +4,13 @@ const dig = require('@bedboo/agent/src/dig')
 const restSkill = require('@bedboo/agent/src/skills/rest')
 const { isNight } = restSkill
 const { extractCoordsFromText } = require('./locator')
-const { hasCarriedBed, countSupplyItems } = require('./skills/common')
+const { hasCarriedBed, countSupplyItems, isLogItemName } = require('./skills/common')
 const { countOrderItem, resolveBedCraftItem } = require('./survival_planner')
 const {
   claimNearbyBed,
   runAgentSkill,
   walkToPosition,
+  surfaceIfNeededFor,
   followPlayer,
   guardArea,
   goToPlayer,
@@ -21,6 +22,7 @@ const {
   underOpenSkyIgnoringTrees,
   placeTorches,
   ensureTaskSupplies,
+  pullMaterialsForObtain,
   terraformArea,
   tendAnimals,
   resolveOreStripSpec,
@@ -210,8 +212,46 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
     }
     case 'obtain_item': {
       const req = String(args.item || '').trim().toLowerCase()
+      const wantCount = args.count ?? 1
       if (['log', 'logs', 'wood'].includes(req)) {
-        return brain.executeTool('gather_blocks', { item: 'log', count: args.count ?? 6 }, { sender, signal })
+        const wantLogs = args.count ?? 6
+        if (!brain.soak && brain.memory && bot?.entity?.position) {
+          const dim = bot.game?.dimension || 'overworld'
+          const logLookup = findInStorage(brain.memory, { item: '_log', dimension: dim, origin: bot.entity.position })
+          const nearLogLoc = (logLookup.locations || []).find(loc =>
+            loc?.at && Math.hypot(loc.at.x - bot.entity.position.x, loc.at.z - bot.entity.position.z) <= 96 &&
+            Math.abs((loc.at.y ?? bot.entity.position.y) - bot.entity.position.y) <= 32
+          )
+          const foundLogName = nearLogLoc
+            ? Object.entries(nearLogLoc.items || {}).find(([nm, cnt]) => cnt > 0 && isLogItemName(nm) && !/^stripped_/.test(nm))?.[0]
+            : null
+          if (foundLogName) {
+            const fetchedLog = await fetchFromStorage(agent, {
+              memory: brain.memory,
+              item: foundLogName,
+              count: wantLogs,
+              maxDistance: 104,
+              rescanOnMiss: false,
+              exactOnly: true,
+              signal
+            }).catch(() => null)
+            if (fetchedLog?.ok && fetchedLog.fetched >= wantLogs) {
+              return { ok: true, item: fetchedLog.item, count: fetchedLog.fetched, via: 'storage', fromChests: fetchedLog.fromChests }
+            }
+          }
+        }
+        return brain.executeTool('gather_blocks', { item: 'log', count: wantLogs }, { sender, signal })
+      }
+      if (!brain.soak && brain.memory && req) {
+        const pulled = await pullMaterialsForObtain(agent, {
+          item: req,
+          count: wantCount,
+          memory: brain.memory,
+          signal
+        }).catch(() => null)
+        if (pulled?.satisfied) {
+          return { ok: true, item: args.item, count: inventory.count(bot, req), via: 'storage', fromChests: pulled.fromChests }
+        }
       }
       if (req === 'torch' && (inventory.count(bot, 'coal') > 0 || inventory.count(bot, 'charcoal') > 0)) {
         const wantTorches = Math.max(4, args.count ?? 8)
@@ -240,7 +280,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           return { ok: false, error: NO_HAND_MINING_MSG }
         }
       }
-      return runAgentSkill(agent, 'obtain', { item: args.item, count: args.count ?? 1 }, { signal, timeout: 300000 })
+      return runAgentSkill(agent, 'obtain', { item: args.item, count: wantCount }, { signal, timeout: 300000 })
     }
     case 'mine_blocks': {
       await ensureTaskSupplies(agent, {
@@ -272,13 +312,18 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
     }
     case 'gather_blocks': {
       const gatherTarget = String(args.item || '').toLowerCase()
-      if (gatherTarget === 'log') {
-        await ensureTaskSupplies(agent, {
-          needTools: ['axe'],
-          memory: brain.memory,
-          homeChest: brain.getHomeChest(),
-          signal
-        }).catch(() => {})
+      const gatherCount = args.count ?? 6
+      if (gatherTarget === 'log' || isLogItemName(gatherTarget)) {
+        // Skip axe provisioning for small log counts (<= 4: faster by hand), and never hunt trees to craft an axe
+        if (gatherCount > 4) {
+          await ensureTaskSupplies(agent, {
+            needTools: ['axe'],
+            allowCraft: countSupplyItems(bot).wood >= 6,
+            memory: brain.memory,
+            homeChest: brain.getHomeChest(),
+            signal
+          }).catch(() => {})
+        }
       } else if (['dirt', 'sand', 'gravel', 'clay', 'mud', 'snow'].includes(gatherTarget)) {
         await ensureTaskSupplies(agent, {
           needTools: ['shovel'],
@@ -288,10 +333,10 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         }).catch(() => {})
       }
       try {
-        return await runAgentSkill(agent, 'gather', { item: args.item, count: args.count ?? 6 }, { signal, timeout: 180000 })
+        return await runAgentSkill(agent, 'gather', { item: args.item, count: gatherCount }, { signal, timeout: 180000 })
       } catch (err) {
         if (err?.code === 'NO_PLAN' && args.item && bot.registry.blocksByName?.[args.item]) {
-          return runAgentSkill(agent, 'gather', { blocks: [args.item], count: args.count ?? 6 }, { signal, timeout: 180000 })
+          return runAgentSkill(agent, 'gather', { blocks: [args.item], count: gatherCount }, { signal, timeout: 180000 })
         }
         throw err
       }
@@ -308,6 +353,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       return res
     }
     case 'go_to_position': {
+      await surfaceIfNeededFor(agent, { x: args.x, y: args.y, z: args.z }, signal)
       const dist = bot?.entity?.position ? Math.hypot((args.x ?? 0) - bot.entity.position.x, (args.z ?? 0) - bot.entity.position.z) : 0
       const navTimeout = Math.min(480000, Math.max(120000, Math.round(dist * 550)))
       const res = await walkToPosition(agent, { x: args.x, y: args.y, z: args.z }, { range: args.range ?? 2, goal: 'near', timeout: navTimeout, signal })
@@ -492,15 +538,61 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
             tz = homeChest.z
           }
         }
-        const res = await containerAction(agent, {
+        const actLower = String(args.action ?? 'inspect').toLowerCase()
+        const itemLower = String(args.item ?? 'all').toLowerCase().trim()
+        const isResupplyMode = actLower === 'withdraw' && ['essentials', 'essential', 'basic', 'basics', 'kit', 'gear', 'tools', 'supplies', 'mining_kit', 'food', 'rations'].includes(itemLower)
+        const invBefore = isResupplyMode ? inventory.counts(bot) : null
+        let res = await containerAction(agent, {
           action: args.action ?? 'inspect',
           item: args.item ?? 'all',
           count: args.count,
           x: tx,
           y: ty,
           z: tz,
+          memory: brain.memory,
           signal
         })
+        // When resupplying (essentials / mining_kit / food), top up any remaining gaps from ALL indexed storage chests
+        if (isResupplyMode && brain.memory && !signal?.aborted) {
+          const indexedChests = Object.keys(brain.memory.getStorage?.()?.chests || {}).length
+          const isFoodOnly = ['food', 'rations'].includes(itemLower)
+          const curSup = countSupplyItems(bot)
+          const needsTopUp = isFoodOnly
+            ? curSup.food < 12
+            : (curSup.pickaxes < (itemLower === 'mining_kit' ? 2 : 1) || curSup.torches < 16 || curSup.food < 8 || curSup.wood < 8)
+          if (needsTopUp && indexedChests > 0) {
+            await ensureTaskSupplies(agent, {
+              needTools: isFoodOnly ? [] : ['pickaxe', 'sword', 'axe', 'shovel'],
+              minPickaxes: itemLower === 'mining_kit' ? 2 : 1,
+              needTorches: isFoodOnly ? 0 : (itemLower === 'mining_kit' ? 32 : 16),
+              needFood: isFoodOnly ? 16 : 8,
+              needWood: isFoodOnly ? 0 : 8,
+              allowCraft: false,
+              scanLiveChests: false,
+              maxChestDistance: 96,
+              maxChestVertical: 32,
+              memory: brain.memory,
+              homeChest: chestHint === 'home' ? null : homeChest,
+              supplyChest: null,
+              signal
+            }).catch(() => null)
+            const invAfter = inventory.counts(bot)
+            const totalWithdrew = { ...(res?.withdrew || {}) }
+            for (const [k, afterCnt] of Object.entries(invAfter)) {
+              const delta = afterCnt - (invBefore?.[k] || 0)
+              if (delta > (totalWithdrew[k] || 0)) totalWithdrew[k] = delta
+            }
+            if (Object.keys(totalWithdrew).length > Object.keys(res?.withdrew || {}).length || Object.values(totalWithdrew).reduce((a, b) => a + b, 0) > Object.values(res?.withdrew || {}).reduce((a, b) => a + b, 0)) {
+              res = {
+                ...res,
+                ok: true,
+                withdrew: totalWithdrew,
+                restockedFromStorage: true
+              }
+              delete res.error
+            }
+          }
+        }
         if (sender && res?.ok !== false && bot?.entity?.position) brain.soak?.setAnchor(bot.entity.position, 'chest_interact')
         return res
       })

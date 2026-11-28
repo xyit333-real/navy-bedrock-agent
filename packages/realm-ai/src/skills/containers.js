@@ -7,6 +7,7 @@ const combat = require('@bedboo/agent/src/skills/combat')
 const inventory = require('@bedboo/agent/src/inventory')
 const world = require('@bedboo/agent/src/world')
 const { parseSignLabel, itemMatchesChestRule } = require('../item_catalog')
+const { recordOpenedChest } = require('../storage')
 const {
   CONTAINER_BLOCKS,
   TOOL_TIER_ORDER,
@@ -226,9 +227,10 @@ function buildMiningKitPlan (bot, contents = [], { mode = 'essentials' } = {}) {
 /**
  * Inspect, withdraw from, or deposit into a nearby/targeted chest, barrel, or container.
  */
-async function containerAction (agent, { action = 'inspect', item = 'all', count, x, y, z, radius = 32, signal } = {}) {
+async function containerAction (agent, { action = 'inspect', item = 'all', count, x, y, z, radius = 32, memory = null, signal } = {}) {
   const bot = agent.bot
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
+  const mem = memory || agent?._memory || null
 
   let pos = null
   if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
@@ -565,6 +567,16 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
     return { ok: false, error: `Unsupported container action "${action}". Use inspect, withdraw, or deposit.` }
   } finally {
     if (win) {
+      if (mem) {
+        try {
+          const curItems = win.containerItems?.() || []
+          const capacity = Number.isFinite(win?.inventoryStart) ? win.inventoryStart : undefined
+          const freeSlots = Array.isArray(win?.slots) && Number.isFinite(capacity)
+            ? win.slots.slice(0, capacity).filter(s => !s).length
+            : undefined
+          recordOpenedChest(mem, bot, block, curItems, { capacity, freeSlots })
+        } catch {}
+      }
       await Promise.resolve(win.close?.()).catch(() => {})
       await sleep(80, signal)
     }

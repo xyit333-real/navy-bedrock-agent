@@ -957,4 +957,137 @@ describe('Phase 4 lifecycle caps, cancellation, and WeakMap hooks', () => {
     await assert.rejects(() => p2, /manual cancel/)
     assert.strictEqual(agent.isRunning, false)
   })
+
+  it('registers custom add-on doors (poplar_door) in movements.openable and toggles throughDoor on unknown open state', async () => {
+    const navigateMod = require('../src/skills/navigate')
+    const registry = require('prismarine-registry')('bedrock_1.26.51')
+    const customBlocks = {
+      ...registry.blocksByName,
+      poplar_door: { id: 9876, name: 'poplar_door', boundingBox: 'block' }
+    }
+    const movBot = Object.assign(new EventEmitter(), {
+      registry: { ...registry, blocksByName: customBlocks },
+      version: 'bedrock_1.26.51',
+      entity: { position: new Vec3(0, 64, 0) },
+      inventory: Object.assign(new EventEmitter(), { items: () => [], slots: [] }),
+      pathfinder: { setGoal: () => {}, setMovements: () => {}, bestHarvestTool: () => null },
+      loadPlugin: () => {},
+      world: {}
+    })
+    const moves = navigateMod.movements(movBot)
+    assert.strictEqual(moves.openable.has(9876), true, 'custom poplar_door must be registered in movements.openable')
+    assert.strictEqual(moves.blocksCantBreak.has(9876), true, 'custom poplar_door must remain unbreakable')
+
+    // Custom poplar_door omits open_bit: first click closes an already-open door, second toggle re-opens it
+    let doorOpen = true
+    let activateCalls = 0
+    const doorPos = new Vec3(1, 64, 0)
+    const doorBot = {
+      entity: { position: new Vec3(0.5, 64, 0.5), eyeHeight: 1.62, onGround: true },
+      blockAt: (p) => {
+        const f = p.floored()
+        if (f.y < 64) return { name: 'stone', position: f, boundingBox: 'block' }
+        if (f.x === 1 && f.z === 0 && (f.y === 64 || f.y === 65)) {
+          return {
+            name: 'poplar_door',
+            position: f,
+            boundingBox: 'block',
+            getProperties: () => ({ upper_block_bit: f.y === 65 ? 1 : 0 }) // no open_bit!
+          }
+        }
+        return { name: 'air', position: f, boundingBox: 'empty' }
+      },
+      activateBlock: async () => {
+        activateCalls++
+        doorOpen = !doorOpen
+      },
+      lookAt: async () => {},
+      setControlState: (ctrl, val) => {
+        if (ctrl === 'forward' && val && doorOpen) {
+          doorBot.entity.position = doorBot.entity.position.offset(1, 0, 0)
+        }
+      },
+      waitForTicks: async () => {}
+    }
+    const passed = await navigateMod.throughDoor(doorBot, new Vec3(0, 64, 0), undefined, new Vec3(5, 64, 0))
+    assert.strictEqual(passed, true)
+    assert.strictEqual(activateCalls, 2, 'should toggle custom door a second time after first click closed it')
+    assert.strictEqual(doorBot.entity.position.floored().x, 2)
+  })
+
+  it('dig.pickupNear breaks blocking tree leaves for dropped logs and gather(log) counts collected inventory logs', async () => {
+    const digMod = require('../src/dig')
+    const navigateMod = require('../src/skills/navigate')
+    const gatherSkill = require('../src/skills/gather')
+
+    const origGoto = navigateMod.goto
+    const origStepTo = navigateMod.stepTo
+    const origDigSafe = navigateMod.digSafe
+    const origMoves = navigateMod.movements
+    const origCollect = digMod.collectBlocks
+    try {
+      navigateMod.movements = () => ({})
+      const dugLeaves = []
+      const dropPos = new Vec3(2.5, 64, 0.5)
+      const leafPos = new Vec3(1, 64, 0)
+      let leafCleared = false
+      const pickupBot = {
+        entity: { position: new Vec3(0.5, 64, 0.5), eyeHeight: 1.62 },
+        entities: {
+          77: { id: 77, name: 'item_entity', position: dropPos, getDroppedItem: () => ({ name: 'oak_log' }) }
+        },
+        inventory: { items: () => [], slots: [] },
+        blockAt: (p) => {
+          const f = p.floored()
+          if (f.equals(leafPos) && !leafCleared) {
+            return { name: 'oak_leaves', position: f, boundingBox: 'block', diggable: true }
+          }
+          if (f.y < 64) return { name: 'grass_block', position: f, boundingBox: 'block', diggable: true }
+          return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+        },
+        canDigBlock: () => true,
+        waitForTicks: async () => {}
+      }
+      navigateMod.goto = async () => {
+        if (!leafCleared) throw Object.assign(new Error('No path'), { code: 'NO_PATH' })
+        delete pickupBot.entities[77]
+      }
+      navigateMod.digSafe = async (_b, blk) => {
+        dugLeaves.push(blk.name)
+        leafCleared = true
+      }
+      navigateMod.stepTo = async (b, cell) => {
+        b.entity.position = cell.offset(0.5, 0, 0.5)
+        delete b.entities[77]
+        return true
+      }
+      await digMod.pickupNear(pickupBot, dropPos, { item: 'oak_log', radius: 4, wait: 100, timeout: 3000 })
+      assert.deepStrictEqual(dugLeaves, ['oak_leaves'], 'pickupNear must dig blocking oak_leaves to reach dropped log')
+      assert.strictEqual(pickupBot.entities[77], undefined, 'drop should be collected after clearing leaves')
+
+      // gather({ item: 'log' }) passes itemMatch predicate to collectBlocks so dug-but-uncollected logs do not satisfy count
+      let capturedOpts = null
+      digMod.collectBlocks = async (_b, opts) => {
+        capturedOpts = opts
+        return { mined: { oak_log: 2 }, collected: { oak_log: 2 }, ms: 1 }
+      }
+      const gBot = {
+        registry: { blocksByName: { oak_log: { id: 17, harvestTools: null } } },
+        inventory: { items: () => [], slots: [] }
+      }
+      await gatherSkill.run(gBot, { item: 'log', count: 2, obtainTool: false }, 'gather')
+      assert.strictEqual(capturedOpts.item, null)
+      assert.strictEqual(typeof capturedOpts.itemMatch, 'function')
+      assert.strictEqual(capturedOpts.itemMatch('oak_log'), true)
+      assert.strictEqual(capturedOpts.itemMatch('poplar_log'), true)
+      assert.strictEqual(capturedOpts.itemMatch('stripped_oak_log'), false)
+      assert.strictEqual(capturedOpts.itemMatch('oak_planks'), false)
+    } finally {
+      navigateMod.goto = origGoto
+      navigateMod.stepTo = origStepTo
+      navigateMod.digSafe = origDigSafe
+      navigateMod.movements = origMoves
+      digMod.collectBlocks = origCollect
+    }
+  })
 })

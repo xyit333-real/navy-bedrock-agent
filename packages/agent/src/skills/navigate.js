@@ -153,7 +153,12 @@ function movements (bot, overrides) {
     base.liquidCost = 10 // swimming is slow and long underwater stretches drown the bot
     base.allowFreeMotion = false
     for (const b of Object.values(bot.registry.blocksByName || {})) {
-      if (b && isStructureBlock(b.name)) base.blocksCantBreak.add(b.id)
+      if (!b) continue
+      if (isStructureBlock(b.name)) base.blocksCantBreak.add(b.id)
+      if (isDoorName(b.name)) {
+        base.openable?.add(b.id)
+        base.interactableBlocks?.add?.(b.name)
+      }
     }
     const scaffold = []
     for (const name of inventory.FILLER) {
@@ -623,6 +628,17 @@ async function climbOnto (bot, landing, signal) {
   return ok
 }
 
+/** true when block properties indicate an open door/gate (covers vanilla `open_bit`/`open` and custom add-on keys) */
+function isDoorOpenProp (props) {
+  if (!props || typeof props !== 'object') return null
+  if (props.open_bit !== undefined) return Boolean(props.open_bit)
+  if (props.open !== undefined) return Boolean(props.open)
+  for (const [k, v] of Object.entries(props)) {
+    if (/open/i.test(k)) return Boolean(v)
+  }
+  return null
+}
+
 /** a wooden door / fence gate beside the feet: open it if closed, step into it and out the other side */
 async function throughDoor (bot, pos, signal, toward) {
   for (const d of world.HORIZONTAL) {
@@ -637,9 +653,17 @@ async function throughDoor (bot, pos, signal, toward) {
       const props = door.getProperties?.() || {}
       const isUpper = props.upper_block_bit === 1 || props.upper_block_bit === true
       const stateDoor = isUpper ? (bot.blockAt(cell.offset(0, -1, 0)) || door) : door
-      if (!stateDoor.getProperties?.()?.open_bit) await bot.activateBlock(stateDoor)
+      const openState = isDoorOpenProp(stateDoor.getProperties?.())
+      if (openState !== true) await bot.activateBlock(stateDoor)
       await waitTicks(bot, 5, signal)
-      if (!(await stepTo(bot, cell, signal, { ticks: 25 })) || !(await stepTo(bot, landing, signal, { ticks: 25 }))) {
+      let passed = (await stepTo(bot, cell, signal, { ticks: 25 })) && (await stepTo(bot, landing, signal, { ticks: 25 }))
+      if (!passed) {
+        // Custom add-on doors (e.g. poplar_door) may omit or invert open_bit: toggle once and retry
+        await bot.activateBlock(stateDoor)
+        await waitTicks(bot, 5, signal)
+        passed = (await stepTo(bot, cell, signal, { ticks: 25 })) && (await stepTo(bot, landing, signal, { ticks: 25 }))
+      }
+      if (!passed) {
         log(bot, `unstick: could not get through the ${door.name} at ${fmt(cell)}`)
         continue
       }
