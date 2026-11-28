@@ -1782,6 +1782,10 @@ describe('@bedboo/realm-ai survival & recovery', () => {
       assert.strictEqual(isReadOnlyQuery('where is the gold?'), true)
       assert.strictEqual(isReadOnlyQuery('go mine 128 iron'), false)
       assert.strictEqual(isReadOnlyQuery('can you craft a pickaxe?'), false)
+      assert.strictEqual(isReadOnlyQuery('can you kill this zombie?'), false)
+      assert.strictEqual(isReadOnlyQuery('could you cook this beef?'), false)
+      assert.strictEqual(isReadOnlyQuery('will you claim this bed?'), false)
+      assert.strictEqual(isReadOnlyQuery('please help me?'), false)
       assert.strictEqual(isReadOnlyQuery('stop'), false)
 
       const spoken = []
@@ -1835,20 +1839,22 @@ describe('@bedboo/realm-ai survival & recovery', () => {
       assert.ok(spoken.some(s => /Y-58/i.test(s)), `expected non-preempting answer, got ${JSON.stringify(spoken)}`)
       p3Brain.stop()
 
-      // 2. world.safeToDig y+2 gravity-liquid guard: refuses digging under gravel holding back lava/water
+      // 2. world.safeToDig multi-block gravity-liquid guard: refuses digging under 1-4 tall gravel columns holding back lava/water
       const gravBot = {
         blockAt: (p) => {
           if (p.x === 0 && p.y === 16 && p.z === 0) return { name: 'stone', position: p, boundingBox: 'block', diggable: true }
-          if (p.x === 0 && p.y === 17 && p.z === 0) return { name: 'gravel', position: p, boundingBox: 'block', diggable: true }
-          if (p.x === 0 && p.y === 18 && p.z === 0) return { name: 'lava', position: p, boundingBox: 'empty', diggable: false }
+          if (p.x === 0 && (p.y === 17 || p.y === 18) && p.z === 0) return { name: 'gravel', position: p, boundingBox: 'block', diggable: true }
+          if (p.x === 0 && p.y === 19 && p.z === 0) return { name: 'lava', position: p, boundingBox: 'empty', diggable: false }
           return { name: 'stone', position: p, boundingBox: 'block', diggable: true }
         }
       }
-      assert.strictEqual(world.safeToDig(gravBot, new Vec3(0, 16, 0)), false, 'safeToDig must reject digging under gravel with lava at y+2')
+      assert.strictEqual(world.safeToDig(gravBot, new Vec3(0, 16, 0)), false, 'safeToDig must reject digging under multi-block gravel column with lava above')
 
       // 3. stripMine routes from Y=-59 to Y=-30 via learned Y=-33 staircase waypoint instead of building a noob dirt tower,
       //    and rotates away from collapsing gravel floor over open air while recording blockedHeadings
       const wpMem = new MemoryStore(path.join(tmpDir, 'wp.json'))
+      // Disconnected breadcrumb closer to Y=-30 must NOT beat the connected staircase waypoint wp_1559_-33_1784!
+      wpMem.recordWaypoint({ x: 1600, y: -30, z: 1850, kind: 'crumb', saveNow: false })
       const w0 = wpMem.recordWaypoint({ x: 1530, y: -59, z: 1779, kind: 'stair', saveNow: false })
       const w1 = wpMem.recordWaypoint({ x: 1545, y: -45, z: 1782, kind: 'stair', connectFromId: w0.id, saveNow: false })
       wpMem.recordWaypoint({ x: 1559, y: -33, z: 1784, kind: 'stair', connectFromId: w1.id, saveNow: true })
@@ -1858,8 +1864,11 @@ describe('@bedboo/realm-ai survival & recovery', () => {
       navigateMod.ensurePathfinder = () => {}
       navigateMod.movements = () => ({ exclusionAreasBreak: [] })
       navigateMod.goto = async (b, goal) => {
-        walkedGoals.push({ x: Math.round(goal.x), y: Math.round(goal.y), z: Math.round(goal.z) })
-        b.entity.position = new Vec3(goal.x + 0.5, goal.y, goal.z + 0.5)
+        const gx = goal.x ?? goal.pos?.x ?? b.entity.position.x
+        const gy = goal.y ?? goal.pos?.y ?? b.entity.position.y
+        const gz = goal.z ?? goal.pos?.z ?? b.entity.position.z
+        walkedGoals.push({ x: Math.round(gx), y: Math.round(gy), z: Math.round(gz) })
+        b.entity.position = new Vec3(gx + 0.5, gy, gz + 0.5)
         return { reached: true, ms: 1 }
       }
       const stepped = []
@@ -1952,6 +1961,60 @@ describe('@bedboo/realm-ai survival & recovery', () => {
         /foreign items/i
       )
       assert.strictEqual(tookForeign, false, 'smeltItem must never steal or empty foreign items from a shared player furnace')
+
+      // When a second empty nearby furnace exists beside the busy foreign furnace, smeltItem leaves the foreign furnace
+      // untouched AND automatically falls back to the second empty furnace!
+      const secondFurnacePos = new Vec3(3, 64, 0)
+      let secondLoaded = 0
+      let smeltInv = [{ type: 18, name: 'raw_iron', count: 2 }, { type: 263, name: 'coal', count: 2 }]
+      let smeltedReady = false
+      const twoFurnaceBot = {
+        ...sharedFurnaceBot,
+        entity: { position: new Vec3(0.5, 64, 0.5), eyeHeight: 1.62 },
+        findBlocks: ({ matching }) => (Array.isArray(matching) && (matching.includes(61) || matching.includes(451)) ? [furnacePos, secondFurnacePos] : []),
+        blockAt: (p) => {
+          const f = p.floored()
+          if (f.equals(furnacePos) || f.equals(secondFurnacePos)) return { name: 'blast_furnace', position: f }
+          return { name: 'air' }
+        },
+        inventory: {
+          slots: new Array(46).fill(null),
+          items: () => smeltInv
+        },
+        openFurnace: async (blk) => {
+          if (blk.position.equals(furnacePos)) {
+            return {
+              inputItem: () => ({ name: 'raw_gold', count: 16 }),
+              outputItem: () => ({ name: 'gold_ingot', count: 8 }),
+              fuelItem: () => ({ name: 'coal', count: 8 }),
+              takeInput: async () => { tookForeign = true },
+              takeOutput: async () => { tookForeign = true },
+              takeFuel: async () => { tookForeign = true },
+              close: () => {}
+            }
+          }
+          return {
+            inputItem: () => null,
+            outputItem: () => (smeltedReady ? { name: 'iron_ingot', count: 2 } : null),
+            fuelItem: () => ({ name: 'coal', count: 1 }),
+            putInput: async (_id, _m, c) => {
+              secondLoaded += c
+              smeltInv = [{ type: 263, name: 'coal', count: 1 }]
+              smeltedReady = true
+            },
+            putFuel: async () => {},
+            takeOutput: async () => {
+              smeltInv.push({ type: 265, name: 'iron_ingot', count: 2 })
+              smeltedReady = false
+            },
+            close: () => {}
+          }
+        }
+      }
+      const okSmelt = await smeltMod.smeltItem(twoFurnaceBot, { item: 'iron_ingot', count: 2, furnaces: 1, keepFurnace: true })
+      assert.strictEqual(tookForeign, false, 'first busy furnace must remain untouched')
+      assert.strictEqual(secondLoaded, 2, 'must fall back to second empty nearby smelter')
+      assert.strictEqual(okSmelt.smelted.iron_ingot, 2)
     } finally {
       navigateMod.ensurePathfinder = origEnsure
       navigateMod.movements = origMoves

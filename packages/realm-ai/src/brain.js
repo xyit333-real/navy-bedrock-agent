@@ -959,7 +959,6 @@ class RealmBrain {
   }
 
   handlePlayerCommand (username, rawMessage, { fromChatEvent = false } = {}) {
-    this._lastCommandAt = Date.now()
     if (!fromChatEvent) {
       this._maybeRecordChatCoords(username, rawMessage)
     }
@@ -990,6 +989,8 @@ class RealmBrain {
       this.answerReadOnlyQuery(username, command).catch(() => {})
       return
     }
+
+    this._lastCommandAt = Date.now()
 
     this._idlePausedUntil = 0
     if (this._idleTimer) {
@@ -1490,7 +1491,11 @@ class RealmBrain {
                 z: order.depositChest.z,
                 signal
               }).catch(() => null)
-              order.totalDeposited += sumOrderDeposited(dep?.deposited, order.item)
+              const addedDep = sumOrderDeposited(dep?.deposited, order.item)
+            if (addedDep > 0) {
+              order.totalDeposited += addedDep
+              this.setActiveOrder(order)
+            }
               if (order.depositSurplus && order.item !== 'any') {
                 await containerAction(this.agent, {
                   action: 'deposit',
@@ -1526,7 +1531,11 @@ class RealmBrain {
               z: order.depositChest.z,
               signal
             }).catch(() => null)
-            order.totalDeposited += sumOrderDeposited(dep?.deposited, order.item)
+            const addedDep = sumOrderDeposited(dep?.deposited, order.item)
+            if (addedDep > 0) {
+              order.totalDeposited += addedDep
+              this.setActiveOrder(order)
+            }
             if (order.depositSurplus && order.item !== 'any') {
               await containerAction(this.agent, {
                 action: 'deposit',

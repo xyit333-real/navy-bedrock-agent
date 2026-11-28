@@ -86,11 +86,12 @@ function safeToDig (bot, pos, opts = {}) {
   if (!block.diggable || isLiquid(block)) return false
   if (exposesLiquid(bot, pos, opts)) return false
   if (isLava(bot.blockAt(pos.offset(0, -1, 0)))) return false
-  // y+2 gravity-liquid check: digging under gravel/sand holding back lava or water floods the tunnel when the block falls
-  const above = bot.blockAt(pos.offset(0, 1, 0))
-  if (above && isFalling(above)) {
-    const abovePos = pos.offset(0, 1, 0)
-    if (isLiquid(bot.blockAt(pos.offset(0, 2, 0))) || exposesLiquid(bot, abovePos, opts)) return false
+  // Multi-block gravity-liquid check: digging under a gravel/sand column (up to 4 tall) holding back lava or water floods the tunnel
+  for (let dy = 1; dy <= 4; dy++) {
+    const abovePos = pos.offset(0, dy, 0)
+    const above = bot.blockAt(abovePos)
+    if (!above || !isFalling(above)) break
+    if (isLiquid(bot.blockAt(pos.offset(0, dy + 1, 0))) || exposesLiquid(bot, abovePos, opts)) return false
   }
   return true
 }

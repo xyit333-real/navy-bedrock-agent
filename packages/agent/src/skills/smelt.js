@@ -188,55 +188,125 @@ async function smeltItem (bot, { item, count = 1, input, fuel, signal, keepFurna
   const list = await furnacesFor(bot, want, { signal, input: source.input, inputCount: n })
   const parts = split(n, list.length)
   const placed = list.filter((f) => f.placed)
+  const triedPositions = list.map((f) => f.block.position)
+  const findReplacementFurnace = async () => {
+    const prefKind = preferredSmelterKind(source.input)
+    const kinds = prefKind !== 'furnace' ? [prefKind, 'furnace'] : ['furnace']
+    for (const k of kinds) {
+      const candidates = stations.stationsNear(bot, k, { count: 6, avoid: (p) => triedPositions.some((q) => q.equals(p)) })
+      for (const candPos of candidates) {
+        const blk = bot.blockAt(candPos)
+        if (blk && SMELTER_BLOCKS.has(blk.name)) {
+          triedPositions.push(candPos)
+          return { block: blk, placed: false, kind: k }
+        }
+      }
+    }
+    let hasPortable = inventory.count(bot, 'furnace') > 0
+    if (!hasPortable) {
+      const stone = ['cobblestone', 'cobbled_deepslate'].map((sName) => inventory.count(bot, sName) - (sName === source.input ? n : 0))
+      if (Math.max(...stone) >= 16) {
+        try {
+          await require('./craft').craftItem(bot, 'furnace', 1, { signal })
+          hasPortable = inventory.count(bot, 'furnace') > 0
+        } catch (err) {
+          if (isAbort(err)) throw err
+        }
+      }
+    }
+    if (hasPortable) {
+      try {
+        const blk = await stations.placeNear(bot, 'furnace', { signal, avoid: (p) => triedPositions.some((q) => q.equals(p)) })
+        triedPositions.push(blk.position)
+        const repl = { block: blk, placed: true }
+        placed.push(repl)
+        return repl
+      } catch (err) {
+        if (isAbort(err)) throw err
+      }
+    }
+    return null
+  }
+
   let fuelPut = 0
+  let unallocated = 0
   try {
-    // load every furnace (leaving foreign items untouched in shared player furnaces)
+    // load every furnace (leaving foreign items untouched in shared player furnaces, falling back to another/portable furnace)
     for (let i = 0; i < list.length; i++) {
-      const share = parts[i] ?? 0
-      list[i].share = share
-      await withFurnace(bot, list[i], async (furnace) => {
-        const curOut = furnace.outputItem()
-        const curIn = furnace.inputItem()
-        const curFuel = furnace.fuelItem()
-        if (!list[i].placed) {
-          const foreignIn = curIn && curIn.name !== source.input
-          const foreignOut = curOut && curOut.name !== item
-          if (foreignIn || foreignOut) {
-            log(bot, `smelt: leaving shared furnace at ${list[i].block.position} untouched (contains ${curIn?.name || curOut?.name})`)
-            list[i].skippedForeign = true
-            return
+      let share = (parts[i] ?? 0) + unallocated
+      unallocated = 0
+      for (let replTry = 0; replTry < 4; replTry++) {
+        list[i].share = share
+        await withFurnace(bot, list[i], async (furnace) => {
+          const curOut = furnace.outputItem()
+          const curIn = furnace.inputItem()
+          const curFuel = furnace.fuelItem()
+          if (!list[i].placed) {
+            const foreignIn = curIn && curIn.name !== source.input
+            const foreignOut = curOut && curOut.name !== item
+            if (foreignIn || foreignOut) {
+              log(bot, `smelt: leaving shared furnace at ${list[i].block.position} untouched (contains ${curIn?.name || curOut?.name})`)
+              list[i].skippedForeign = true
+              return
+            }
+            if (curOut && curOut.name === item) await retry(bot, () => furnace.outputItem() ? furnace.takeOutput() : null, signal)
+          } else {
+            if (curOut) await retry(bot, () => furnace.outputItem() ? furnace.takeOutput() : null, signal)
+            if (curIn && curIn.name !== source.input) await retry(bot, () => furnace.inputItem() ? furnace.takeInput() : null, signal)
+            if (curFuel && curFuel.name !== fuelName) await retry(bot, () => furnace.fuelItem() ? furnace.takeFuel() : null, signal)
           }
-          if (curOut && curOut.name === item) await retry(bot, () => furnace.outputItem() ? furnace.takeOutput() : null, signal)
-        } else {
-          if (curOut) await retry(bot, () => furnace.outputItem() ? furnace.takeOutput() : null, signal)
-          if (curIn && curIn.name !== source.input) await retry(bot, () => furnace.inputItem() ? furnace.takeInput() : null, signal)
-          if (curFuel && curFuel.name !== fuelName) await retry(bot, () => furnace.fuelItem() ? furnace.takeFuel() : null, signal)
+          const wantLoad = () => Math.min(Math.max(0, share - (furnace.inputItem()?.count ?? 0)), inventory.count(bot, source.input))
+          if (wantLoad() > 0) {
+            await retry(bot, () => wantLoad() > 0 ? furnace.putInput(reg.itemsByName[source.input].id, null, wantLoad()) : null, signal)
+            list[i].loaded = true
+          }
+          const inside = furnace.inputItem()?.count ?? 0
+          const fuelNeed = () => Math.max(0, Math.ceil(inside / perFuel) - (furnace.fuelItem()?.count ?? 0))
+          // the inputs are in the furnace already: what is left of the fuel item is all fuel (also when fuel = input)
+          const put = () => Math.min(fuelNeed(), inventory.count(bot, fuelName))
+          if (put() > 0 && (!furnace.fuelItem() || furnace.fuelItem().name === fuelName)) {
+            const k = put()
+            await retry(bot, () => put() > 0 ? furnace.putFuel(reg.itemsByName[fuelName].id, null, put()) : null, signal)
+            fuelPut += k
+          }
+        }, signal)
+        if (!list[i].skippedForeign) break
+        const repl = await findReplacementFurnace()
+        if (repl) {
+          list[i] = repl
+          continue
         }
-        const want = () => Math.min(Math.max(0, share - (furnace.inputItem()?.count ?? 0)), inventory.count(bot, source.input))
-        if (want() > 0) {
-          await retry(bot, () => want() > 0 ? furnace.putInput(reg.itemsByName[source.input].id, null, want()) : null, signal)
-          list[i].loaded = true
-        }
-        const inside = furnace.inputItem()?.count ?? 0
-        const fuelNeed = () => Math.max(0, Math.ceil(inside / perFuel) - (furnace.fuelItem()?.count ?? 0))
-        // the inputs are in the furnace already: what is left of the fuel item is all fuel (also when fuel = input)
-        const put = () => Math.min(fuelNeed(), inventory.count(bot, fuelName))
-        if (put() > 0 && (!furnace.fuelItem() || furnace.fuelItem().name === fuelName)) {
-          const k = put()
-          await retry(bot, () => put() > 0 ? furnace.putFuel(reg.itemsByName[fuelName].id, null, put()) : null, signal)
-          fuelPut += k
-        }
-      }, signal)
+        unallocated += share
+        break
+      }
     }
     const activeList = list.filter((f) => !f.skippedForeign)
     if (!activeList.length) {
       throw new SkillError('nearby furnace is in use with foreign items; left untouched', { code: 'FAILED' })
     }
+    if (unallocated > 0 && activeList.length > 0 && inventory.count(bot, source.input) > 0) {
+      const targetF = activeList[activeList.length - 1]
+      await withFurnace(bot, targetF, async (furnace) => {
+        const extra = Math.min(unallocated, inventory.count(bot, source.input))
+        if (extra > 0) {
+          await retry(bot, () => furnace.putInput(reg.itemsByName[source.input].id, null, extra), signal)
+          targetF.loaded = true
+        }
+        const inside = furnace.inputItem()?.count ?? 0
+        const fuelNeed = Math.max(0, Math.ceil(inside / perFuel) - (furnace.fuelItem()?.count ?? 0))
+        const putExtra = Math.min(fuelNeed, inventory.count(bot, fuelName))
+        if (putExtra > 0 && (!furnace.fuelItem() || furnace.fuelItem().name === fuelName)) {
+          await retry(bot, () => furnace.putFuel(reg.itemsByName[fuelName].id, null, putExtra), signal)
+          fuelPut += putExtra
+        }
+      }, signal)
+    }
+    const maxShare = Math.max(...activeList.map((f) => f.share || 1), Math.ceil(n / activeList.length))
     const maxItemMs = Math.max(...activeList.map((f) => itemMsForBlock(f.block?.name)))
     log(bot, `smelting ${n} ${source.input} → ${item} with ${fuelPut} ${fuelName} in ${activeList.length} furnace(s) (${placed.length} placed)`)
     // wait next to the furnaces, unload them when they should be done; again while input is left
-    const deadline = Date.now() + Math.max(...parts) * maxItemMs + 40000
-    let doneAt = Date.now() + Math.max(...parts) * maxItemMs + 1000
+    const deadline = Date.now() + maxShare * maxItemMs + 40000
+    let doneAt = Date.now() + maxShare * maxItemMs + 1000
     for (;;) {
       checkAbort(signal)
       if (Date.now() < doneAt && Date.now() < deadline) {
@@ -300,8 +370,9 @@ async function smeltItem (bot, { item, count = 1, input, fuel, signal, keepFurna
   }
   const smelted = inventory.count(bot, item) - start
   if (smelted <= 0) throw new SkillError(`the furnace produced no ${item}`, { code: 'FAILED' })
-  progress(bot, 'smelt', { item, count: smelted, input: source.input, fuel: fuelName, furnaces: list.length })
-  return { smelted: { [item]: smelted }, input: source.input, fuel: fuelName, furnace: list[0].placed ? 'placed' : 'nearby', furnaces: list.length }
+  const finalFurnaces = list.filter((f) => !f.skippedForeign)
+  progress(bot, 'smelt', { item, count: smelted, input: source.input, fuel: fuelName, furnaces: finalFurnaces.length || list.length })
+  return { smelted: { [item]: smelted }, input: source.input, fuel: fuelName, furnace: (finalFurnaces[0] || list[0])?.placed ? 'placed' : 'nearby', furnaces: finalFurnaces.length || list.length }
 }
 
 const smelt = defineSkill('smelt', async (bot, args) => {

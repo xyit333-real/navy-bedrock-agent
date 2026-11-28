@@ -1054,7 +1054,10 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
         const horiz = Math.hypot(wp.x - bot.entity.position.x, wp.z - bot.entity.position.z)
         if (horiz > 220) continue
         if (findBlockingProtectedZone(agent, new Vec3(Math.floor(wp.x), Math.floor(wp.y), Math.floor(wp.z)))) continue
-        const sc = yDiff * 8 + horiz * 0.25
+        const directClose = horiz <= 32 && Math.abs(bot.entity.position.y - wp.y) <= 14
+        const hasGraphRoute = directClose || (typeof agent._memory.findWaypointPath === 'function' &&
+          agent._memory.findWaypointPath(bot.entity.position, wp, { dimension: curDim }).length > 0)
+        const sc = (hasGraphRoute ? 0 : 10000) + yDiff * 8 + horiz * 0.25
         if (sc < bestLevelScore) {
           bestLevelScore = sc
           bestLevelWp = wp
@@ -1323,9 +1326,11 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       const right = STRIP_CARDINALS[(idx + 1) % 4]
       let solid = 0
       let flankSolid = 0
-      let nearHazard = 0
+      let nearHazard = isBlockedHeading(origin, idx) ? 2 : 0
+      let visitedPenalty = 0
       for (let k = 1; k <= 4; k++) {
         const pf = origin.plus(d.scaled(k))
+        if ((mineMem.visitedBranches.get(branchKey(pf)) || 0) > Date.now()) visitedPenalty++
         const ph = pf.offset(0, 1, 0)
         for (const p of [pf, ph]) {
           if (!isSafeTunnelCell(p)) {
@@ -1343,7 +1348,31 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
           }
         }
       }
-      return { solid, flankSolid, nearHazard }
+      return { solid: Math.max(0, solid - visitedPenalty), flankSolid, nearHazard }
+    }
+
+    const pickBestTurnDir = (origin, curIdx) => {
+      let bestTry = -1
+      let bestRank = -Infinity
+      for (const offset of [1, 3, 2]) {
+        const tryIdx = (curIdx + offset) % 4
+        const tryDir = STRIP_CARDINALS[tryIdx]
+        const tf = origin.plus(tryDir)
+        const th = tf.offset(0, 1, 0)
+        if (!isSafeTunnelCell(tf) || !isSafeTunnelCell(th)) continue
+        const tfFloor = bot.blockAt(tf.offset(0, -1, 0))
+        if (tfFloor && world.isLava(tfFloor)) continue
+        const aheadProbe = origin.plus(tryDir.scaled(4))
+        const blockedPen = isBlockedHeading(origin, tryIdx) ? -20 : 0
+        const visitedPen = (mineMem.visitedBranches.get(branchKey(aheadProbe)) || 0) > Date.now() ? -4 : 0
+        const sidePref = offset === 2 ? -2 : 0
+        const rank = blockedPen + visitedPen + sidePref
+        if (rank > bestRank) {
+          bestRank = rank
+          bestTry = tryIdx
+        }
+      }
+      return bestTry
     }
 
     let steps = 0
@@ -1478,26 +1507,17 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       let nextHead = nextFeet.offset(0, 1, 0)
 
       if (!isSafeTunnelCell(nextFeet) || !isSafeTunnelCell(nextHead)) {
-        let rotated = false
-        for (const offset of [1, 3, 2]) {
-          const tryIdx = (dirIdx + offset) % 4
-          const tryDir = STRIP_CARDINALS[tryIdx]
-          const tf = curFeet.plus(tryDir)
-          const th = tf.offset(0, 1, 0)
-          if (isSafeTunnelCell(tf) && isSafeTunnelCell(th)) {
-            dirIdx = tryIdx
-            dir = tryDir
-            nextFeet = tf
-            nextHead = th
-            turns++
-            rotated = true
-            break
-          }
-        }
-        if (!rotated) {
+        markBlockedHeading(curFeet, dirIdx)
+        const pickedTurn = pickBestTurnDir(curFeet, dirIdx)
+        if (pickedTurn === -1) {
           stoppedReason = 'blocked_by_hazard'
           break
         }
+        dirIdx = pickedTurn
+        dir = STRIP_CARDINALS[dirIdx]
+        nextFeet = curFeet.plus(dir)
+        nextHead = nextFeet.offset(0, 1, 0)
+        turns++
       }
 
       const isCellAir = (p) => {
@@ -1539,6 +1559,8 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
             if (!isCellAir(pf) || !isCellAir(ph)) break
             const below = bot.blockAt(pb)
             if (!below || world.isPassable(below) || world.isLiquid(below)) break
+            const subBelow = bot.blockAt(pb.offset(0, -1, 0))
+            if (world.isFalling(below) && (!subBelow || world.isPassable(subBelow) || world.isLiquid(subBelow))) break
             runLen = adv
           }
           if (runLen >= 3) {
@@ -1588,7 +1610,8 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       const subFloorBlk = bot.blockAt(floorPos.offset(0, -1, 0))
       if (floorBlk && (world.isLava(floorBlk) || (world.isFalling(floorBlk) && (!subFloorBlk || world.isPassable(subFloorBlk) || world.isLiquid(subFloorBlk))))) {
         markBlockedHeading(curFeet, dirIdx)
-        dirIdx = (dirIdx + 1) % 4
+        const nextTurn = pickBestTurnDir(curFeet, dirIdx)
+        dirIdx = nextTurn !== -1 ? nextTurn : (dirIdx + 1) % 4
         turns++
         continue
       }
@@ -1604,7 +1627,8 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
         }
         if (!pluggedWater) {
           markBlockedHeading(curFeet, dirIdx)
-          dirIdx = (dirIdx + 1) % 4
+          const nextTurn = pickBestTurnDir(curFeet, dirIdx)
+          dirIdx = nextTurn !== -1 ? nextTurn : (dirIdx + 1) % 4
           turns++
           continue
         }
@@ -1616,7 +1640,8 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
           await bot.placeBlock(pr.ref, pr.face).catch(() => {})
         } else {
           markBlockedHeading(curFeet, dirIdx)
-          dirIdx = (dirIdx + 1) % 4
+          const nextTurn = pickBestTurnDir(curFeet, dirIdx)
+          dirIdx = nextTurn !== -1 ? nextTurn : (dirIdx + 1) % 4
           turns++
           continue
         }

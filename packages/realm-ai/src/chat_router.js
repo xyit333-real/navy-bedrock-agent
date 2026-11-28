@@ -91,7 +91,7 @@ function checkStatusQuery (commandText, { bot, activeTask = null } = {}) {
 }
 
 const READ_ONLY_QUERY_RE = /^(?:what|where|how|why|who|when|which|do you|did you|are you|have you|is there|are there|tell me|list|show|inventory|status|progress|report)\b|\?$/i
-const READ_ONLY_MUTATION_RE = /\b(?:come|head|go|walk|move|travel|follow|mine|dig|gather|chop|farm|plant|harvest|till|drop|give|toss|bring|fetch|grab|take|deliver|sort|organize|tidy|dump|empty|file|clear|flatten|tunnel|terraform|breed|feed|shear|milk|compost|torch|light|place|put|stay|stop|halt|wait|pause|resume|build|sleep|craft|smelt|fish|hunt|explore|guard|protect|defend|boat|board|dismount|row|remember|save|register|set|mark|designate|remove|delete|unprotect|scan|index|restock|resupply|withdraw|deposit|store|unload|cancel|start)\b/i
+const READ_ONLY_MUTATION_RE = /\b(?:(?:can|could|would|will)\s+you|please|come|head|go|walk|move|travel|follow|escort|return|mine|dig|gather|chop|farm|plant|harvest|till|drop|give|toss|bring|fetch|grab|take|deliver|get|make|find|locate|search|look\s+for|check\s+(?:the\s+|my\s+|your\s+)?(?:chests?|barrels?|containers?|furnaces?)|sort|organize|tidy|dump|empty|file|clear|flatten|tunnel|terraform|breed|feed|shear|milk|compost|torch|light|place|put|stay|stop|halt|wait|pause|resume|build|sleep|wake|claim|craft|smelt|cook|bake|eat|equip|wear|hold|use|open|close|climb|ascend|descend|surface|fish|hunt|kill|attack|fight|slay|shoot|help|assist|explore|guard|protect|defend|boat|board|dismount|row|remember|save|register|set|mark|designate|remove|delete|unprotect|scan|index|restock|resupply|withdraw|deposit|store|unload|cancel|start)\b/i
 
 /**
  * True when a chat message is a pure read-only question/conversation that can be answered without preempting the bot's active task.
