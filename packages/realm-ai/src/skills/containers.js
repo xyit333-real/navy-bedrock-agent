@@ -14,11 +14,12 @@ const {
   MINED_STONE_ITEMS,
   toolTierRank,
   sleep,
+  findPlayer,
   createFarmMovements,
   pickFillerItem,
   findPlacementRef
 } = require('./common')
-const { findPlayer, surfaceIfNeededFor, walkToPosition } = require('./navigation')
+const { surfaceIfNeededFor, walkToPosition } = require('./navigation')
 
 async function dropItems (agent, { item, items, count = 1, toPlayer, signal }) {
   const bot = agent.bot
@@ -96,8 +97,16 @@ async function dropItems (agent, { item, items, count = 1, toPlayer, signal }) {
   const dropped = {}
   for (const entry of resolved) {
     if (signal?.aborted) break
-    await bot.toss(entry.type, null, entry.amount)
-    dropped[entry.name] = entry.amount
+    let remaining = entry.amount
+    let tossedTotal = 0
+    while (remaining > 0 && !signal?.aborted) {
+      const chunk = Math.min(remaining, 64)
+      await bot.toss(entry.type, null, chunk)
+      tossedTotal += chunk
+      remaining -= chunk
+      if (remaining > 0) await sleep(100, signal)
+    }
+    if (tossedTotal > 0) dropped[entry.name] = tossedTotal
   }
   if (toPlayer && !signal?.aborted) await sleep(250, signal)
 
@@ -366,9 +375,17 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
       const allCarried = bot.inventory.items().filter(Boolean)
       let depositPlan = []
       if (targetName === 'mined_valuables' || targetName === 'mined_ores' || targetName === 'ores_and_gems') {
-        depositPlan = allCarried
-          .filter(it => MINED_VALUABLE_ITEMS.has(it.name))
-          .map(st => ({ stack: st, maxPut: st.count }))
+        let coalReserve = 16
+        for (const st of allCarried) {
+          if (!MINED_VALUABLE_ITEMS.has(st.name)) continue
+          let put = st.count || 0
+          if (st.name === 'coal' && coalReserve > 0) {
+            const keep = Math.min(put, coalReserve)
+            coalReserve -= keep
+            put -= keep
+          }
+          if (put > 0) depositPlan.push({ stack: st, maxPut: put })
+        }
       } else if (targetName === 'mined_stone' || targetName === 'stones') {
         let stoneReserve = 32
         for (const st of allCarried) {

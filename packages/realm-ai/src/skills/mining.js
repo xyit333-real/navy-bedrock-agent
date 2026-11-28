@@ -9,10 +9,10 @@ const world = require('@bedboo/agent/src/world')
 const stations = require('@bedboo/agent/src/stations')
 const craftMod = require('@bedboo/agent/src/skills/craft')
 const { setPreserveOrePickaxe } = require('@bedboo/agent/src/skill')
-const { sleep, clampInt, MINED_VALUABLE_ITEMS, MINED_STONE_ITEMS, createWalkMovements, pickFillerItem, findPlacementRef } = require('./common')
+const { sleep, clampInt, findPlayer, MINED_VALUABLE_ITEMS, MINED_STONE_ITEMS, createWalkMovements, pickFillerItem, findPlacementRef } = require('./common')
 const { containerAction } = require('./containers')
 const { discoverStorageContainers, withContainer } = require('../storage')
-const { findPlayer, walkToPosition, goToPlayer } = require('./navigation')
+const { walkToPosition, goToPlayer } = require('./navigation')
 const { maybeAutoPlaceTorch } = require('./lighting')
 
 function yawToCardinal (yaw = 0) {
@@ -780,6 +780,27 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       }).catch((err) => {
         if (signal?.aborted || err?.code === 'ABORTED') throw err
       })
+      const afterWalkPos = bot.entity?.position
+      const afterWalkDist = afterWalkPos ? Math.hypot(validSupplyChest.x - afterWalkPos.x, validSupplyChest.z - afterWalkPos.z) : 0
+      const afterWalkDy = (afterWalkPos && Number.isFinite(validSupplyChest.y)) ? Math.abs(validSupplyChest.y - afterWalkPos.y) : 0
+      if (
+        !signal?.aborted &&
+        afterWalkPos &&
+        afterWalkDist > 5 &&
+        afterWalkDist <= 72 &&
+        afterWalkDy <= 12 &&
+        !world.isProtected(bot, afterWalkPos.floored())
+      ) {
+        agent.event?.('log', { msg: `strip_mine: walk-only path to supply chest blocked at (${Math.round(afterWalkPos.x)}, ${Math.round(afterWalkPos.y)}, ${Math.round(afterWalkPos.z)}); retrying with tunnel dig-out` })
+        await walkToPosition(agent, validSupplyChest, {
+          range: 3,
+          timeout: 45000,
+          signal,
+          allowDigFallback: true
+        }).catch((err) => {
+          if (signal?.aborted || err?.code === 'ABORTED') throw err
+        })
+      }
     }
     let touched = false
     if (deposit && !signal?.aborted) {
@@ -1043,6 +1064,10 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
     }
 
     const oreBlockSet = new Set(effectiveMineAll ? ALL_ORE_BLOCKS : spec.blocks)
+    if (curDim === 'overworld') {
+      oreBlockSet.add('coal_ore')
+      oreBlockSet.add('deepslate_coal_ore')
+    }
     const isTargetOreBlock = (name) => {
       if (!oreBlockSet.has(name)) return false
       return oreBlockMinRank(name) <= bestPickaxeTierRank(bot)
@@ -1158,7 +1183,7 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
           new Vec3(0, 1, 0), new Vec3(0, -1, 0)
         ]) {
           const p = origin.plus(off)
-          if (p.equals(underFeet)) continue
+          if (p.equals(underFeet) || p.y < goalY - 1) continue
           const k = `${p.x},${p.y},${p.z}`
           if (seen.has(k)) continue
           seen.add(k)

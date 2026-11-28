@@ -1766,18 +1766,24 @@ describe('@bedboo/realm-ai skills & containers', () => {
 
       const blockMap = new Map()
       // Tunnel starts east from supplyPos (1611, 16, 1788) -> step 1 at (1612, 16, 1788):
-      // - Adjacent coal_ore at (1612, 16, 1787) should NOT be mined when ore='iron'
-      // - Adjacent iron_ore at (1612, 16, 1789) SHOULD be mined
+      // - Adjacent coal_ore at (1612, 16, 1787) SHOULD be mined opportunistically even when ore='iron'
+      // - Adjacent copper_ore at (1612, 17, 1787) should NOT be mined when ore='iron'
+      // - Adjacent iron_ore at (1612, 16, 1789) -> (1612, 15, 1789) SHOULD be mined, while (1612, 14, 1789) at Y < goalY - 1 must NOT be dug!
       // - Water pit floor at (1613, 15, 1788) with air above (1613, 16..17, 1788) -> must rotate instead of stepping onto (1613, 16, 1788)!
       blockMap.set('1612,16,1787', 'coal_ore')
+      blockMap.set('1612,17,1787', 'copper_ore')
       blockMap.set('1612,16,1789', 'iron_ore')
+      blockMap.set('1612,15,1789', 'iron_ore')
+      blockMap.set('1612,14,1789', 'iron_ore')
       blockMap.set('1613,15,1788', 'water')
       blockMap.set('1613,16,1788', 'air')
       blockMap.set('1613,17,1788', 'air')
 
       const dugBlocks = []
+      const dugCoords = []
       digMod.digBlock = async (_b, blk) => {
         dugBlocks.push(blk.name)
+        dugCoords.push({ x: blk.position.x, y: blk.position.y, z: blk.position.z })
         blockMap.set(`${blk.position.x},${blk.position.y},${blk.position.z}`, 'air')
         if (blk.name === 'iron_ore') {
           botInv.push({ type: 18, name: 'raw_iron', metadata: 0, count: 4 })
@@ -1873,9 +1879,11 @@ describe('@bedboo/realm-ai skills & containers', () => {
       assert.strictEqual(overflowStacks.find(s => s.name === 'diorite')?.count, 20, '20 diorite should overflow into adjacent chest')
       assert.strictEqual(primaryStacks.some(s => s.name === 'cobblestone'), false, 'primary chest with <6 free slots must reserve space for ores/tools')
       assert.strictEqual(makeRoomCalls, 0, 'must unload stone into chest instead of tossing')
-      // Focused on iron_ore, skipping coal_ore
+      // Focused on iron_ore, always mines opportunistic coal_ore, skips copper_ore, and never digs Y<15 vein pits
       assert.ok(dugBlocks.includes('iron_ore'), 'should mine adjacent iron_ore')
-      assert.strictEqual(dugBlocks.includes('coal_ore'), false, 'focused iron mining must skip adjacent coal_ore veins')
+      assert.ok(dugBlocks.includes('coal_ore'), 'must always mine opportunistic coal_ore in Overworld')
+      assert.strictEqual(dugBlocks.includes('copper_ore'), false, 'focused iron mining must skip adjacent copper_ore veins')
+      assert.strictEqual(dugCoords.some(c => c.y < 15), false, 'mineAdjacentVein must clamp below goalY - 1 instead of digging deep Y=14 pit traps')
       // Must NOT step onto (1613, 16, 1788) over water pit at (1613, 15, 1788)
       assert.strictEqual(steppedPositions.some(p => p.x === 1613 && p.z === 1788), false, 'must rotate away from water pit instead of stepping over water')
       assert.ok(res.turns >= 1, 'expected at least 1 turn away from water pit')
@@ -1993,6 +2001,229 @@ describe('@bedboo/realm-ai skills & containers', () => {
       navigateMod.goto = origGoto
       navigateMod.stepTo = origStepTo
       surviveMod.climbUp = origClimbUp
+      digMod.nearStructure = origNearStr
+      digMod.digBlock = origDigBlock
+      digMod.pickupNear = origPickup
+      agentInv.makeRoom = origMakeRoom
+    }
+  })
+
+  it('chunks multi-stack dropItems via findPlayer, keeps 16-coal reserve, requests total supply obtain counts, and retries supply chest walk with dig-out', async () => {
+    const { Vec3 } = require('vec3')
+    const { dropItems, containerAction, ensureTaskSupplies, stripMine } = require('../src/skills')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const digMod = require('@bedboo/agent/src/dig')
+    const agentInv = require('@bedboo/agent/src/inventory')
+
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    const origStepTo = navigateMod.stepTo
+    const origNearStr = digMod.nearStructure
+    const origDigBlock = digMod.digBlock
+    const origPickup = digMod.pickupNear
+    const origMakeRoom = agentInv.makeRoom
+
+    try {
+      navigateMod.ensurePathfinder = () => {}
+      navigateMod.movements = (b, opts) => ({ ...(opts || {}), exclusionAreasBreak: [] })
+      navigateMod.goto = async () => ({ reached: true, ms: 1 })
+
+      // 1. dropItems with toPlayer and count=-1 on 131 tuff resolves findPlayer and tosses [64, 64, 3]
+      const tossChunks = []
+      const dropBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(10, 64, 10) },
+        players: {
+          vinifishy: { username: 'vinifishy', entity: { position: new Vec3(11, 64, 10) } }
+        },
+        entities: {},
+        registry: { blocksByName: {}, itemsByName: {} },
+        blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+        inventory: {
+          slots: new Array(46).fill(null),
+          items: () => [
+            { type: 101, name: 'tuff', count: 64, slot: 10 },
+            { type: 101, name: 'tuff', count: 64, slot: 11 },
+            { type: 101, name: 'tuff', count: 3, slot: 12 }
+          ]
+        },
+        lookAt: async () => {},
+        toss: async (_type, _meta, count) => { tossChunks.push(count) }
+      }
+      const dropRes = await dropItems({ bot: dropBot }, { item: 'tuff', count: -1, toPlayer: 'vinifishy' })
+      assert.strictEqual(dropRes.ok, true)
+      assert.deepStrictEqual(tossChunks, [64, 64, 3])
+      assert.strictEqual(dropRes.dropped.tuff, 131)
+
+      // 2. containerAction deposit 'mined_valuables' keeps 16 coal reserve and deposits surplus 9 coal + all raw_iron
+      const valChestPos = new Vec3(12, 64, 10)
+      const valChestStacks = []
+      const depInv = [
+        { type: 263, name: 'coal', metadata: 0, count: 25 },
+        { type: 18, name: 'raw_iron', metadata: 0, count: 10 }
+      ]
+      const depBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(10, 64, 10) },
+        registry: { blocksByName: { chest: { id: 54 } } },
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if (f.equals(valChestPos)) return { name: 'chest', position: f, boundingBox: 'block', getProperties: () => ({}) }
+          return { name: 'air', position: f, boundingBox: 'empty' }
+        },
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => 20,
+          items: () => depInv
+        },
+        openContainer: async () => ({
+          inventoryStart: 27,
+          containerItems: () => valChestStacks,
+          deposit: async (type, _meta, count) => {
+            const idx = depInv.findIndex(i => i.type === type && i.count > 0)
+            if (idx < 0) return
+            const item = depInv[idx]
+            const put = Math.min(item.count, count)
+            valChestStacks.push({ type, name: item.name, count: put })
+            item.count -= put
+            if (item.count <= 0) depInv.splice(idx, 1)
+          },
+          close: async () => {}
+        })
+      }
+      const depRes = await containerAction({ bot: depBot }, { action: 'deposit', item: 'mined_valuables', x: 12, y: 64, z: 10 })
+      assert.strictEqual(depRes.ok, true)
+      assert.deepStrictEqual(depRes.deposited, { coal: 9, raw_iron: 10 })
+      assert.strictEqual(depInv.find(i => i.name === 'coal')?.count, 16, 'must keep 16 coal reserve for torches')
+
+      // 3. ensureTaskSupplies with 1 stone_pickaxe & 11 torches asks obtain for total counts (2 pickaxes, 16 torches)
+      const supInv = [
+        { type: 274, name: 'stone_pickaxe', count: 1 },
+        { type: 50, name: 'torch', count: 11 },
+        { type: 263, name: 'coal', count: 16 },
+        { type: 5, name: 'oak_planks', count: 16 },
+        { type: 364, name: 'cooked_beef', count: 8 }
+      ]
+      const obtainCalls = []
+      const supAgent = {
+        bot: {
+          game: { dimension: 'overworld' },
+          entity: { position: new Vec3(10, 16, 10) },
+          registry: { blocksByName: {} },
+          findBlocks: () => [],
+          blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+          inventory: { items: () => supInv, slots: [], emptySlotCount: () => 25 }
+        },
+        run: async (skillName, args) => {
+          obtainCalls.push({ skillName, args })
+          if (skillName === 'obtain' && args.item === 'stone_pickaxe') {
+            supInv.push({ type: 274, name: 'stone_pickaxe', count: 1 })
+          } else if (skillName === 'obtain' && args.item === 'torch') {
+            const t = supInv.find(i => i.name === 'torch')
+            t.count = args.count
+          }
+          return { ok: true }
+        }
+      }
+      await ensureTaskSupplies(supAgent, {
+        needTools: ['pickaxe'],
+        minPickaxes: 2,
+        needTorches: 16,
+        needFood: 6,
+        needWood: 8,
+        scanLiveChests: false
+      })
+      assert.deepStrictEqual(
+        obtainCalls.find(c => c.args.item === 'stone_pickaxe')?.args,
+        { item: 'stone_pickaxe', count: 2 },
+        'must request total carried stone_pickaxe count=2 rather than 1'
+      )
+      assert.deepStrictEqual(
+        obtainCalls.find(c => c.args.item === 'torch')?.args,
+        { item: 'torch', count: 16 },
+        'must request total carried torch count=16 rather than delta 5'
+      )
+
+      // 4. visitSupplyChest retries with allowDigFallback: true when walk-only navigation fails inside unprotected tunnel
+      let walkOnlyThrows = 0
+      let digNavRuns = 0
+      navigateMod.goto = async () => {
+        walkOnlyThrows++
+        throw new Error('NoPath')
+      }
+      navigateMod.stepTo = async (b, dest) => {
+        b.entity.position = new Vec3(dest.x + 0.5, dest.y, dest.z + 0.5)
+        return true
+      }
+      digMod.nearStructure = () => false
+      digMod.pickupNear = async () => {}
+      digMod.digBlock = async () => true
+      agentInv.makeRoom = async () => {}
+
+      const stuckChestPos = new Vec3(1611, 16, 1788)
+      const stuckInv = [
+        { type: 901, name: 'copper_pickaxe', count: 2 },
+        { type: 50, name: 'torch', count: 4 },
+        { type: 364, name: 'cooked_beef', count: 10 },
+        { type: 5, name: 'oak_planks', count: 16 },
+        { type: 18, name: 'raw_iron', count: 20 }
+      ]
+      const stuckBot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(1643.5, 13, 1777.5), yaw: 0 },
+        registry: { blocksByName: { chest: { id: 54 } }, itemsByName: {} },
+        findBlocks: () => [],
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if (f.equals(stuckChestPos)) return { name: 'chest', position: f, boundingBox: 'block', getProperties: () => ({}) }
+          return { name: 'stone', position: f, boundingBox: 'block', diggable: true }
+        },
+        canDigBlock: () => true,
+        equip: async () => {},
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => (stuckInv.some(i => i.name === 'raw_iron') ? 2 : 20),
+          items: () => stuckInv
+        },
+        openContainer: async () => ({
+          inventoryStart: 27,
+          containerItems: () => [],
+          deposit: async (type, _meta, count) => {
+            const idx = stuckInv.findIndex(i => i.type === type && i.count > 0)
+            if (idx >= 0) stuckInv.splice(idx, 1)
+          },
+          close: async () => {}
+        })
+      }
+      await stripMine({
+        bot: stuckBot,
+        run: async (skill, args) => {
+          if (skill === 'navigate') {
+            digNavRuns++
+            const p = args.position
+            stuckBot.entity.position = new Vec3(p.x + 0.5, p.y, p.z + 0.5)
+            return { reached: true }
+          }
+          return { ok: true }
+        }
+      }, {
+        ore: 'iron',
+        count: 16,
+        maxLength: 2,
+        targetY: 16,
+        direction: 'east',
+        supplyChest: { x: 1611, y: 16, z: 1788, dimension: 'overworld' },
+        depositThreshold: 16
+      })
+      assert.ok(walkOnlyThrows >= 1, 'should try walk-only navigation first')
+      assert.ok(digNavRuns >= 1, 'should fall back to dig-enabled navigate skill when stuck in unprotected tunnel')
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+      navigateMod.stepTo = origStepTo
       digMod.nearStructure = origNearStr
       digMod.digBlock = origDigBlock
       digMod.pickupNear = origPickup

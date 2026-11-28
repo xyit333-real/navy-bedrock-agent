@@ -247,12 +247,14 @@ async function ensureTaskSupplies (agent, {
           await fetchFromStorage(agent, { memory, item: 'iron_ingot', count: needIngots, radius: 16, maxDistance: 36, rescanOnMiss: false, signal }).catch(() => null)
         }
       }
-      const needCount = kind === 'pickaxe' && countToolsOfKind(bot, 'pickaxe') === 0
-        ? Math.min(2, Math.max(1, Number(minPickaxes) || 1))
-        : 1
+      const wantTools = kind === 'pickaxe' ? Math.min(2, Math.max(1, Number(minPickaxes) || 1)) : 1
+      const curTools = countToolsOfKind(bot, kind)
+      const missingTools = Math.max(1, wantTools - curTools)
       const targetTool = inventory.count(bot, 'iron_ingot') >= needIngots ? `iron_${kind}` : `stone_${kind}`
-      const beforeCnt = countToolsOfKind(bot, kind)
-      await runAgentSkill(agent, 'obtain', { item: targetTool, count: targetTool.startsWith('iron_') ? 1 : needCount }, { signal, timeout: 60000 }).catch(() => null)
+      const existingOfTarget = inventory.count(bot, targetTool)
+      const desiredTargetCount = existingOfTarget + (targetTool.startsWith('iron_') ? 1 : missingTools)
+      const beforeCnt = curTools
+      await runAgentSkill(agent, 'obtain', { item: targetTool, count: desiredTargetCount }, { signal, timeout: 60000 }).catch(() => null)
       if (countToolsOfKind(bot, kind) > beforeCnt) {
         obtainedTools.push(targetTool)
         if (toolSatisfied(kind)) continue
@@ -312,7 +314,8 @@ async function ensureTaskSupplies (agent, {
         }
       }
       if ((inventory.count(bot, 'coal') + inventory.count(bot, 'charcoal')) > 0 && countSupplyItems(bot).wood >= 2) {
-        await runAgentSkill(agent, 'obtain', { item: 'torch', count: Math.min(16, lack) }, { signal, timeout: 30000 }).catch(() => null)
+        const wantTorchTotal = Math.min(32, Math.max(needTorches, countSupplyItems(bot).torches + lack))
+        await runAgentSkill(agent, 'obtain', { item: 'torch', count: wantTorchTotal }, { signal, timeout: 30000 }).catch(() => null)
       }
     }
   }
