@@ -680,8 +680,55 @@ function isDoorOpenProp (props) {
   return null
 }
 
-/** a wooden door / fence gate beside the feet: open it if closed, step into it and out the other side */
+/** a wooden door / fence gate at or beside the feet: open it if closed, step into it and out the other side */
 async function throughDoor (bot, pos, signal, toward) {
+  // First check if the bot is already standing inside a door/gate cell (e.g. closed custom add-on door at feet)
+  const selfFeet = bot.blockAt(pos)
+  const selfHead = bot.blockAt(pos.offset(0, 1, 0))
+  const selfDoor = [selfFeet, selfHead].find((b) => b && isDoorName(b.name))
+  if (selfDoor) {
+    const exits = []
+    for (const d of world.HORIZONTAL) {
+      const beyond = pos.plus(d)
+      const landing = [beyond, beyond.offset(0, -1, 0)].find((c) => world.standable(bot, c))
+      if (landing) exits.push(landing)
+    }
+    if (toward && exits.length > 1) {
+      exits.sort((a, b) => world.distXZ(a, toward) - world.distXZ(b, toward))
+    }
+    if (exits.length > 0) {
+      try {
+        const props = selfDoor.getProperties?.() || {}
+        const isUpper = selfDoor === selfHead || props.upper_block_bit === 1 || props.upper_block_bit === true
+        const stateDoor = isUpper ? (bot.blockAt(selfDoor.position.offset(0, -1, 0)) || selfDoor) : selfDoor
+        const openState = isDoorOpenProp(stateDoor.getProperties?.())
+        if (openState !== true) await bot.activateBlock(stateDoor)
+        await waitTicks(bot, 5, signal)
+        for (const landing of exits) {
+          const exited = (await stepTo(bot, landing, signal, { ticks: 25 })) || !bot.entity.position.floored().equals(pos)
+          if (exited) {
+            log(bot, `unstick: exited ${selfDoor.name} at ${fmt(pos)} to ${fmt(landing)}`)
+            return true
+          }
+        }
+        // Custom add-on doors (e.g. poplar_door) may omit or invert open_bit: toggle once and retry exits
+        await bot.activateBlock(stateDoor)
+        await waitTicks(bot, 5, signal)
+        for (const landing of exits) {
+          const exited = (await stepTo(bot, landing, signal, { ticks: 25 })) || !bot.entity.position.floored().equals(pos)
+          if (exited) {
+            log(bot, `unstick: exited ${selfDoor.name} at ${fmt(pos)} to ${fmt(landing)}`)
+            return true
+          }
+        }
+        log(bot, `unstick: could not exit ${selfDoor.name} at ${fmt(pos)}`)
+      } catch (err) {
+        if (isAbort(err)) throw err
+        log(bot, `unstick: door at ${fmt(pos)}: ${err.message}`)
+      }
+    }
+  }
+
   for (const d of world.HORIZONTAL) {
     const cell = pos.plus(d)
     const door = bot.blockAt(cell)

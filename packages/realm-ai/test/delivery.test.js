@@ -65,6 +65,12 @@ function createMockBot ({
   bot.chat = (m) => bot.chats.push(m)
   bot.clearControlStates = () => {}
   bot.lookAt = async () => {}
+  bot.toss = async (type, _meta, count = 1) => {
+    const name = typeof type === 'string'
+      ? type
+      : (bot.registry?.items?.[type]?.name || invList.find(i => i.type === type && i.count > 0)?.name || String(type))
+    bot.removeInv(name, count)
+  }
 
   const invList = initialInv.map((s, idx) => ({
     name: s.name,
@@ -102,8 +108,9 @@ function createMockBot ({
   let nextId = 1
   for (const bName of [
     'air', 'stone', 'granite', 'diorite', 'andesite', 'cobblestone', 'dirt', 'grass_block',
-    'chest', 'trapped_chest', 'barrel', 'copper_chest', 'oak_log', 'spruce_log', 'oak_planks',
-    'spruce_planks', 'torch', 'coal', 'stick', 'crafting_table', 'ender_pearl', 'diamond_pickaxe'
+    'chest', 'trapped_chest', 'barrel', 'copper_chest', 'oak_log', 'spruce_log', 'cherry_log',
+    'birch_log', 'stripped_oak_log', 'oak_planks', 'spruce_planks', 'torch', 'coal', 'stick',
+    'crafting_table', 'ender_pearl', 'diamond_pickaxe'
   ]) {
     const id = nextId++
     const stackSize = bName === 'ender_pearl' ? 16 : (bName === 'diamond_pickaxe' ? 1 : 64)
@@ -522,6 +529,102 @@ describe('@bedboo/realm-ai v1.7.0 co-op delivery, scout & transit', () => {
       assert.strictEqual(mineOrder.order.deliveryTarget ?? null, null)
       assert.strictEqual(mineOrder.order.depositChest?.x, 12)
     } finally {
+      cleanup()
+    }
+  })
+
+  it('delivers generic "logs" across multiple carried & chest species while excluding stripped logs (v1.7.1)', async () => {
+    const { mem, cleanup } = makeTempMem()
+    const origEnsure = navigateAgent.ensurePathfinder
+    const origMoves = navigateAgent.movements
+    navigateAgent.ensurePathfinder = () => {}
+    navigateAgent.movements = () => ({ canDig: false, exclusionAreasBreak: [], exclusionAreasPlace: [], exclusionAreasStep: [] })
+    try {
+      const woodChestKey = '0,64,2'
+      const miscChestKey = '2,64,0'
+      const blocks = new Map([
+        [woodChestKey, { name: 'chest' }],
+        [miscChestKey, { name: 'chest' }]
+      ])
+      const chestContents = new Map([
+        [woodChestKey, [
+          { name: 'cherry_log', type: 'cherry_log', count: 48, stackSize: 64 },
+          { name: 'stripped_oak_log', type: 'stripped_oak_log', count: 16, stackSize: 64 }
+        ]],
+        [miscChestKey, [
+          { name: 'birch_log', type: 'birch_log', count: 2, stackSize: 64 }
+        ]]
+      ])
+      const tossed = []
+      const bot = createMockBot({
+        pos: new Vec3(0, 64, 0),
+        blocks,
+        chestContents,
+        initialInv: [{ name: 'oak_log', type: 'oak_log', count: 2 }],
+        players: {
+          vinifishy: {
+            username: 'vinifishy',
+            entity: { position: new Vec3(6, 64, 0), yaw: 0, pitch: 0 }
+          }
+        }
+      })
+      const origToss = bot.toss
+      bot.toss = async (type, meta, count) => {
+        tossed.push({ type, count })
+        return origToss(type, meta, count)
+      }
+      const agent = {
+        bot,
+        _memory: mem,
+        run: async () => ({ ok: true })
+      }
+      mem.updateStorage({
+        roomCenter: { x: 0, y: 64, z: 0, dimension: 'overworld' },
+        chests: {
+          [miscChestKey]: {
+            id: miscChestKey,
+            at: { x: 2, y: 64, z: 0 },
+            positions: [{ x: 2, y: 64, z: 0 }],
+            items: { birch_log: 2 },
+            capacity: 27,
+            freeSlots: 26,
+            dimension: 'overworld'
+          },
+          [woodChestKey]: {
+            id: woodChestKey,
+            at: { x: 0, y: 64, z: 2 },
+            positions: [{ x: 0, y: 64, z: 2 }],
+            items: { cherry_log: 48, stripped_oak_log: 16 },
+            capacity: 27,
+            freeSlots: 25,
+            dimension: 'overworld'
+          }
+        }
+      })
+
+      const res = await deliverItem(agent, {
+        item: 'logs',
+        count: 10,
+        targetType: 'player',
+        toPlayer: 'vinifishy',
+        memory: mem
+      })
+      assert.strictEqual(res.ok, true, JSON.stringify(res))
+      assert.strictEqual(res.item, 'log')
+      assert.strictEqual(res.delivered, 10)
+      assert.strictEqual(res.shortage, 0)
+      assert.strictEqual(res.offer, null)
+      assert.strictEqual(res.trips, 1)
+      const totalTossed = tossed.reduce((s, t) => s + t.count, 0)
+      assert.strictEqual(totalTossed, 10, 'tosses all 10 logs across oak_log + birch_log + cherry_log')
+      assert.strictEqual(
+        chestContents.get(woodChestKey).find(i => i.name === 'stripped_oak_log')?.count,
+        16,
+        'never pulls stripped_oak_log for generic logs delivery'
+      )
+    } finally {
+      navigateAgent.ensurePathfinder = origEnsure
+      navigateAgent.movements = origMoves
       cleanup()
     }
   })

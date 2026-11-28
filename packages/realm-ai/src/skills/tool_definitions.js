@@ -414,7 +414,7 @@ const TOOL_DEFINITIONS = [
     parameters: {
       type: 'object',
       properties: {
-        item: { type: 'string', description: 'Item or block ID (e.g. granite, oak_planks, torch)' },
+        item: { type: 'string', description: 'Item or block ID (e.g. granite, log, oak_planks, torch — use "log" for generic logs/wood unless a species is specified)' },
         count: { type: 'integer', description: 'Total item count (e.g. 256 for 4 stacks)' },
         stacks: { type: 'number', description: 'Optional stack count (e.g. 4 for 4 stacks = 256 for normal items)' },
         targetType: { type: 'string', description: '"chest", "player", or "landmark"' },

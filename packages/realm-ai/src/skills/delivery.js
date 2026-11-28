@@ -437,9 +437,7 @@ async function deliverItem (agent, {
         }
 
         if (lookup.ok && lookup.locations.length) {
-          const queryName = normItem === 'log'
-            ? (Object.keys(lookup.locations[0].items || {}).find(nm => isLogItemName(nm) && !/^stripped_/.test(nm)) || '_log')
-            : normItem
+          const queryName = normItem === 'log' ? '_log' : normItem
           const res = await fetchFromStorage(agent, {
             memory: mem,
             item: queryName,
@@ -539,17 +537,19 @@ async function deliverItem (agent, {
       if (lDist > 4) {
         await walkToPosition(agent, resolvedLandmark, { range: 2.5, goal: 'near', timeout: Math.min(480000, Math.max(60000, Math.round(lDist * 550))), signal })
       }
-      const dropRes = await dropItems(agent, { item: carried.actualName, count: batchSend, signal })
+      const dropRes = await dropItems(agent, { item: normItem, count: batchSend, signal })
       if (dropRes?.ok) {
-        totalDelivered += dropRes.count || batchSend
+        const moved = Object.values(dropRes.dropped || {}).reduce((s, n) => s + n, 0) || dropRes.count || batchSend
+        totalDelivered += moved
         trips++
       } else {
         return { ok: totalDelivered > 0, error: dropRes?.error || 'Could not drop items at landmark.', delivered: totalDelivered }
       }
     } else {
-      const dropRes = await dropItems(agent, { item: carried.actualName, count: batchSend, toPlayer, signal })
+      const dropRes = await dropItems(agent, { item: normItem, count: batchSend, toPlayer, signal })
       if (dropRes?.ok) {
-        totalDelivered += dropRes.count || batchSend
+        const moved = Object.values(dropRes.dropped || {}).reduce((s, n) => s + n, 0) || dropRes.count || batchSend
+        totalDelivered += moved
         trips++
       } else {
         return { ok: totalDelivered > 0, error: dropRes?.error || 'Could not hand over items to player.', delivered: totalDelivered }

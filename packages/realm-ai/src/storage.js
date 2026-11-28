@@ -280,8 +280,8 @@ async function withContainer (agent, container, fn, { signal } = {}) {
       await navigate.goto(bot, new goals.GoalNear(p.x, p.y, p.z, 2.5), {
         signal,
         movements: walkMoves,
-        timeout: 8000,
-        attempts: 1,
+        timeout: 15000,
+        attempts: dist > 4 ? 2 : 1,
         legs: false,
         escape: false
       }).catch((err) => {
@@ -1519,7 +1519,11 @@ function findInStorage (memory, { item, category, dimension = null, origin = nul
     const matchedItems = {}
     for (const [name, cnt] of Object.entries(c.items || {})) {
       const lower = name.toLowerCase()
-      const itemHit = qItem && (lower === qItem || lower.includes(qItem))
+      const itemHit = qItem && (
+        qItem === '_log'
+          ? (lower.includes('_log') && !/^stripped_/.test(lower))
+          : (lower === qItem || lower.includes(qItem))
+      )
       const catHit = qCat && classifyItem(lower, st.customCategories) === qCat
       if ((qItem && itemHit) || (!qItem && qCat && (catHit || chestCatMatch))) {
         matchedItems[name] = cnt
@@ -1607,7 +1611,11 @@ async function fetchFromStorage (agent, { memory, item, count = 1, radius = 14, 
         stacks.sort((a, b) => (a.name === qLower ? 0 : 1) - (b.name === qLower ? 0 : 1))
         for (const stack of stacks) {
           if (remaining <= 0 || signal?.aborted || emptyInventorySlots(bot) === 0) break
-          if (exactOnly ? stack.name !== qLower : (stack.name !== qLower && !stack.name.includes(qLower))) continue
+          if (qLower === '_log') {
+            if (!stack.name.includes('_log') || /^stripped_/.test(stack.name)) continue
+          } else if (exactOnly ? stack.name !== qLower : (stack.name !== qLower && !stack.name.includes(qLower))) {
+            continue
+          }
           if (!allowDiamondGear && (isProtectedCommunalGear(stack.name) || stack.name === 'diamond' || stack.name === 'netherite_ingot')) continue
           const take = Math.min(stack.count, remaining)
           await win.withdraw(stack.type, stack.metadata ?? null, take, stack.nbt)

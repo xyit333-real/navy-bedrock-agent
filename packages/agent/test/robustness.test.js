@@ -1141,4 +1141,75 @@ describe('Phase 4 lifecycle caps, cancellation, and WeakMap hooks', () => {
       navigateMod.movements = origMoves
     }
   })
+
+  it('throughDoor escapes when trapped inside a closed custom add-on door cell (e.g. poplar_door at feet)', async () => {
+    const navigateMod = require('../src/skills/navigate')
+    const { setContext } = require('../src/skill')
+
+    const makeDoorBot = ({ initiallyOpen = false, invertToggle = false } = {}) => {
+      let doorOpen = initiallyOpen
+      let activations = 0
+      const pos = new Vec3(1676.6, 74, 1793.5)
+      let lookTarget = null
+      let forward = false
+
+      const b = {
+        entity: { position: pos, eyeHeight: 1.62, onGround: true },
+        blockAt: (p) => {
+          const f = p.floored()
+          if (f.y < 74) return { name: 'smooth_stone', position: f, boundingBox: 'block', diggable: true }
+          if (f.x === 1676 && f.z === 1793 && (f.y === 74 || f.y === 75)) {
+            return {
+              name: 'poplar_door',
+              position: f,
+              boundingBox: doorOpen ? 'empty' : 'block',
+              getProperties: () => ({ upper_block_bit: f.y === 75 }) // omits open_bit like custom add-on doors
+            }
+          }
+          if ((f.x === 1675 || f.x === 1677) && f.z === 1793 && f.y >= 74 && f.y <= 75) {
+            return { name: 'deepslate_tiles', position: f, boundingBox: 'block', diggable: true }
+          }
+          return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+        },
+        activateBlock: async () => {
+          activations++
+          if (invertToggle) {
+            // 1st toggle fails to open (or closes if initially open), 2nd toggle opens
+            doorOpen = activations >= 2
+          } else {
+            doorOpen = !doorOpen
+          }
+        },
+        lookAt: async (t) => { lookTarget = t },
+        setControlState: (ctrl, val) => {
+          if (ctrl === 'forward') forward = val
+        },
+        waitForTicks: async () => {
+          if (forward && doorOpen && lookTarget) {
+            const dx = lookTarget.x - b.entity.position.x
+            const dz = lookTarget.z - b.entity.position.z
+            const len = Math.hypot(dx, dz) || 1
+            b.entity.position = b.entity.position.offset((dx / len) * 0.45, 0, (dz / len) * 0.45)
+          }
+        }
+      }
+      setContext(b, { agent: {}, log: () => {}, progress: () => {} })
+      return { bot: b, getActivations: () => activations }
+    }
+
+    // 1. Standard closed custom door at feet: 1 activate opens it and steps North toward vinifishy (1691, 79, 1769)
+    const { bot: bot1, getActivations: act1 } = makeDoorBot({ initiallyOpen: false, invertToggle: false })
+    const toward = new Vec3(1691, 79, 1769)
+    const ok1 = await navigateMod.throughDoor(bot1, bot1.entity.position.floored(), undefined, toward)
+    assert.strictEqual(ok1, true)
+    assert.strictEqual(act1(), 1)
+    assert.deepStrictEqual(bot1.entity.position.floored(), new Vec3(1676, 74, 1792), 'must exit North toward vinifishy')
+
+    // 2. Inverted/initially-open custom door without open_bit: first toggle closes it, retry toggle re-opens and exits North
+    const { bot: bot2, getActivations: act2 } = makeDoorBot({ initiallyOpen: true, invertToggle: true })
+    const ok2 = await navigateMod.throughDoor(bot2, bot2.entity.position.floored(), undefined, toward)
+    assert.strictEqual(ok2, true)
+    assert.strictEqual(act2(), 2)
+    assert.deepStrictEqual(bot2.entity.position.floored(), new Vec3(1676, 74, 1792))
+  })
 })

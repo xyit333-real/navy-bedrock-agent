@@ -14,6 +14,7 @@ const {
   MINED_VALUABLE_ITEMS,
   MINED_STONE_ITEMS,
   isProtectedCommunalGear,
+  isLogItemName,
   toolTierRank,
   sleep,
   findPlayer,
@@ -48,17 +49,31 @@ async function dropItems (agent, { item, items, count = 1, toPlayer, signal }) {
   const missing = []
   for (const spec of specs) {
     const queryLower = String(spec.item || '').toLowerCase()
-    const matches = backpack.filter(i => i.name.toLowerCase() === queryLower)
+    const isGenericLog = queryLower === 'log' || queryLower === 'logs' || queryLower === 'wood'
+    const matches = isGenericLog
+      ? backpack.filter(i => isLogItemName(i.name) && !/^stripped_/.test(i.name))
+      : backpack.filter(i => i.name.toLowerCase() === queryLower)
     if (!matches.length) {
       missing.push(spec.item)
       continue
     }
-    const found = matches[0]
-    const total = matches.reduce((s, it) => s + (it.count || 1), 0)
+    const grouped = new Map()
+    for (const it of matches) {
+      const prev = grouped.get(it.name)
+      if (prev) prev.total += (it.count || 1)
+      else grouped.set(it.name, { type: it.type, name: it.name, total: it.count || 1 })
+    }
     const rawCount = Number(spec.count)
-    const amount = !Number.isFinite(rawCount) || rawCount <= 0 ? total : Math.min(rawCount, total)
-    if (amount > 0 && !resolved.some(r => r.name === found.name)) {
-      resolved.push({ type: found.type, name: found.name, amount })
+    let remaining = !Number.isFinite(rawCount) || rawCount <= 0
+      ? [...grouped.values()].reduce((s, g) => s + g.total, 0)
+      : rawCount
+    for (const g of grouped.values()) {
+      if (remaining <= 0) break
+      const amount = Math.min(g.total, remaining)
+      if (amount > 0 && !resolved.some(r => r.name === g.name)) {
+        resolved.push({ type: g.type, name: g.name, amount })
+        remaining -= amount
+      }
     }
   }
 
@@ -112,10 +127,12 @@ async function dropItems (agent, { item, items, count = 1, toPlayer, signal }) {
   }
   if (toPlayer && !signal?.aborted) await sleep(250, signal)
 
+  const totalDropped = Object.values(dropped).reduce((s, n) => s + n, 0)
   return {
-    ok: true,
+    ok: totalDropped > 0,
     dropped,
-    ...(resolved.length === 1 ? { item: resolved[0].name, count: resolved[0].amount } : {}),
+    count: totalDropped,
+    ...(resolved.length === 1 ? { item: resolved[0].name } : {}),
     ...(missing.length ? { missing } : {})
   }
 }

@@ -368,8 +368,9 @@ async function walkToPosition (agent, position, { range = 2, goal = 'near', time
   }
 
   const walkMoves = createWalkMovements(bot)
-  const shortTimeout = distY > 14 ? Math.min(remTimeout, 45000) : Math.min(remTimeout, 12000)
-  const shortAttempts = distY > 14 ? 2 : 1
+  const baseShortMs = distY > 14 ? 45000 : Math.max(18000, Math.min(45000, Math.round(distXZ * 700 + distY * 1200)))
+  const shortTimeout = Math.min(remTimeout, baseShortMs)
+  const shortAttempts = (distXZ > 14 || distY > 6) ? 2 : 1
   try {
     const r = await navigate.goto(bot, navigate.goalFor({ position, range, goal }, bot), {
       signal,
