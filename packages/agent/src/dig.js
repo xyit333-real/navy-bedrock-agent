@@ -557,7 +557,11 @@ async function exitStructure (bot, { signal, toward } = {}) {
       { x: origin.x, z: zone.min.z - 6 },
       { x: origin.x, z: zone.max.z + 6 }
     ]
-    exits.sort((a, b) => Math.hypot(a.x - origin.x, a.z - origin.z) - Math.hypot(b.x - origin.x, b.z - origin.z))
+    exits.sort((a, b) => {
+      const da = Math.hypot(a.x - origin.x, a.z - origin.z) + (toward ? Math.hypot(a.x - toward.x, a.z - toward.z) : 0)
+      const db = Math.hypot(b.x - origin.x, b.z - origin.z) + (toward ? Math.hypot(b.x - toward.x, b.z - toward.z) : 0)
+      return da - db
+    })
     for (const ex of exits) {
       checkAbort(signal)
       const ey = world.surfaceY(bot, ex.x, ex.z, { top, bottom })

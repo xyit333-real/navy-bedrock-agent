@@ -367,4 +367,23 @@ describe('skills', () => {
     assert.ok(!world.inTrap(bot, new Vec3(20, 60, 10)))
     assert.ok(!world.inTrap(bot, new Vec3(50, 60, 50)), 'expired')
   })
+
+  it('navigate: detourAroundProtectedZone routes waypoints outside intermediate protected zones', () => {
+    const { detourAroundProtectedZone } = require('../src/skills/navigate')
+    const bot = fakeBot({ position: new Vec3(0, 64, 0) })
+    const state = {
+      protectedZones: [
+        { name: 'base', min: { x: 10, y: -64, z: -20 }, max: { x: 50, y: 320, z: 20 } }
+      ]
+    }
+    setContext(bot, { agent: { state }, log: () => {}, progress: () => {} })
+
+    // Waypoint inside base when heading 300m East -> nudged outside zone boundary
+    const detoured = detourAroundProtectedZone(bot, { x: 30, z: 2 }, { x: 300, y: 64, z: 0 }, { x: 0, y: 64, z: 0 })
+    assert.ok(detoured.x < 10 || detoured.x > 50 || detoured.z < -20 || detoured.z > 20, 'detoured point must sit outside zone')
+
+    // Waypoint inside base when final target IS inside base -> kept untouched
+    const sameZone = detourAroundProtectedZone(bot, { x: 30, z: 2 }, { x: 35, y: 64, z: 5 }, { x: 0, y: 64, z: 0 })
+    assert.deepStrictEqual(sameZone, { x: 30, z: 2 })
+  })
 })

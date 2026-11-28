@@ -211,6 +211,15 @@ function buildWorldState (agent, ctx = {}) {
     mode: ctx.mode || 'idle',
     ...(ctx.activeTask ? { activeTask: ctx.activeTask } : {}),
     ...(compactOrder ? { activeOrder: compactOrder } : {}),
+    ...(ctx.pendingOffer ? {
+      pendingOffer: {
+        item: ctx.pendingOffer.item,
+        missingCount: ctx.pendingOffer.missingCount,
+        verb: ctx.pendingOffer.verb,
+        targetType: ctx.pendingOffer.target?.type || 'player',
+        requestedBy: ctx.pendingOffer.requestedBy || null
+      }
+    } : {}),
     ...(escortLabel ? { standingEscort: escortLabel } : {}),
     ...(ctx.holdPosition ? { holdPosition: true } : {}),
     ...(bot.vehicle ? { inVehicle: bot.vehicle.name || 'vehicle' } : {}),

@@ -23,8 +23,10 @@ const DEFAULT_STORAGE = {
   updatedAt: null
 }
 const DEFAULT_WAYPOINTS = { nodes: [], edges: [] }
-const MAX_WAYPOINT_NODES = 64
-const MAX_WAYPOINT_EDGES = 192
+const MAX_WAYPOINT_NODES = 160
+const MAX_WAYPOINT_EDGES = 480
+const MAX_LANDMARKS = 48
+const MAX_LAST_DELIVERY_TARGETS = 16
 const MAX_NOTES = 40
 const MAX_SPAWNER_NOTES = 12
 const MAX_PLAYER_LOCATIONS = 32
@@ -111,6 +113,64 @@ function cloneWaypoints (w = {}) {
   return { nodes, edges }
 }
 
+function normalizeLandmarkKey (name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:the|my|our|a|an)\s+/i, '')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40)
+}
+
+function cleanDeliveryTarget (dt) {
+  if (!dt || typeof dt !== 'object') return null
+  const type = dt.type === 'chest' ? 'chest' : 'player'
+  const chestPos = (dt.chestPos && Number.isFinite(Number(dt.chestPos.x)) && Number.isFinite(Number(dt.chestPos.z)))
+    ? {
+        x: Math.floor(Number(dt.chestPos.x)),
+        y: Math.floor(Number(dt.chestPos.y ?? 64)),
+        z: Math.floor(Number(dt.chestPos.z)),
+        dimension: dt.chestPos.dimension || 'overworld'
+      }
+    : null
+  return {
+    type,
+    toPlayer: dt.toPlayer ? String(dt.toPlayer) : null,
+    chestPos,
+    landmark: dt.landmark ? String(dt.landmark).slice(0, 48) : null
+  }
+}
+
+function cloneLandmarks (l = {}) {
+  const out = {}
+  for (const [k, v] of Object.entries(l || {})) {
+    if (!v || !Number.isFinite(Number(v.x)) || !Number.isFinite(Number(v.z))) continue
+    const key = normalizeLandmarkKey(v.name || k)
+    if (!key) continue
+    out[key] = {
+      name: String(v.name || key).trim().slice(0, 48),
+      aliases: Array.isArray(v.aliases) ? v.aliases.map(a => String(a).trim().slice(0, 40)).filter(Boolean).slice(0, 6) : [],
+      x: Math.round(Number(v.x)),
+      y: Math.round(Number(v.y ?? 64)),
+      z: Math.round(Number(v.z)),
+      dimension: v.dimension || 'overworld',
+      kind: v.kind || 'landmark',
+      ...(v.chestPos && Number.isFinite(Number(v.chestPos.x)) ? {
+        chestPos: {
+          x: Math.floor(Number(v.chestPos.x)),
+          y: Math.floor(Number(v.chestPos.y ?? v.y ?? 64)),
+          z: Math.floor(Number(v.chestPos.z)),
+          dimension: v.chestPos.dimension || v.dimension || 'overworld'
+        }
+      } : {}),
+      ...(v.owner ? { owner: String(v.owner).slice(0, 32) } : {}),
+      updatedAt: Number(v.updatedAt) || 0
+    }
+  }
+  return out
+}
+
 function cloneStorage (s = {}) {
   return {
     schemaVersion: Number.isFinite(Number(s.schemaVersion)) ? Number(s.schemaVersion) : 1,
@@ -151,6 +211,8 @@ class MemoryStore {
       mineSupplyChest: null,
       mineSupplyChests: [],
       protectedZones: [],
+      landmarks: {},
+      lastDeliveryTargets: {},
       storage: cloneStorage(DEFAULT_STORAGE),
       waypoints: cloneWaypoints(DEFAULT_WAYPOINTS),
       activeOrder: null
@@ -214,20 +276,33 @@ class MemoryStore {
         protectedZones: Array.isArray(parsed.protectedZones)
           ? parsed.protectedZones.filter(z => z && z.name && z.min && z.max).map(z => ({ ...z, min: { ...z.min }, max: { ...z.max }, ...(z.center ? { center: { ...z.center } } : {}) }))
           : [],
+        landmarks: cloneLandmarks(parsed.landmarks || {}),
+        lastDeliveryTargets: Object.fromEntries(
+          Object.entries(parsed.lastDeliveryTargets || {})
+            .filter(([k, v]) => k && v && typeof v === 'object')
+            .slice(-MAX_LAST_DELIVERY_TARGETS)
+            .map(([k, v]) => [String(k).slice(0, 32), {
+              ...cleanDeliveryTarget(v),
+              chestId: v.chestId ? String(v.chestId) : null,
+              dimension: v.dimension || 'overworld',
+              updatedAt: Number(v.updatedAt) || 0
+            }])
+        ),
         storage: cloneStorage(parsed.storage || DEFAULT_STORAGE),
         waypoints: cloneWaypoints(parsed.waypoints || DEFAULT_WAYPOINTS),
         activeOrder: (parsed.activeOrder && typeof parsed.activeOrder === 'object' && parsed.activeOrder.item && Number.isFinite(Number(parsed.activeOrder.targetCount)) && (!parsed.activeOrder.updatedAt || Date.now() - Number(parsed.activeOrder.updatedAt) < 24 * 60 * 60 * 1000))
           ? {
               item: String(parsed.activeOrder.item),
               ore: parsed.activeOrder.ore ? String(parsed.activeOrder.ore) : null,
-              mode: parsed.activeOrder.mode === 'gather_blocks' ? 'gather_blocks' : 'strip_mine',
-              targetCount: Math.max(1, Math.min(512, Math.round(Number(parsed.activeOrder.targetCount)))),
+              mode: parsed.activeOrder.mode === 'mine_blocks' ? 'mine_blocks' : (parsed.activeOrder.mode === 'gather_blocks' ? 'gather_blocks' : 'strip_mine'),
+              targetCount: Math.max(1, Math.min(1024, Math.round(Number(parsed.activeOrder.targetCount)))),
               targetY: Number.isFinite(Number(parsed.activeOrder.targetY)) ? Math.round(Number(parsed.activeOrder.targetY)) : null,
               depositThreshold: Number.isFinite(Number(parsed.activeOrder.depositThreshold)) ? Math.max(1, Math.min(64, Math.round(Number(parsed.activeOrder.depositThreshold)))) : 16,
               depositSurplus: parsed.activeOrder.depositSurplus !== false,
               depositChest: (parsed.activeOrder.depositChest && Number.isFinite(Number(parsed.activeOrder.depositChest.x)))
                 ? { x: Math.round(Number(parsed.activeOrder.depositChest.x)), y: Math.round(Number(parsed.activeOrder.depositChest.y ?? 64)), z: Math.round(Number(parsed.activeOrder.depositChest.z)) }
                 : null,
+              deliveryTarget: cleanDeliveryTarget(parsed.activeOrder.deliveryTarget),
               owner: parsed.activeOrder.owner ? String(parsed.activeOrder.owner) : null,
               totalDeposited: Math.max(0, Math.round(Number(parsed.activeOrder.totalDeposited) || 0)),
               startedAt: Number(parsed.activeOrder.startedAt) || Date.now(),
@@ -758,6 +833,173 @@ class MemoryStore {
         saveNow: false
       })
     }
+    for (const lm of Object.values(this.data.landmarks || {})) {
+      if (!lm || !Number.isFinite(lm.x) || !Number.isFinite(lm.z)) continue
+      this.recordWaypoint({
+        x: lm.x,
+        y: lm.y ?? 64,
+        z: lm.z,
+        dimension: lm.dimension || 'overworld',
+        kind: 'landmark',
+        label: lm.name || 'landmark',
+        saveNow: false
+      })
+    }
+  }
+
+  saveLandmark ({ name, x, y, z, dimension = 'overworld', kind = 'landmark', chestPos = null, owner = null, aliases = [] } = {}) {
+    const key = normalizeLandmarkKey(name)
+    if (!key || !Number.isFinite(Number(x)) || !Number.isFinite(Number(z))) return null
+    this.data.landmarks ||= {}
+    const cleanName = String(name || key).trim().slice(0, 48) || key
+    const dim = dimension || 'overworld'
+    const rx = Math.round(Number(x))
+    const ry = Number.isFinite(Number(y)) ? Math.round(Number(y)) : 64
+    const rz = Math.round(Number(z))
+    const entry = {
+      name: cleanName,
+      aliases: Array.isArray(aliases) ? aliases.map(a => String(a).trim().slice(0, 40)).filter(Boolean).slice(0, 6) : [],
+      x: rx,
+      y: ry,
+      z: rz,
+      dimension: dim,
+      kind: ['project_site', 'quarry', 'farm', 'delivery_chest'].includes(kind) ? kind : 'landmark',
+      ...(chestPos && Number.isFinite(Number(chestPos.x)) && Number.isFinite(Number(chestPos.z)) ? {
+        chestPos: {
+          x: Math.floor(Number(chestPos.x)),
+          y: Math.floor(Number(chestPos.y ?? ry)),
+          z: Math.floor(Number(chestPos.z)),
+          dimension: chestPos.dimension || dim
+        }
+      } : {}),
+      ...(owner ? { owner: String(owner).slice(0, 32) } : {}),
+      updatedAt: Date.now()
+    }
+    if (Object.prototype.hasOwnProperty.call(this.data.landmarks, key)) {
+      delete this.data.landmarks[key]
+    }
+    this.data.landmarks[key] = entry
+    const keys = Object.keys(this.data.landmarks)
+    while (keys.length > MAX_LANDMARKS) {
+      const oldest = keys.shift()
+      delete this.data.landmarks[oldest]
+    }
+    this.recordWaypoint({ x: rx, y: ry, z: rz, dimension: dim, kind: 'landmark', label: cleanName, saveNow: false })
+    this.save()
+    return { ...entry, ...(entry.chestPos ? { chestPos: { ...entry.chestPos } } : {}) }
+  }
+
+  getLandmark (query, { dimension = null } = {}) {
+    const qKey = normalizeLandmarkKey(query)
+    if (!qKey) return null
+    const map = this.data.landmarks || {}
+
+    if (['storage', 'storage_room', 'chest_room', 'chests'].includes(qKey)) {
+      const rc = this.data.storage?.roomCenter
+      if (rc && Number.isFinite(rc.x) && (!dimension || (rc.dimension || 'overworld') === dimension)) {
+        return { name: 'storage_room', x: Math.round(rc.x), y: Math.round(rc.y ?? 64), z: Math.round(rc.z), dimension: rc.dimension || 'overworld', kind: 'storage', virtual: true }
+      }
+    }
+    if (['home', 'home_bed', 'bed', 'spawn'].includes(qKey)) {
+      const b = this.getLastBed()
+      if (b && (!dimension || (b.dimension || 'overworld') === dimension)) {
+        return { name: 'home_bed', x: b.x, y: b.y, z: b.z, dimension: b.dimension || 'overworld', kind: 'home', virtual: true }
+      }
+    }
+    if (['mine', 'mine_entrance', 'mine_shaft', 'mineshaft'].includes(qKey)) {
+      const m = this.getMineEntrance()
+      if (m && (!dimension || (m.dimension || 'overworld') === dimension)) {
+        return { name: 'mine_entrance', x: m.x, y: m.y, z: m.z, dimension: m.dimension || 'overworld', kind: 'mine_entrance', virtual: true }
+      }
+    }
+    if (['supply_chest', 'mine_supply_chest', 'navy_supply_chest'].includes(qKey)) {
+      const sc = this.getMineSupplyChest(null, dimension)
+      if (sc) {
+        return { name: sc.label || 'supply_chest', x: sc.x, y: sc.y, z: sc.z, dimension: sc.dimension || 'overworld', kind: 'supply_chest', chestPos: { x: sc.x, y: sc.y, z: sc.z, dimension: sc.dimension || 'overworld' }, virtual: true }
+      }
+    }
+
+    const direct = map[qKey]
+    if (direct && (!dimension || (direct.dimension || 'overworld') === dimension)) {
+      return { ...direct, ...(direct.chestPos ? { chestPos: { ...direct.chestPos } } : {}) }
+    }
+    const candidates = Object.entries(map).filter(([, lm]) => lm && (!dimension || (lm.dimension || 'overworld') === dimension))
+    const aliasHit = candidates.find(([, lm]) => (lm.aliases || []).some(a => normalizeLandmarkKey(a) === qKey))
+    if (aliasHit) return { ...aliasHit[1], ...(aliasHit[1].chestPos ? { chestPos: { ...aliasHit[1].chestPos } } : {}) }
+    const partial = candidates.filter(([k, lm]) => k.includes(qKey) || qKey.includes(k) || normalizeLandmarkKey(lm.name).includes(qKey))
+    if (partial.length >= 1) {
+      const lm = partial[0][1]
+      return { ...lm, ...(lm.chestPos ? { chestPos: { ...lm.chestPos } } : {}) }
+    }
+    return null
+  }
+
+  removeLandmark (query) {
+    const qKey = normalizeLandmarkKey(query)
+    const map = this.data.landmarks || {}
+    if (!qKey || !Object.keys(map).length) return { removed: false, landmark: null }
+    let matchKey = map[qKey] ? qKey : null
+    if (!matchKey) {
+      const hits = Object.keys(map).filter(k => k.includes(qKey) || qKey.includes(k))
+      if (hits.length === 1) matchKey = hits[0]
+    }
+    if (!matchKey) return { removed: false, landmark: null }
+    const removed = map[matchKey]
+    delete map[matchKey]
+    this.save()
+    return { removed: true, landmark: removed }
+  }
+
+  listLandmarks ({ dimension = null, includeBuiltins = false } = {}) {
+    const list = Object.values(this.data.landmarks || {})
+      .filter(lm => lm && (!dimension || (lm.dimension || 'overworld') === dimension))
+      .map(lm => ({ ...lm, ...(lm.chestPos ? { chestPos: { ...lm.chestPos } } : {}) }))
+    if (includeBuiltins) {
+      for (const virt of ['storage_room', 'home_bed', 'mine_entrance', 'supply_chest']) {
+        const hit = this.getLandmark(virt, { dimension })
+        if (hit && !list.some(l => Math.hypot(l.x - hit.x, l.z - hit.z) <= 3)) {
+          list.push(hit)
+        }
+      }
+    }
+    return list.sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+  }
+
+  setLastDeliveryTarget (username, target) {
+    if (!username || !target) return null
+    const cleanUser = String(username).trim().slice(0, 32)
+    if (!cleanUser) return null
+    this.data.lastDeliveryTargets ||= {}
+    const lower = cleanUser.toLowerCase()
+    for (const k of Object.keys(this.data.lastDeliveryTargets)) {
+      if (k !== cleanUser && k.toLowerCase() === lower) delete this.data.lastDeliveryTargets[k]
+    }
+    const entry = {
+      ...cleanDeliveryTarget(target),
+      chestId: target.chestId ? String(target.chestId) : null,
+      dimension: target.dimension || target.chestPos?.dimension || 'overworld',
+      updatedAt: Date.now()
+    }
+    this.data.lastDeliveryTargets[cleanUser] = entry
+    const keys = Object.keys(this.data.lastDeliveryTargets)
+    while (keys.length > MAX_LAST_DELIVERY_TARGETS) {
+      delete this.data.lastDeliveryTargets[keys.shift()]
+    }
+    this.save()
+    return { ...entry, ...(entry.chestPos ? { chestPos: { ...entry.chestPos } } : {}) }
+  }
+
+  getLastDeliveryTarget (username) {
+    if (!username) return null
+    const map = this.data.lastDeliveryTargets || {}
+    if (map[username]) return { ...map[username], ...(map[username].chestPos ? { chestPos: { ...map[username].chestPos } } : {}) }
+    const lower = String(username).trim().toLowerCase()
+    for (const [k, v] of Object.entries(map)) {
+      if (k.toLowerCase() === lower) {
+        return { ...v, ...(v.chestPos ? { chestPos: { ...v.chestPos } } : {}) }
+      }
+    }
+    return null
   }
 
   getWaypoints (dimension = null) {
@@ -1002,17 +1244,21 @@ class MemoryStore {
       }
       return null
     }
+    const mode = order.mode === 'mine_blocks'
+      ? 'mine_blocks'
+      : (order.mode === 'gather_blocks' ? 'gather_blocks' : 'strip_mine')
     const clean = {
       item: String(order.item),
       ore: order.ore ? String(order.ore) : null,
-      mode: order.mode === 'gather_blocks' ? 'gather_blocks' : 'strip_mine',
-      targetCount: Math.max(1, Math.min(512, Math.round(Number(order.targetCount)))),
+      mode,
+      targetCount: Math.max(1, Math.min(1024, Math.round(Number(order.targetCount)))),
       targetY: (order.targetY !== null && order.targetY !== undefined && Number.isFinite(Number(order.targetY))) ? Math.round(Number(order.targetY)) : null,
       depositThreshold: Number.isFinite(Number(order.depositThreshold)) ? Math.max(1, Math.min(64, Math.round(Number(order.depositThreshold)))) : 16,
       depositSurplus: order.depositSurplus !== false,
       depositChest: (order.depositChest && Number.isFinite(Number(order.depositChest.x)))
         ? { x: Math.round(Number(order.depositChest.x)), y: Math.round(Number(order.depositChest.y ?? 64)), z: Math.round(Number(order.depositChest.z)) }
         : null,
+      deliveryTarget: cleanDeliveryTarget(order.deliveryTarget),
       owner: order.owner ? String(order.owner) : null,
       totalDeposited: Math.max(0, Math.round(Number(order.totalDeposited) || 0)),
       startedAt: Number(order.startedAt) || Date.now(),
@@ -1020,14 +1266,32 @@ class MemoryStore {
     }
     this.data.activeOrder = clean
     this.save()
-    return { ...clean, ...(clean.depositChest ? { depositChest: { ...clean.depositChest } } : {}) }
+    return {
+      ...clean,
+      ...(clean.depositChest ? { depositChest: { ...clean.depositChest } } : {}),
+      ...(clean.deliveryTarget ? {
+        deliveryTarget: {
+          ...clean.deliveryTarget,
+          ...(clean.deliveryTarget.chestPos ? { chestPos: { ...clean.deliveryTarget.chestPos } } : {})
+        }
+      } : {})
+    }
   }
 
   getActiveOrder () {
     const o = this.data.activeOrder
     if (!o) return null
     if (o.updatedAt && Date.now() - o.updatedAt >= 24 * 60 * 60 * 1000) return null
-    return { ...o, ...(o.depositChest ? { depositChest: { ...o.depositChest } } : {}) }
+    return {
+      ...o,
+      ...(o.depositChest ? { depositChest: { ...o.depositChest } } : {}),
+      ...(o.deliveryTarget ? {
+        deliveryTarget: {
+          ...o.deliveryTarget,
+          ...(o.deliveryTarget.chestPos ? { chestPos: { ...o.deliveryTarget.chestPos } } : {})
+        }
+      } : {})
+    }
   }
 
   snapshot () {
@@ -1036,6 +1300,19 @@ class MemoryStore {
       if (!v) continue
       playerLocations[k] = { x: Math.round(v.x), y: Math.round(v.y), z: Math.round(v.z), dimension: v.dimension || 'overworld', source: v.source || 'chat' }
     }
+    const landmarks = {}
+    for (const [k, v] of Object.entries(this.data.landmarks || {})) {
+      if (!v) continue
+      landmarks[k] = {
+        name: v.name,
+        x: v.x,
+        y: v.y,
+        z: v.z,
+        dimension: v.dimension || 'overworld',
+        kind: v.kind || 'landmark',
+        ...(v.chestPos ? { chestPos: { ...v.chestPos } } : {})
+      }
+    }
     return {
       nicknames: { ...this.data.nicknames },
       notes: { ...this.data.notes },
@@ -1043,6 +1320,7 @@ class MemoryStore {
       mineEntrance: this.getMineEntrance(),
       mineSupplyChest: this.getMineSupplyChest(),
       mineSupplyChests: this.getMineSupplyChests(),
+      landmarks,
       protectedZones: this.getProtectedZones().map(z => ({
         name: z.name,
         ...(z.center ? { center: z.center } : {}),

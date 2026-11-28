@@ -124,8 +124,64 @@ async function claimNearbyBed (agent, { x, y, z, radius = 16, memory = null, sta
   return { ok: true, spawnSet: activated, position: pos }
 }
 
+function pickZonePerimeterPoint (zone, refFrom, refTo, pad = 3) {
+  const clampedX = Math.max(zone.min.x - pad, Math.min(zone.max.x + pad, refFrom.x))
+  const clampedZ = Math.max(zone.min.z - pad, Math.min(zone.max.z + pad, refFrom.z))
+  const candidates = [
+    { x: zone.min.x - pad, z: clampedZ },
+    { x: zone.max.x + pad, z: clampedZ },
+    { x: clampedX, z: zone.min.z - pad },
+    { x: clampedX, z: zone.max.z + pad }
+  ]
+  const destRef = refTo || refFrom
+  candidates.sort((a, b) =>
+    (Math.hypot(a.x - refFrom.x, a.z - refFrom.z) + Math.hypot(a.x - destRef.x, a.z - destRef.z)) -
+    (Math.hypot(b.x - refFrom.x, b.z - refFrom.z) + Math.hypot(b.x - destRef.x, b.z - destRef.z))
+  )
+  return candidates[0]
+}
+
 /**
- * Walk to a position without breaking blocks first (using doors/stairs), falling back to default navigate only if unreachable.
+ * Stage A of 3-stage transit: walk cleanly outside a starting protected zone (no digging) before overland travel.
+ */
+async function exitProtectedZoneIfNeeded (agent, destVec, { signal, timeout = 25000 } = {}) {
+  const bot = agent?.bot
+  const here = bot?.entity?.position
+  if (!here) return false
+  const startZone = typeof world.containingProtectedZone === 'function'
+    ? world.containingProtectedZone(bot, here.floored())
+    : (world.isProtected(bot, here.floored()) ? { name: 'protected', min: { x: Math.floor(here.x) - 16, z: Math.floor(here.z) - 16 }, max: { x: Math.floor(here.x) + 16, z: Math.floor(here.z) + 16 } } : null)
+  if (!startZone) return false
+  if (destVec && typeof world.containingProtectedZone === 'function') {
+    const destZone = world.containingProtectedZone(bot, new Vec3(Math.floor(destVec.x), Math.floor(destVec.y ?? here.y), Math.floor(destVec.z)))
+    if (destZone && destZone.name === startZone.name) return false
+  }
+  const exit = pickZonePerimeterPoint(startZone, here, destVec || here, 3)
+  if (dig.nearStructure(bot)) {
+    await dig.exitStructure(bot, { signal, toward: destVec || new Vec3(exit.x, here.y, exit.z) }).catch((err) => {
+      if (signal?.aborted || err?.code === 'ABORTED' || /preempted|aborted/i.test(err?.message || '')) throw err
+    })
+  }
+  const curPos = bot.entity?.position
+  if (curPos && world.isProtected(bot, curPos.floored())) {
+    const walkMoves = createWalkMovements(bot)
+    await navigate.goto(bot, new goals.GoalNearXZ(exit.x, exit.z, 3), {
+      signal,
+      movements: walkMoves,
+      timeout: Math.min(timeout, 25000),
+      attempts: 1,
+      legs: false,
+      escape: false
+    }).catch((err) => {
+      if (signal?.aborted || err?.code === 'ABORTED' || /preempted|aborted/i.test(err?.message || '')) throw err
+    })
+  }
+  const after = bot.entity?.position
+  return Boolean(after && !world.isProtected(bot, after.floored()))
+}
+
+/**
+ * Walk to a position via 3-stage protected-zone-aware transit and learned 3D waypoint routing.
  */
 async function walkToPosition (agent, position, { range = 2, goal = 'near', timeout = 90000, signal, allowDigFallback = true, useWaypoints = true, memory = null } = {}) {
   const bot = agent.bot
@@ -136,21 +192,39 @@ async function walkToPosition (agent, position, { range = 2, goal = 'near', time
   const deadline = Date.now() + timeout
   const timeLeft = () => Math.max(5000, deadline - Date.now())
   const destVec = new Vec3(Math.floor(position.x), Math.floor(position.y ?? here?.y ?? 64), Math.floor(position.z))
-  const inProtectedBase = Boolean(
+  const inProtectedAtStart = Boolean(
     (here && world.isProtected(bot, here.floored())) ||
     world.isProtected(bot, destVec)
   )
-  const effectiveDigFallback = allowDigFallback && !inProtectedBase
+  const effectiveDigFallback = allowDigFallback && !inProtectedAtStart
 
-  const maybeRecordWalkedSpan = (fromP, toP) => {
-    if (!mem || typeof mem.recordWaypoint !== 'function' || !fromP || !toP || bot.vehicle) return
-    const movedXZ = Math.hypot(toP.x - fromP.x, toP.z - fromP.z)
-    const movedY = Math.abs(toP.y - fromP.y)
+  let corridorLastPos = startOrigin
+  let corridorLastId = null
+  const recordCorridorCrumb = (toP) => {
+    if (!useWaypoints || !mem || typeof mem.recordWaypoint !== 'function' || !toP || bot.vehicle) return
+    if (!corridorLastPos) {
+      corridorLastPos = toP.clone ? toP.clone() : new Vec3(toP.x, toP.y, toP.z)
+      return
+    }
+    const movedXZ = Math.hypot(toP.x - corridorLastPos.x, toP.z - corridorLastPos.z)
+    const movedY = Math.abs(toP.y - corridorLastPos.y)
     const moved3D = Math.hypot(movedXZ, movedY)
-    if (moved3D <= 54 && (movedXZ >= 18 || movedY >= 8)) {
+    if (moved3D > 56) {
+      corridorLastPos = toP.clone ? toP.clone() : new Vec3(toP.x, toP.y, toP.z)
+      corridorLastId = null
+      return
+    }
+    if (movedXZ >= 18 || movedY >= 8) {
       const kind = movedY >= 6 ? 'stair' : 'crumb'
-      const startWp = mem.recordWaypoint({ x: fromP.x, y: fromP.y, z: fromP.z, dimension: dim, kind, saveNow: false })
-      mem.recordWaypoint({ x: toP.x, y: toP.y, z: toP.z, dimension: dim, kind, connectFromId: startWp?.id })
+      if (!corridorLastId) {
+        const startWp = mem.recordWaypoint({ x: corridorLastPos.x, y: corridorLastPos.y, z: corridorLastPos.z, dimension: dim, kind, saveNow: false })
+        corridorLastId = startWp?.id || null
+      }
+      const wp = mem.recordWaypoint({ x: toP.x, y: toP.y, z: toP.z, dimension: dim, kind, connectFromId: corridorLastId })
+      if (wp) {
+        corridorLastPos = toP.clone ? toP.clone() : new Vec3(toP.x, toP.y, toP.z)
+        corridorLastId = wp.id
+      }
     }
   }
 
@@ -206,30 +280,90 @@ async function walkToPosition (agent, position, { range = 2, goal = 'near', time
   }
 
   const curHere = bot.entity?.position || here
-  const legStart = curHere?.clone ? curHere.clone() : (curHere ? new Vec3(curHere.x, curHere.y, curHere.z) : null)
   const distXZ = curHere ? Math.hypot(position.x - curHere.x, position.z - curHere.z) : 0
   const distY = curHere ? Math.abs(destVec.y - curHere.y) : 0
   const remTimeout = routedViaWaypoints ? timeLeft() : timeout
   if (distXZ > 48) {
-    if (effectiveDigFallback) {
-      if (dig.nearStructure(bot) || world.isProtected(bot, curHere?.floored?.())) {
-        await dig.exitStructure(bot, { signal, toward: new Vec3(position.x, position.y ?? curHere.y, position.z) }).catch((err) => {
+    // Stage A: Protected Departure (exit base doors cleanly without disabling terrain agility for the whole 300m trip)
+    if (curHere && world.isProtected(bot, curHere.floored())) {
+      await exitProtectedZoneIfNeeded(agent, destVec, { signal, timeout: Math.min(25000, remTimeout) })
+      recordCorridorCrumb(bot.entity?.position)
+    }
+    const afterDep = bot.entity?.position || curHere
+    const stillInProtected = Boolean(afterDep && world.isProtected(bot, afterDep.floored()))
+    const destZone = typeof world.containingProtectedZone === 'function'
+      ? world.containingProtectedZone(bot, destVec)
+      : (world.isProtected(bot, destVec) ? { name: 'dest', min: { x: destVec.x - 16, z: destVec.z - 16 }, max: { x: destVec.x + 16, z: destVec.z + 16 } } : null)
+
+    if (allowDigFallback && !stillInProtected) {
+      if (destZone) {
+        // Stage B: Overland Transit up to protected destination perimeter, then Stage C: Protected Arrival (canDig: false)
+        const approach = pickZonePerimeterPoint(destZone, afterDep, destVec, 4)
+        const appDist = afterDep ? Math.hypot(approach.x - afterDep.x, approach.z - afterDep.z) : 0
+        if (appDist > 16) {
+          await runAgentSkill(
+            agent,
+            'navigate',
+            {
+              position: { x: approach.x, y: destVec.y, z: approach.z },
+              range: 4,
+              goal: 'xz',
+              timeout: Math.max(15000, Math.floor(timeLeft() * 0.75)),
+              ...(useWaypoints ? { onLeg: recordCorridorCrumb } : {})
+            },
+            { signal, timeout: timeLeft() }
+          ).catch((err) => {
+            if (signal?.aborted || err?.code === 'ABORTED' || /preempted|aborted/i.test(err?.message || '')) throw err
+          })
+          recordCorridorCrumb(bot.entity?.position)
+        }
+        const walkMovesArrival = createWalkMovements(bot)
+        const r = await navigate.goto(bot, navigate.goalFor({ position, range, goal }, bot), {
+          signal,
+          movements: walkMovesArrival,
+          timeout: timeLeft(),
+          attempts: 2,
+          legs: false,
+          escape: false
+        })
+        const p = bot.entity.position
+        recordCorridorCrumb(p)
+        return { reached: true, position: { x: p.x, y: p.y, z: p.z }, ms: r.ms }
+      }
+
+      if (dig.nearStructure(bot) || (afterDep && world.isProtected(bot, afterDep.floored()))) {
+        await dig.exitStructure(bot, { signal, toward: new Vec3(position.x, position.y ?? afterDep.y, position.z) }).catch((err) => {
           if (signal?.aborted || err?.code === 'ABORTED') throw err
         })
       }
-      return runAgentSkill(agent, 'navigate', { position, range, goal, timeout: remTimeout }, { signal, timeout: remTimeout })
+      const navRes = await runAgentSkill(
+        agent,
+        'navigate',
+        {
+          position,
+          range,
+          goal,
+          timeout: timeLeft(),
+          ...(useWaypoints ? { onLeg: recordCorridorCrumb } : {})
+        },
+        { signal, timeout: timeLeft() }
+      )
+      recordCorridorCrumb(bot.entity?.position)
+      return navRes
     }
+
     const walkMovesLong = createWalkMovements(bot)
     const r = await navigate.goto(bot, navigate.goalFor({ position, range, goal }, bot), {
       signal,
       movements: walkMovesLong,
-      timeout: remTimeout,
+      timeout: timeLeft(),
       attempts: 2,
       legs: true,
-      escape: false
+      escape: false,
+      ...(useWaypoints ? { onLeg: recordCorridorCrumb } : {})
     })
     const p = bot.entity.position
-    if (useWaypoints) maybeRecordWalkedSpan(legStart || startOrigin, p)
+    recordCorridorCrumb(p)
     return { reached: true, position: { x: p.x, y: p.y, z: p.z }, ms: r.ms }
   }
 
@@ -246,7 +380,7 @@ async function walkToPosition (agent, position, { range = 2, goal = 'near', time
       escape: false
     })
     const p = bot.entity.position
-    if (useWaypoints) maybeRecordWalkedSpan(legStart || startOrigin, p)
+    recordCorridorCrumb(p)
     return { reached: true, position: { x: p.x, y: p.y, z: p.z }, ms: r.ms }
   } catch (err) {
     if (signal?.aborted || err?.code === 'ABORTED' || /preempted|aborted/i.test(err?.message || '')) throw err
@@ -798,7 +932,7 @@ async function goToPlayer (agent, { username, range = 2, signal }) {
   const bot = agent.bot
   let player = findPlayer(bot, username)
   if (!player?.entity) {
-    const loc = bot._playerLocator?.getLocation?.(username)
+    let loc = bot._playerLocator?.getLocation?.(username)
     if (!loc) {
       return { ok: false, needsCoordinates: true, error: `Player "${username}" is not currently visible or tracked. Please share your coordinates (X, Y, Z) so I can head there.` }
     }
@@ -811,6 +945,19 @@ async function goToPlayer (agent, { username, range = 2, signal }) {
     const navTimeout = Math.min(480000, Math.max(120000, Math.round(dist * 550)))
     await walkToPosition(agent, { x: loc.x, y: loc.y, z: loc.z }, { range: Math.max(range, 3), goal: 'near', timeout: navTimeout, signal })
     player = findPlayer(bot, username)
+    if (!player?.entity) {
+      // If the player kept moving while Navy walked a long distance, refresh once from locator
+      const updatedLoc = bot._playerLocator?.getLocation?.(username)
+      if (updatedLoc && (!updatedLoc.dimension || updatedLoc.dimension === (bot.game?.dimension || 'overworld'))) {
+        const shifted = Math.hypot(updatedLoc.x - loc.x, updatedLoc.z - loc.z)
+        if (shifted > 16) {
+          const d2 = bot.entity?.position ? Math.hypot(updatedLoc.x - bot.entity.position.x, updatedLoc.z - bot.entity.position.z) : shifted
+          await walkToPosition(agent, { x: updatedLoc.x, y: updatedLoc.y, z: updatedLoc.z }, { range: Math.max(range, 3), goal: 'near', timeout: Math.min(240000, Math.max(60000, Math.round(d2 * 550))), signal })
+          loc = updatedLoc
+          player = findPlayer(bot, username)
+        }
+      }
+    }
     if (!player?.entity) {
       const p = bot.entity.position
       return { reached: true, via: loc.source, note: `Reached ${loc.source} coordinates for ${username}.`, position: { x: p.x, y: p.y, z: p.z } }
@@ -1000,6 +1147,7 @@ async function boatAction (agent, { action = 'board', username, x, y, z, signal 
 module.exports = {
   findThreatNearEscort,
   claimNearbyBed,
+  exitProtectedZoneIfNeeded,
   walkToPosition,
   walkUpToSurfaceViaWaypoints,
   followPlayer,

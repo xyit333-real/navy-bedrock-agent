@@ -19,7 +19,11 @@ const {
   maybeAutoPlaceTorch,
   tidyInventory,
   ensureTaskSupplies,
-  stripMine
+  stripMine,
+  scanArea,
+  whatCanICraft,
+  depositItemToChest,
+  dropItems
 } = require('./skills')
 const { hasCarriedBed } = require('./skills/common')
 const { COPPER_CHESTS, discoverStorageContainers, fileDumpChest, findInStorage } = require('./storage')
@@ -38,6 +42,7 @@ const {
   cleanCommandText,
   checkSocialAck,
   checkStatusQuery,
+  checkPendingOfferResponse,
   isReadOnlyQuery,
   formatCommandError,
   summarizeFallbackResult,
@@ -70,6 +75,7 @@ class RealmBrain {
     this.resumableTask = null
     this.standingEscort = null
     this.preferredFollowTarget = null
+    this.pendingOffer = null
     this._holdPosition = false
     this._startedAt = 0
     this._wasInVehicle = false
@@ -489,6 +495,7 @@ class RealmBrain {
       this._needsManualRecover = !inAgentRun
       this._needsPostDeathRestock = true
       this.setActiveOrder(null)
+      this.pendingOffer = null
       this.resumableTask = null
       this.abortCurrentTask('died')
 
@@ -902,17 +909,118 @@ class RealmBrain {
     return this.activeOrder
   }
 
+  getActivePendingOffer (username = null, now = Date.now()) {
+    const offer = this.pendingOffer
+    if (!offer) return null
+    if (offer.expiresAt && now >= offer.expiresAt) {
+      this.pendingOffer = null
+      return null
+    }
+    if (username && offer.requestedBy && offer.requestedBy.toLowerCase() !== String(username).trim().toLowerCase()) {
+      return null
+    }
+    return offer
+  }
+
+  startDeliveryWorkOrder (offer) {
+    if (!offer || !offer.item) return null
+    const mode = offer.strategy === 'strip_mine'
+      ? 'strip_mine'
+      : (offer.strategy === 'mine_blocks' ? 'mine_blocks' : 'gather_blocks')
+    const order = {
+      item: String(offer.item),
+      ore: offer.ore || null,
+      mode,
+      targetCount: Math.max(1, Math.min(1024, Math.round(Number(offer.missingCount) || 1))),
+      targetY: null,
+      depositThreshold: 32,
+      depositSurplus: false,
+      depositChest: null,
+      deliveryTarget: offer.target ? {
+        type: offer.target.type === 'chest' ? 'chest' : 'player',
+        toPlayer: offer.target.toPlayer || offer.requestedBy || null,
+        chestPos: offer.target.chestPos ? { ...offer.target.chestPos } : null,
+        landmark: offer.target.landmark || null
+      } : {
+        type: 'player',
+        toPlayer: offer.requestedBy || null,
+        chestPos: null,
+        landmark: null
+      },
+      owner: offer.requestedBy || null,
+      totalDeposited: 0,
+      startedAt: Date.now()
+    }
+    this._holdPosition = false
+    this._idlePausedUntil = 0
+    this._lastCommandAt = 0
+    const saved = this.setActiveOrder(order)
+    if (this._running && this.config.autonomousPlay && !this._taskAbort) {
+      this.scheduleIdle(200)
+    }
+    return saved
+  }
+
   async answerReadOnlyQuery (username, command) {
     const bot = this.agent?.bot
     const lower = String(command || '').toLowerCase()
-    const storageMatch = lower.match(/\bwhere\s+(?:is|are)(?:\s+(?:my|the|all|our))?\s+([a-z0-9_ ]+)\??$/)
+    const storageMatch = lower.match(/\bwhere\s+(?:is|are)(?:\s+(?:my|the|all|our))?\s+([a-z0-9_ ]+?)\??$/)
     if (storageMatch && this.memory) {
       const itemQuery = storageMatch[1].trim().replace(/\s+/g, '_')
-      const found = findInStorage(this.memory, { item: itemQuery })
-      if (found?.ok && found.matches?.length) {
-        const top = found.matches[0]
+      const found = findInStorage(this.memory, { item: itemQuery, origin: bot?.entity?.position || null })
+      if (found?.ok && found.locations?.length) {
+        const top = found.locations[0]
         this.saySafe(`${found.totalCount} ${itemQuery.replace(/_/g, ' ')} indexed in ${top.label || top.category || 'storage'} at (${top.at.x}, ${top.at.y}, ${top.at.z}).`)
         return
+      }
+      if (!this.llm?.configured) {
+        this.saySafe(`No ${itemQuery.replace(/_/g, ' ')} found in indexed storage.`)
+        return
+      }
+    }
+    if (/\b(?:what|list|show)\b.*\b(?:landmarks?|places?|locations?)\b/.test(lower) && this.memory?.listLandmarks) {
+      const dim = bot?.game?.dimension || 'overworld'
+      const lms = this.memory.listLandmarks({ dimension: dim, includeBuiltins: true })
+      const text = lms.slice(0, 6).map(l => `${l.name} (${l.x},${l.y},${l.z})`).join(', ')
+      this.saySafe(text ? `Landmarks: ${text}`.slice(0, 120) : 'No landmarks saved yet.')
+      return
+    }
+    const craftQuery = lower.match(/\bcan\s+(?:we|you)\s+(?:craft|make)\s+(?:(\d+)\s+)?([a-z0-9_ ]+?)\??$/)
+    if (craftQuery || /\bwhat\s+can\s+(?:we|you)\s+(?:craft|make)\b/.test(lower)) {
+      if (craftQuery) {
+        const cnt = craftQuery[1] ? Number(craftQuery[1]) : 1
+        const item = craftQuery[2].trim().replace(/\s+/g, '_')
+        const res = whatCanICraft(this.agent, { item, count: cnt, includeStorage: true, memory: this.memory })
+        if (res.ok) {
+          this.saySafe(res.canCraft
+            ? `Affirmative. Craftable ${res.item.replace(/_/g, ' ')}: ${res.craftableTotal} total (carried: ${res.craftableCarried}).`
+            : `Negative. Can only craft ${res.craftableTotal} ${res.item.replace(/_/g, ' ')} right now.`)
+          return
+        }
+      } else if (!this.llm?.configured) {
+        const res = whatCanICraft(this.agent, { includeStorage: true, memory: this.memory })
+        const list = (res.craftableWithStorage || []).slice(0, 5).map(e => `${e.item.replace(/_/g, ' ')} x${e.maxCount}`).join(', ')
+        this.saySafe(list ? `Craftable: ${list}` : 'Nothing craftable from current inventory or storage.')
+        return
+      }
+    }
+    const nearbyBlockMatch = lower.match(/\b(?:is\s+there\s+any|are\s+there\s+any|any)\s+([a-z0-9_ ]+?)\s+(?:around|nearby)\??$/)
+    if (nearbyBlockMatch) {
+      const q = nearbyBlockMatch[1].trim()
+      if (/\bbiome\b/.test(q)) {
+        const biomeName = q.replace(/\bbiome\b/g, '').trim()
+        const bRes = scanArea(this.agent, { kind: 'biome', query: biomeName, radius: 96, memory: this.memory })
+        if (bRes.matched?.length) {
+          const m = bRes.matched[0]
+          this.saySafe(`Found ${m.name.replace(/_/g, ' ')} ${m.distance}m ${m.direction} at (${m.at.x}, ${m.at.y}, ${m.at.z}).`)
+          return
+        }
+      } else {
+        const sRes = scanArea(this.agent, { kind: 'blocks', query: q, radius: 64, memory: this.memory })
+        if (sRes.ok && sRes.count > 0 && sRes.nearest) {
+          this.saySafe(`Detected ${sRes.count} ${q}; nearest ${sRes.nearest.distance}m ${sRes.nearest.direction} at (${sRes.nearest.x}, ${sRes.nearest.y}, ${sRes.nearest.z}).`)
+          return
+        }
       }
     }
     if (/\b(?:how\s+much|how\s+many|inventory|what\s+do\s+you\s+have)\b/.test(lower) && bot?.inventory) {
@@ -937,6 +1045,7 @@ class RealmBrain {
         mode: this.mode,
         activeTask: this.activeTaskLabel,
         activeOrder: this.activeOrder,
+        pendingOffer: this.getActivePendingOffer(),
         standingEscort: this.standingEscort,
         holdPosition: this._holdPosition,
         memory: this.memory.snapshot(),
@@ -976,13 +1085,53 @@ class RealmBrain {
       aliases: this.config.botAliases
     })
 
+    const activeOffer = this.getActivePendingOffer(username)
+    if (activeOffer) {
+      const decision = checkPendingOfferResponse(command, activeOffer)
+      if (decision === 'accept') {
+        this.pendingOffer = null
+        this._lastCommandAt = Date.now()
+        this._idlePausedUntil = 0
+        if (this._idleTimer) {
+          clearTimeout(this._idleTimer)
+          this._idleTimer = null
+        }
+        this.abortCurrentTask(`accepted delivery offer from ${username}`)
+        const seq = ++this._commandSeq
+        this._commandQueue = this._commandQueue.then(async () => {
+          if (!this._running || seq !== this._commandSeq) return
+          if (this._taskPromise) await this._taskPromise.catch(() => {})
+          if (!this._running || seq !== this._commandSeq) return
+          const order = this.startDeliveryWorkOrder(activeOffer)
+          if (order) {
+            const destLabel = order.deliveryTarget?.type === 'chest'
+              ? 'your chest'
+              : (order.deliveryTarget?.toPlayer || username)
+            this.saySafe(`Affirmative, ${username}. Starting order: ${activeOffer.verb} ${order.targetCount} ${order.item.replace(/_/g, ' ')} for ${destLabel}.`)
+          }
+        }).catch(err => this.log(`[offer] start error: ${err.message}`))
+        return
+      }
+      if (decision === 'decline') {
+        this.pendingOffer = null
+        this.saySafe('Understood. Standing by.')
+        return
+      }
+    }
+
     const ack = checkSocialAck(command, { username })
     if (ack) {
       this.saySafe(ack.reply)
       return
     }
 
-    const status = checkStatusQuery(command, { bot: this.agent?.bot, activeTask: this.activeTaskLabel })
+    const status = checkStatusQuery(command, {
+      bot: this.agent?.bot,
+      agent: this.agent,
+      activeTask: this.activeTaskLabel,
+      activeOrder: this.activeOrder,
+      memory: this.memory
+    })
     if (status) {
       this.saySafe(status.reply)
       return
@@ -993,6 +1142,7 @@ class RealmBrain {
       return
     }
 
+    this.pendingOffer = null
     this._lastCommandAt = Date.now()
 
     this._idlePausedUntil = 0
@@ -1131,6 +1281,7 @@ class RealmBrain {
         mode: this.mode,
         activeTask: this.activeTaskLabel,
         activeOrder: this.activeOrder,
+        pendingOffer: this.getActivePendingOffer(),
         standingEscort: this.standingEscort,
         holdPosition: this._holdPosition,
         memory: this.memory.snapshot(),
@@ -1493,8 +1644,37 @@ class RealmBrain {
         const order = this.activeOrder
         const carried = countOrderItem(bot, order.item)
         const depositItemKey = order.item === 'log' ? 'wood' : (order.item === 'any' ? 'mined_valuables' : order.item)
+        const isDeliveryOrder = Boolean(order.deliveryTarget)
         const progress = order.totalDeposited + carried
+        const deliverOrderBatch = async () => {
+          const sendQty = countOrderItem(bot, order.item)
+          if (sendQty <= 0) return 0
+          const dt = order.deliveryTarget
+          if (dt?.type === 'chest' && dt.chestPos) {
+            const dep = await depositItemToChest(this.agent, dt.chestPos, order.item, sendQty, { signal }).catch(() => null)
+            return dep?.moved || 0
+          }
+          const targetPlayer = dt?.toPlayer || order.owner
+          const dropRes = await dropItems(this.agent, { item: order.item, count: sendQty, toPlayer: targetPlayer, signal }).catch(() => null)
+          return dropRes?.ok ? (dropRes.count || sendQty) : 0
+        }
+
         if (progress >= order.targetCount) {
+          if (isDeliveryOrder && carried > 0) {
+            await this.withSuppressedToolBreak(async () => {
+              const moved = await deliverOrderBatch()
+              if (moved > 0) {
+                order.totalDeposited += moved
+                this.setActiveOrder(order)
+              }
+            })
+            this.setActiveOrder(null)
+            const destDesc = order.deliveryTarget?.type === 'chest'
+              ? 'your chest'
+              : (order.deliveryTarget?.toPlayer || order.owner || 'you')
+            this.saySafe(`Delivery order complete: ${order.totalDeposited}/${order.targetCount} ${order.item.replace(/_/g, ' ')} delivered to ${destDesc}.`)
+            return
+          }
           if (order.depositChest && carried > 0) {
             await this.withSuppressedToolBreak(async () => {
               const dep = await containerAction(this.agent, {
@@ -1506,10 +1686,10 @@ class RealmBrain {
                 signal
               }).catch(() => null)
               const addedDep = sumOrderDeposited(dep?.deposited, order.item)
-            if (addedDep > 0) {
-              order.totalDeposited += addedDep
-              this.setActiveOrder(order)
-            }
+              if (addedDep > 0) {
+                order.totalDeposited += addedDep
+                this.setActiveOrder(order)
+              }
               if (order.depositSurplus && order.item !== 'any') {
                 await containerAction(this.agent, {
                   action: 'deposit',
@@ -1534,7 +1714,18 @@ class RealmBrain {
           }
           return
         }
-        if (freeNow <= 3 && order.depositChest) {
+        if (isDeliveryOrder && freeNow <= 3 && carried >= 16) {
+          hadIdleWork = true
+          await this.withSuppressedToolBreak(async () => {
+            const moved = await deliverOrderBatch()
+            if (moved > 0) {
+              order.totalDeposited += moved
+              this.setActiveOrder(order)
+            }
+          })
+          return
+        }
+        if (!isDeliveryOrder && freeNow <= 3 && order.depositChest) {
           hadIdleWork = true
           await this.withSuppressedToolBreak(async () => {
             const dep = await containerAction(this.agent, {
@@ -1601,6 +1792,28 @@ class RealmBrain {
               this.setActiveOrder(order)
             }
             this.recordAction(`order:strip_mine(${order.ore}) -> gained=${res?.gained ?? 0}`)
+          } else if (order.mode === 'mine_blocks') {
+            await ensureTaskSupplies(this.agent, {
+              needTools: ['pickaxe'],
+              minPickaxes: 2,
+              needTorches: 16,
+              needFood: 6,
+              needWood: 8,
+              memory: this.memory,
+              homeChest: this.getHomeChest(),
+              supplyChest: this.soak ? null : this.getMineSupplyChest(),
+              signal
+            }).catch(() => null)
+            const scout = scanArea(this.agent, { kind: 'blocks', query: order.item, radius: 64, memory: this.memory })
+            if (scout.ok && scout.nearest && scout.nearest.distance > 12) {
+              await this.executeTool('go_to_position', { x: scout.nearest.x, y: scout.nearest.y, z: scout.nearest.z, range: 4 }, { signal }).catch(() => null)
+            } else if (!scout.count) {
+              const entrance = this.soak ? null : this.memory?.getMineEntrance?.()
+              if (entrance && bot.entity?.position && Math.hypot(entrance.x - bot.entity.position.x, entrance.z - bot.entity.position.z) > 16) {
+                await this.executeTool('go_to_position', { x: entrance.x, y: entrance.y, z: entrance.z, range: 3 }, { signal }).catch(() => null)
+              }
+            }
+            res = await this.executeTool('mine_blocks', { item: order.item, count: Math.min(32, remaining) }, { signal })
           } else {
             res = await this.executeTool('gather_blocks', { item: order.item, count: Math.min(16, remaining) }, { signal })
           }
@@ -1672,6 +1885,7 @@ class RealmBrain {
             mode: 'idle',
             activeTask: null,
             activeOrder: this.activeOrder,
+            pendingOffer: this.getActivePendingOffer(),
             standingEscort: this.standingEscort,
             holdPosition: this._holdPosition,
             memory: this.memory.snapshot(),
@@ -1823,6 +2037,7 @@ module.exports = {
   cleanCommandText,
   checkSocialAck,
   checkStatusQuery,
+  checkPendingOfferResponse,
   isReadOnlyQuery,
   formatCommandError,
   summarizeFallbackResult,

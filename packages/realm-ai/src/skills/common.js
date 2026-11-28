@@ -241,6 +241,100 @@ function findPlacementRef (bot, pos) {
   return null
 }
 
+const STACK_16_ITEMS = new Set([
+  'ender_pearl', 'egg', 'snowball', 'bucket', 'honey_bottle', 'armor_stand', 'writable_book'
+])
+const STACK_16_RE = /(?:_sign|_hanging_sign|_banner)$/
+const STACK_1_RE = /_(?:pickaxe|axe|shovel|sword|hoe|helmet|chestplate|leggings|boots|bed|boat|raft|minecart|shulker_box)$|^(?:shield|bow|crossbow|trident|elytra|shears|fishing_rod|flint_and_steel|water_bucket|lava_bucket|milk_bucket|powder_snow_bucket|saddle|totem_of_undying|spyglass|brush|mace)$/
+const WORD_NUMBERS = {
+  a: 1, an: 1, one: 1, two: 2, couple: 2, three: 3, few: 3, four: 4, five: 5,
+  six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, dozen: 12,
+  thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20,
+  half: 0.5
+}
+
+function parseWordOrNumber (raw) {
+  if (raw === undefined || raw === null) return null
+  const s = String(raw).trim().toLowerCase()
+    .replace(/^a\s+couple(?:\s+of)?$/, 'couple')
+    .replace(/^a\s+few$/, 'few')
+    .replace(/^a\s+dozen$/, 'dozen')
+  if (/^\d+(?:\.\d+)?$/.test(s)) return Number(s)
+  if (Object.prototype.hasOwnProperty.call(WORD_NUMBERS, s)) return WORD_NUMBERS[s]
+  return null
+}
+
+function getItemStackSize (bot, itemName = '') {
+  const clean = String(itemName || '').toLowerCase().replace(/^minecraft:/, '').replace(/\s+/g, '_').trim()
+  const regSize = Number(bot?.registry?.itemsByName?.[clean]?.stackSize)
+  if (Number.isFinite(regSize) && regSize > 0) return regSize
+  if (STACK_1_RE.test(clean)) return 1
+  if (STACK_16_ITEMS.has(clean) || STACK_16_RE.test(clean)) return 16
+  return 64
+}
+
+/**
+ * Parse natural item quantities including stacks ("4 stacks", "half a stack", "1.5 stacks", "a couple stacks")
+ * and respect per-item stack limits (64, 16, or 1).
+ */
+function parseItemQuantity (text, itemName = '', bot = null) {
+  const lower = String(text || '').toLowerCase()
+  if (!lower.trim()) return null
+  const stackSize = getItemStackSize(bot, itemName)
+  const wordAlternation = 'a\\s+couple(?:\\s+of)?|a\\s+few|a\\s+dozen|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|dozen|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|\\d+(?:\\.\\d+)?'
+
+  const numAndHalf = lower.match(new RegExp(`\\b(${wordAlternation})\\s+and\\s+(?:a\\s+)?half\\s+stacks?\\b`))
+  if (numAndHalf) {
+    const base = parseWordOrNumber(numAndHalf[1])
+    if (base !== null && base > 0) {
+      const stacks = base + 0.5
+      return { count: Math.max(1, Math.round(stacks * stackSize)), stacks, stackSize, unit: 'stacks' }
+    }
+  }
+  if (/\b(?:a\s+)?stacks?\s+and\s+(?:a\s+)?half\b/.test(lower)) {
+    return { count: Math.max(1, Math.round(1.5 * stackSize)), stacks: 1.5, stackSize, unit: 'stacks' }
+  }
+  if (/\bhalf\s+(?:a\s+)?stack\b/.test(lower)) {
+    return { count: Math.max(1, Math.round(0.5 * stackSize)), stacks: 0.5, stackSize, unit: 'stacks' }
+  }
+  const stackMatch = lower.match(new RegExp(`\\b(${wordAlternation})\\s+stacks?\\b`))
+  if (stackMatch) {
+    const stacks = parseWordOrNumber(stackMatch[1])
+    if (stacks !== null && stacks > 0) {
+      return { count: Math.max(1, Math.round(stacks * stackSize)), stacks, stackSize, unit: 'stacks' }
+    }
+  }
+  if (/\b(?:a\s+)?double\s+chest(?:\s+of)?\b/.test(lower)) {
+    const count = Math.min(1728, 54 * stackSize)
+    return { count, stacks: Math.round((count / stackSize) * 10) / 10, stackSize, unit: 'double_chest' }
+  }
+  if (/\b(?:a\s+)?(?:shulker(?:\s+box)?|full\s+chest)(?:\s+of)?\b/.test(lower)) {
+    const count = Math.min(1728, 27 * stackSize)
+    return { count, stacks: Math.round((count / stackSize) * 10) / 10, stackSize, unit: 'chest' }
+  }
+  const intMatch = lower.match(/\b(\d{1,4})\b/)
+  if (intMatch) {
+    const count = Math.max(1, Number(intMatch[1]))
+    return { count, stacks: Math.round((count / stackSize) * 100) / 100, stackSize, unit: 'items' }
+  }
+  return null
+}
+
+function formatStackCount (count, stackSize = 64) {
+  const n = Math.max(0, Math.round(Number(count) || 0))
+  const s = Math.max(1, Math.round(Number(stackSize) || 64))
+  if (s <= 1 || n < s) return String(n)
+  const stacks = Math.round((n / s) * 100) / 100
+  if (Math.abs(stacks - Math.round(stacks)) < 0.01) {
+    const whole = Math.round(stacks)
+    return `${n} (${whole} ${whole === 1 ? 'stack' : 'stacks'})`
+  }
+  if (Math.abs(stacks * 2 - Math.round(stacks * 2)) < 0.01) {
+    return `${n} (${stacks} stacks)`
+  }
+  return `${n}`
+}
+
 module.exports = {
   Vec3,
   goals,
@@ -257,6 +351,9 @@ module.exports = {
   READY_FOOD_ITEMS,
   READY_FOOD_SET,
   TORCH_RE,
+  getItemStackSize,
+  parseItemQuantity,
+  formatStackCount,
   countSupplyItems,
   getMissingSupplies,
   sleep,

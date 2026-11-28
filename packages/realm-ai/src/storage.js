@@ -9,7 +9,7 @@ const {
   itemMatchesChestRule,
   formatCategoryLabel
 } = require('./item_catalog')
-const { sleep, SURPLUS_KEEP_RE, isLogItemName } = require('./skills/common')
+const { sleep, SURPLUS_KEEP_RE, isLogItemName, isProtectedCommunalGear } = require('./skills/common')
 
 const COPPER_CHESTS = [
   'copper_chest', 'exposed_copper_chest', 'weathered_copper_chest', 'oxidized_copper_chest',
@@ -1461,15 +1461,46 @@ function recordOpenedChest (memory, bot, block, contents = [], { capacity, freeS
   return entry
 }
 
+function getContainerCanonicalId (bot, blockOrPos) {
+  if (!blockOrPos) return null
+  const p = blockOrPos.position || blockOrPos
+  if (!Number.isFinite(p?.x) || !Number.isFinite(p?.z)) return null
+  const p1 = toVec3(p)
+  const block = blockOrPos.blockEntity || blockOrPos.entity ? blockOrPos : bot?.blockAt?.(p1)
+  const pair = block ? getPairedChestBlock(bot, block) : null
+  const p2 = pair ? toVec3(pair.position) : null
+  const k1 = posKey(p1)
+  const k2 = p2 ? posKey(p2) : null
+  return (k2 && k2 < k1) ? k2 : k1
+}
+
 /**
  * Instant memory lookup of stored items or categories without walking to every chest.
  * When `origin` is provided, matching chests are sorted nearest-first.
+ * Supports `excludeChestIds` / `excludeNearPos` so delivery jobs never pull from the destination chest.
  */
-function findInStorage (memory, { item, category, dimension = null, origin = null } = {}) {
+function findInStorage (memory, { item, category, dimension = null, origin = null, excludeChestIds = null, excludeNearPos = null } = {}) {
   const st = memory?.getStorage?.() || {}
   const chests = Object.values(st.chests || {})
   if (!chests.length) {
     return { ok: false, error: 'Storage room is not indexed yet. Run scan or sort first.', locations: [] }
+  }
+
+  const excludedSet = excludeChestIds
+    ? (excludeChestIds instanceof Set ? excludeChestIds : new Set([...excludeChestIds].filter(Boolean)))
+    : null
+  const exclRadius = excludeNearPos ? Math.max(0.5, Number(excludeNearPos.radius ?? 2)) : 0
+  const isExcludedChest = (c) => {
+    if (!c) return true
+    if (excludedSet && excludedSet.has(c.id)) return true
+    if (excludeNearPos && Number.isFinite(excludeNearPos.x) && Number.isFinite(excludeNearPos.z) && c.at) {
+      if (!excludeNearPos.dimension || (c.dimension || 'overworld') === excludeNearPos.dimension) {
+        if (Math.hypot(c.at.x - excludeNearPos.x, (c.at.y ?? excludeNearPos.y ?? 0) - (excludeNearPos.y ?? c.at.y ?? 0), c.at.z - excludeNearPos.z) <= exclRadius) {
+          return true
+        }
+      }
+    }
+    return false
   }
 
   const qItem = item ? String(item).toLowerCase().replace(/^minecraft:/, '').replace(/\s+/g, '_').trim() : ''
@@ -1479,6 +1510,7 @@ function findInStorage (memory, { item, category, dimension = null, origin = nul
 
   for (const c of chests) {
     if (isSavedUnreachable(c)) continue
+    if (isExcludedChest(c)) continue
     if (dimension && (c.dimension || 'overworld') !== dimension) continue
     const chestCatMatch = Boolean(qCat) && (
       c.category === qCat ||
@@ -1526,7 +1558,7 @@ function findInStorage (memory, { item, category, dimension = null, origin = nul
 /**
  * Withdraw a requested item (exact or fuzzy match) from remembered storage chests (nearest chest first).
  */
-async function fetchFromStorage (agent, { memory, item, count = 1, radius = 14, maxDistance = null, rescanOnMiss = true, exactOnly = false, signal } = {}) {
+async function fetchFromStorage (agent, { memory, item, count = 1, radius = 14, maxDistance = null, rescanOnMiss = true, exactOnly = false, excludeChestIds = null, excludeNearPos = null, allowDiamondGear = true, signal } = {}) {
   const bot = agent.bot
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
   if (!item) return { ok: false, error: 'Specify which item to fetch from storage.' }
@@ -1543,10 +1575,10 @@ async function fetchFromStorage (agent, { memory, item, count = 1, radius = 14, 
     return { ...res, ok: filtered.length > 0, locations: filtered }
   }
 
-  let lookup = filterLocs(findInStorage(memory, { item, dimension, origin }))
+  let lookup = filterLocs(findInStorage(memory, { item, dimension, origin, excludeChestIds, excludeNearPos }))
   if ((!lookup.ok || !lookup.locations.length) && rescanOnMiss !== false) {
     const scan = await scanStorageRoom(agent, { memory, radius, signal })
-    if (scan.ok) lookup = filterLocs(findInStorage(memory, { item, dimension, origin }))
+    if (scan.ok) lookup = filterLocs(findInStorage(memory, { item, dimension, origin, excludeChestIds, excludeNearPos }))
   }
   if (!lookup.ok || !lookup.locations.length) {
     return { ok: false, error: `Could not find "${item}" in storage.` }
@@ -1576,6 +1608,7 @@ async function fetchFromStorage (agent, { memory, item, count = 1, radius = 14, 
         for (const stack of stacks) {
           if (remaining <= 0 || signal?.aborted || emptyInventorySlots(bot) === 0) break
           if (exactOnly ? stack.name !== qLower : (stack.name !== qLower && !stack.name.includes(qLower))) continue
+          if (!allowDiamondGear && (isProtectedCommunalGear(stack.name) || stack.name === 'diamond' || stack.name === 'netherite_ingot')) continue
           const take = Math.min(stack.count, remaining)
           await win.withdraw(stack.type, stack.metadata ?? null, take, stack.nbt)
           fetched += take
@@ -1913,6 +1946,7 @@ module.exports = {
   SORTABLE_CONTAINERS,
   posKey,
   getPairedChestBlock,
+  getContainerCanonicalId,
   readSignForPositions,
   discoverStorageContainers,
   withContainer,

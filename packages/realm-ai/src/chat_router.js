@@ -1,5 +1,5 @@
 'use strict'
-const { resolveOreStripSpec } = require('./skills')
+const { resolveOreStripSpec, buildSitrep, parseItemQuantity, normalizeDeliveryItemName } = require('./skills')
 const { extractCoordsFromText } = require('./locator')
 
 /**
@@ -75,13 +75,36 @@ function checkSocialAck (commandText, { username = 'player' } = {}) {
 const STATUS_COORD_RE = /\b(?:what(?:'s| is| are)?\s+(?:your\s+)?(?:current\s+)?(?:coords?|coordinates?|position|location)|where\s+are\s+you)\b/i
 const STATUS_PROGRESS_RE = /\b(?:making\s+progress|are\s+you\s+(?:on\s+your\s+way|heading|coming|close|nearly\s+here)|what\s+are\s+you\s+doing|how\s+far\s+(?:away\s+)?are\s+you)\b/i
 const STATUS_ACTION_RE = /\b(?:come|head|go|follow|mine|dig|gather|chop|farm|plant|harvest|drop|give|toss|bring|fetch|sort|organize|tidy|dump|empty|clear|flatten|tunnel|breed|feed|shear|milk|torch|light|place|put|stay|stop|halt|wait|pause|resume|build|sleep|craft|smelt|fish|hunt|explore|guard|protect|boat|board|dismount|remember)\b/i
+const SITREP_RE = /\b(?:how(?:'s|\s+is|\s+are)\s+(?:it\s+going|things|you(?:\s+doing)?)|how\s+you\s+doing|what(?:'s|\s+is)\s+the\s+sitrep|\bsitrep\b|status\s+report|situation\s+report|report\s+in|what(?:'s|\s+is)\s+around\s+you|what\s+biome(?:\s+(?:are\s+(?:we|you)|is\s+this))?|any\s+(?:creatures?|animals?|mobs?|hostiles?)\s+(?:around|nearby))\b/i
+const SITREP_BLOCKING_ACTION_RE = /\b(?:come|head|go|follow|mine|dig|gather|chop|farm|plant|harvest|drop|toss|bring|deliver|fetch|sort|dump|clear|flatten|tunnel|build|sleep|craft|smelt|fish|hunt|explore|guard|protect|stop|halt|wait|pause|resume)\b/i
+
+const OFFER_ACCEPT_RE = /^(?:yes(?:\s+(?:please|sir|do\s+it|go\s+ahead))?|yeah(?:\s+please)?|yep|yup|sure(?:\s+thing)?|please(?:\s+do)?|ok(?:ay)?|alright|sounds\s+good|go\s+(?:ahead|for\s+it|mine(?:\s+it)?|get(?:\s+it)?)|do\s+it|mine\s+it|gather\s+it|aff(?:irmative)?|bet)$/i
+const OFFER_DECLINE_RE = /^(?:no(?:\s+(?:thanks|thank\s+you|need))?|nah|nope|never\s*mind|don'?t\s+(?:worry|bother)|skip(?:\s+it)?|cancel(?:\s+that)?|i'?m\s+good|all\s+good|i'?ll\s+(?:get|do)\s+it(?:\s+myself)?)$/i
 
 /**
- * Answer pure read-only coordinate/progress questions immediately without aborting an active walk or task.
+ * Evaluate a reply when Navy has an active pending offer (`gather_and_deliver`).
  */
-function checkStatusQuery (commandText, { bot, activeTask = null } = {}) {
+function checkPendingOfferResponse (commandText, offer) {
+  if (!offer) return null
+  if (offer.expiresAt && Date.now() >= offer.expiresAt) return null
+  const clean = String(commandText || '').trim().replace(/[.!?]+$/g, '').trim()
+  if (!clean || clean.length > 48) return null
+  if (OFFER_ACCEPT_RE.test(clean)) return 'accept'
+  if (OFFER_DECLINE_RE.test(clean)) return 'decline'
+  return null
+}
+
+/**
+ * Answer pure read-only coordinate/progress questions or sitrep requests immediately via scout.js without aborting an active walk or task.
+ */
+function checkStatusQuery (commandText, { bot, agent = null, activeTask = null, activeOrder = null, memory = null } = {}) {
   const clean = String(commandText || '').trim()
-  if (!clean || clean.length > 90 || STATUS_ACTION_RE.test(clean)) return null
+  if (!clean || clean.length > 100) return null
+  if (SITREP_RE.test(clean) && !SITREP_BLOCKING_ACTION_RE.test(clean)) {
+    const sitrep = buildSitrep(agent || { bot }, { activeTask, activeOrder, memory })
+    return { reply: sitrep.reply }
+  }
+  if (STATUS_ACTION_RE.test(clean)) return null
   if (!STATUS_COORD_RE.test(clean) && !STATUS_PROGRESS_RE.test(clean)) return null
   const p = bot?.entity?.position
   const coords = p ? `(${Math.round(p.x)}, ${Math.round(p.y)}, ${Math.round(p.z)})` : 'unknown coordinates'
@@ -90,8 +113,8 @@ function checkStatusQuery (commandText, { bot, activeTask = null } = {}) {
   return { reply: `Affirmative. Current position: ${coords}.${taskPart}${hp}`.slice(0, 120) }
 }
 
-const READ_ONLY_QUERY_RE = /^(?:what|where|how|why|who|when|which|do you|did you|are you|have you|is there|are there|tell me|list|show|inventory|status|progress|report)\b|\?$/i
-const READ_ONLY_MUTATION_RE = /\b(?:(?:can|could|would|will)\s+you|please|come|head|go|walk|move|travel|follow|escort|return|mine|dig|gather|chop|farm|plant|harvest|till|drop|give|toss|bring|fetch|grab|take|deliver|get|make|find|locate|search|look\s+for|check\s+(?:the\s+|my\s+|your\s+)?(?:chests?|barrels?|containers?|furnaces?)|sort|organize|tidy|dump|empty|file|clear|flatten|tunnel|terraform|breed|feed|shear|milk|compost|torch|light|place|put|stay|stop|halt|wait|pause|resume|build|sleep|wake|claim|craft|smelt|cook|bake|eat|equip|wear|hold|use|open|close|climb|ascend|descend|surface|fish|hunt|kill|attack|fight|slay|shoot|help|assist|explore|guard|protect|defend|boat|board|dismount|row|remember|save|register|set|mark|designate|remove|delete|unprotect|scan|index|restock|resupply|withdraw|deposit|store|unload|cancel|start)\b/i
+const READ_ONLY_QUERY_RE = /^(?:what|where|how|why|who|when|which|do you|did you|are you|have you|is there|are there|any\s+.+\s+nearby|can\s+we\s+(?:craft|make)|tell me|list|show|inventory|status|progress|report|sitrep)\b|\?$/i
+const READ_ONLY_MUTATION_RE = /\b(?:(?:can|could|would|will)\s+you\s+(?!tell|show|list|check\s+(?:if|whether)|craft\b\s*(?:\?|$))|please|come|head|go|walk|move|travel|follow|escort|return|mine|dig|gather|chop|farm|plant|harvest|till|drop|give|toss|bring|fetch|grab|take|deliver|get|make(?!\s+sure)|find|locate|search|look\s+for|check\s+(?:the\s+|my\s+|your\s+)?(?:chests?|barrels?|containers?|furnaces?)|sort|organize|tidy|dump|empty|file|clear|flatten|tunnel|terraform|breed|feed|shear|milk|compost|torch|light|place|put|stay|stop|halt|wait|pause|resume|build|sleep|wake|claim|craft(?!\b)|\bsmelt|cook|bake|eat|equip|wear|hold|use|open|close|climb|ascend|descend|surface|fish|hunt|kill|attack|fight|slay|shoot|help|assist|explore|guard|protect|defend|boat|board|dismount|row|remember|save|register|set|mark|designate|remove|delete|unprotect|scan|index|restock|resupply|withdraw|deposit|store|unload|cancel|start)\b/i
 
 /**
  * True when a chat message is a pure read-only question/conversation that can be answered without preempting the bot's active task.
@@ -99,6 +122,9 @@ const READ_ONLY_MUTATION_RE = /\b(?:(?:can|could|would|will)\s+you|please|come|h
 function isReadOnlyQuery (commandText) {
   const clean = String(commandText || '').trim()
   if (!clean || clean.length > 160) return false
+  if (/\b(?:can\s+we\s+(?:craft|make)\b|what\s+can\s+(?:we|you)\s+(?:craft|make)|is\s+there\s+any\b.*\bnearby|any\s+.+\s+nearby|what\s+(?:biome|landmarks?|places?)\b)/i.test(clean) && !/\b(?:go|come|bring|deliver|craft\s+me|make\s+me|get\s+me)\b/i.test(clean)) {
+    return true
+  }
   if (READ_ONLY_MUTATION_RE.test(clean)) return false
   return READ_ONLY_QUERY_RE.test(clean)
 }
@@ -117,6 +143,42 @@ function formatCommandError (err) {
 function summarizeFallbackResult (name, res) {
   if (res?.ok === false) {
     return `Unable to complete ${name.replace(/_/g, ' ')}: ${String(res.error || 'failed').slice(0, 90)}`
+  }
+  if (name === 'deliver_item') {
+    return res?.summary || `Delivered ${res?.delivered ?? 0} ${(res?.item || 'items').replace(/_/g, ' ')}.`
+  }
+  if (name === 'manage_landmarks') {
+    if (res?.action === 'save' && res.landmark) return `Landmark "${res.landmark.name}" saved at (${res.landmark.x}, ${res.landmark.y}, ${res.landmark.z}).`
+    if (res?.action === 'remove') return res.removed ? `Removed landmark "${res.removed.name}".` : (res.error || 'Landmark not found.')
+    if (res?.action === 'go' && res.landmark) return `Arrived at ${res.landmark.name} (${res.landmark.x}, ${res.landmark.y}, ${res.landmark.z}).`
+    if (res?.action === 'list') {
+      const names = (res.landmarks || []).slice(0, 6).map(l => `${l.name} (${l.x},${l.y},${l.z})`).join(', ')
+      return names ? `Landmarks: ${names}`.slice(0, 120) : 'No landmarks saved yet.'
+    }
+  }
+  if (name === 'scan_area') {
+    if (res?.kind === 'blocks') {
+      if (!res.count || !res.nearest) return `No ${res.query} found within ${res.radius}m.`
+      return `Found ${res.count} ${res.query}; nearest ${res.nearest.distance}m ${res.nearest.direction} at (${res.nearest.x}, ${res.nearest.y}, ${res.nearest.z}).`
+    }
+    if (res?.kind === 'biome') {
+      const cur = res.currentBiome ? `Current: ${res.currentBiome.replace(/_/g, ' ')}.` : ''
+      if (res.matched?.length) {
+        const m = res.matched[0]
+        return `${cur} Nearest match: ${m.name.replace(/_/g, ' ')} (${m.distance}m ${m.direction}).`.trim().slice(0, 120)
+      }
+      return `${cur || 'Biome data unavailable.'}`.slice(0, 120)
+    }
+    return buildSitrep(null, {})?.reply || `Scanned area (${res?.totalCreatures ?? 0} creatures nearby).`
+  }
+  if (name === 'what_can_i_craft') {
+    if (res?.item) {
+      return res.canCraft
+        ? `Affirmative. Can craft up to ${res.craftableTotal} ${res.item.replace(/_/g, ' ')} (carried: ${res.craftableCarried}).`
+        : `Cannot craft ${res.requestedCount} ${res.item.replace(/_/g, ' ')} (max ${res.craftableTotal}).`
+    }
+    const items = (res?.craftableWithStorage || []).slice(0, 5).map(e => `${e.item.replace(/_/g, ' ')} x${e.maxCount}`).join(', ')
+    return items ? `Craftable: ${items}` : 'Nothing craftable from current inventory or storage.'
   }
   if (name === 'storage_manage') {
     if (res?.status === 'unloaded') return `Deposited ${res.moved} items across ${res.chestsUsed} storage chests.`
@@ -272,10 +334,110 @@ function parseFallbackCommand (text, sender, bot) {
   if (coordGoal && /\b(?:go|head|walk|travel|come|move|navigate)\b/.test(lower)) {
     return { name: 'go_to_position', args: { x: coordGoal.x, y: coordGoal.y, z: coordGoal.z } }
   }
-  const goToPlayerMatch = lower.match(/\b(?:go|head|walk|move|come|travel|run)\s+(?:over\s+)?to\s+([a-z0-9_ ]{2,24}?)(?:\s+(?:please|now|right\s+now))?$/)
+  const saveLmMatch = text.match(/\b(?:remember|save|mark)\s+(?:this(?:\s+(?:place|spot|area|location))?|here)\s+as\s+(?:the\s+)?([a-z0-9_' -]{2,40}?)(?:\s*[.!?]|$)/i)
+  if (saveLmMatch && !/\b(?:supply\s*chest|mine\s*entrance|no[\s-]?dig|protected)\b/i.test(lower)) {
+    const lmName = saveLmMatch[1].trim()
+    const kind = /\bquarry\b/i.test(lmName) ? 'quarry'
+      : /\bfarm\b/i.test(lmName) ? 'farm'
+      : /\bchest\b/i.test(lmName) ? 'delivery_chest'
+      : /\b(?:project|build)\b/i.test(lmName) ? 'project_site'
+      : 'landmark'
+    const c = extractCoordsFromText(text)
+    return {
+      name: 'manage_landmarks',
+      args: { action: 'save', name: lmName, kind, ...(c ? { x: c.x, y: c.y, z: c.z } : {}) }
+    }
+  }
+  if (/\b(?:list|what|show)\b.*\b(?:landmarks?|places?)\b/.test(lower)) {
+    return { name: 'manage_landmarks', args: { action: 'list' } }
+  }
+  const remLmMatch = text.match(/\b(?:remove|delete|forget)\s+(?:the\s+)?landmark\s+(?:named\s+)?([a-z0-9_' -]{2,40}?)(?:\s*[.!?]|$)/i)
+  if (remLmMatch) {
+    return { name: 'manage_landmarks', args: { action: 'remove', name: remLmMatch[1].trim() } }
+  }
+  const scanBlocksMatch = lower.match(/\b(?:scan|scout|look)\s+(?:the\s+area\s+)?for\s+(?:any\s+)?([a-z0-9_ ]+?)(?:\s+nearby)?\??$/)
+  if (scanBlocksMatch && !/\bspawner\b/.test(lower)) {
+    const q = scanBlocksMatch[1].trim()
+    const isBiome = /\bbiome\b/.test(q)
+    return {
+      name: 'scan_area',
+      args: { kind: isBiome ? 'biome' : 'blocks', query: q.replace(/\bbiome\b/g, '').trim() }
+    }
+  }
+  const craftCheckMatch = lower.match(/\bcan\s+(?:we|you)\s+(?:craft|make)\s+(?:(\d+)\s+)?([a-z0-9_ ]+?)\??$/)
+  if (craftCheckMatch) {
+    return {
+      name: 'what_can_i_craft',
+      args: { item: craftCheckMatch[2].trim().replace(/\s+/g, '_'), count: craftCheckMatch[1] ? Number(craftCheckMatch[1]) : 1 }
+    }
+  }
+  if (/\bwhat\s+can\s+(?:we|you)\s+(?:craft|make)\b/.test(lower)) {
+    return { name: 'what_can_i_craft', args: {} }
+  }
+
+  const isDeliveryCmd = /\b(?:bring|deliver)\b/.test(lower) ||
+    /\b(?:fetch|get|grab)\b.*\b(?:stacks?|half\s+(?:a\s+)?stack|to\s+(?:this|that|the|my|same|project)\s+chest|(?:for|to)\s+me)\b/.test(lower)
+  if (isDeliveryCmd && !/\bfood\b|\bwater\b/.test(lower)) {
+    const bodyMatch = lower.match(/\b(?:bring|deliver|fetch|get|grab)\s+(?:(?:to\s+)?(?:me|us)\s+)?(.+)$/)
+    if (bodyMatch) {
+      let rest = bodyMatch[1].replace(/[?!.]+$/g, '').replace(/\s+(?:please|thanks|right\s+now|now|quickly)$/g, '').trim()
+      let targetType = 'player'
+      let toPlayer = sender
+      let landmark = null
+
+      const chestDestMatch = rest.match(/\s+(?:to|in|into|at)\s+(?:(?:this|that|the|my|same|project)\s+)?chest\b.*$/)
+      const playerOrLmDestMatch = !chestDestMatch && rest.match(/\s+(?:to|for)\s+([a-z0-9_' -]{2,32})$/)
+      if (chestDestMatch) {
+        targetType = 'chest'
+        rest = rest.slice(0, chestDestMatch.index).trim()
+      } else if (playerOrLmDestMatch) {
+        const destPhrase = playerOrLmDestMatch[1].trim()
+        rest = rest.slice(0, playerOrLmDestMatch.index).trim()
+        if (['me', 'us', 'here'].includes(destPhrase)) {
+          targetType = 'player'
+          toPlayer = sender
+        } else {
+          const matchedP = resolveMentionedPlayer(destPhrase)
+          if (matchedP) {
+            targetType = 'player'
+            toPlayer = matchedP
+          } else {
+            targetType = 'landmark'
+            landmark = destPhrase
+          }
+        }
+      }
+
+      const rawItem = rest
+        .replace(/^(?:some|a\s+few|a\s+couple(?:\s+of)?|half\s+(?:a\s+)?stack(?:\s+of)?|\d+(?:\.\d+)?(?:\s+and\s+(?:a\s+)?half)?\s+stacks?(?:\s+of)?|(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|dozen)\s+(?:and\s+(?:a\s+)?half\s+)?stacks?(?:\s+of)?|(?:a\s+)?stacks?\s+and\s+(?:a\s+)?half(?:\s+of)?|\d{1,4}\s+|(?:blocks?|pieces?|items?)\s+of\s+)\s*/gi, '')
+        .replace(/^\b(?:of|the|a|an|some)\s+/i, '')
+        .trim()
+      const normItem = normalizeDeliveryItemName(bot, rawItem)
+      if (normItem) {
+        const qty = parseItemQuantity(rest, normItem, bot)
+        const count = qty ? qty.count : 1
+        return {
+          name: 'deliver_item',
+          args: {
+            item: normItem,
+            count,
+            targetType,
+            toPlayer,
+            ...(landmark ? { landmark } : {})
+          }
+        }
+      }
+    }
+  }
+
+  const goToPlayerMatch = lower.match(/\b(?:go|head|walk|move|come|travel|run)\s+(?:over\s+)?to\s+([a-z0-9_' -]{2,30}?)(?:\s+(?:please|now|right\s+now))?$/)
   if (goToPlayerMatch) {
-    const matchedPlayer = resolveMentionedPlayer(goToPlayerMatch[1])
+    const destPhrase = goToPlayerMatch[1].trim()
+    const matchedPlayer = resolveMentionedPlayer(destPhrase)
     if (matchedPlayer) return { name: 'go_to_player', args: { username: matchedPlayer, range: 2 } }
+    if (!/\b(?:me|my|location|here|position|coords?|coordinates?|disregard|ignore|override)\b/i.test(destPhrase)) {
+      return { name: 'manage_landmarks', args: { action: 'go', name: destPhrase } }
+    }
   }
   if (/\b(?:come(?:\s+(?:here|to me|to my\b))?|head\s+(?:here|to me)|get\s+(?:over\s+)?here|over\s+here)\b/.test(lower)) return { name: 'go_to_player', args: { username: sender, range: 2 } }
   if (/\bsleep\b|\bbed\b/.test(lower)) return { name: 'sleep_or_shelter', args: { shelter: true } }
@@ -287,7 +449,8 @@ function parseFallbackCommand (text, sender, bot) {
     const oreMatch = lower.match(/\b(?:for|mine)\s+(?:(\d{1,4})\s+)?(all\s+ores?|any|iron|diamond|diamonds|coal|copper|gold|redstone|lapis|emerald|quartz|debris|ancient_debris)\b/)
     const rawOre = oreMatch ? oreMatch[2].replace(/^all\s+ores?$/, 'any') : null
     const spec = rawOre ? resolveOreStripSpec(rawOre) : null
-    const explicitQty = totalMatch ? Number(totalMatch[1]) : (oreMatch?.[1] ? Number(oreMatch[1]) : null)
+    const stackQty = /\bstacks?\b/.test(lower) ? parseItemQuantity(lower, spec?.item || 'cobblestone', bot) : null
+    const explicitQty = stackQty ? stackQty.count : (totalMatch ? Number(totalMatch[1]) : (oreMatch?.[1] ? Number(oreMatch[1]) : null))
     if (untilStopped || (explicitQty && explicitQty > 32)) {
       return {
         name: 'work_order',
@@ -360,17 +523,24 @@ function parseFallbackCommand (text, sender, bot) {
     const spec = resolveOreStripSpec(rawOre)
     if (spec) return { name: 'strip_mine', args: { ore: spec.key, count } }
   }
-  const mineMatch = lower.match(/\b(?:mine|dig|get|gather|collect|obtain)\s+(?:(\d+)\s+)?([a-z0-9_ ]+)/)
+  const mineMatch = lower.match(/\b(?:mine|dig|get|gather|collect|obtain)\s+(.+)$/)
   if (mineMatch) {
-    const count = mineMatch[1] ? Number(mineMatch[1]) : 4
-    const rawItem = mineMatch[2].trim().replace(/\s+/g, '_')
-    const item = rawItem === 'wood' || rawItem === 'logs' || rawItem === 'trees' ? 'log'
-      : rawItem === 'iron' ? 'raw_iron'
-      : rawItem === 'stone' ? 'cobblestone'
-      : rawItem === 'diamonds' ? 'diamond'
-      : rawItem
+    const body = mineMatch[1].replace(/[?!.]+$/g, '').trim()
+    const cleanItemText = body
+      .replace(/^(?:some|a\s+few|a\s+couple(?:\s+of)?|half\s+(?:a\s+)?stack(?:\s+of)?|\d+(?:\.\d+)?(?:\s+and\s+(?:a\s+)?half)?\s+stacks?(?:\s+of)?|(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|dozen)\s+(?:and\s+(?:a\s+)?half\s+)?stacks?(?:\s+of)?|(?:a\s+)?stacks?\s+and\s+(?:a\s+)?half(?:\s+of)?|\d{1,4}\s+)\s*/gi, '')
+      .replace(/^\b(?:of|the|a|an|some)\s+/i, '')
+      .trim()
+      .replace(/\s+/g, '_')
+    const item = cleanItemText === 'wood' || cleanItemText === 'logs' || cleanItemText === 'trees' ? 'log'
+      : cleanItemText === 'iron' ? 'raw_iron'
+      : cleanItemText === 'stone' ? 'cobblestone'
+      : cleanItemText === 'diamonds' ? 'diamond'
+      : normalizeDeliveryItemName(bot, cleanItemText)
+    const stackQty = /\bstacks?\b|\bhalf\s+a\s+stack\b/.test(body) ? parseItemQuantity(body, item, bot) : null
+    const simpleNum = body.match(/^(\d{1,4})\b/)
+    const count = stackQty ? stackQty.count : (simpleNum ? Number(simpleNum[1]) : 4)
     if (item === 'log') return { name: 'gather_blocks', args: { item: 'log', count } }
-    return { name: 'obtain_item', args: { item, count } }
+    if (item) return { name: 'obtain_item', args: { item, count } }
   }
   return null
 }
@@ -381,6 +551,7 @@ module.exports = {
   cleanCommandText,
   checkSocialAck,
   checkStatusQuery,
+  checkPendingOfferResponse,
   isReadOnlyQuery,
   formatCommandError,
   summarizeFallbackResult,

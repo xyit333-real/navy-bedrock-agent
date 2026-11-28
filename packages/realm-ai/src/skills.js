@@ -6,6 +6,8 @@ const containers = require('./skills/containers')
 const farming = require('./skills/farming')
 const supplies = require('./skills/supplies')
 const mining = require('./skills/mining')
+const scout = require('./skills/scout')
+const delivery = require('./skills/delivery')
 const toolDefs = require('./skills/tool_definitions')
 
 module.exports = {
@@ -14,6 +16,10 @@ module.exports = {
   LOG_ITEMS: common.LOG_ITEMS,
   isLogItemName: common.isLogItemName,
   TOOL_TIER_ORDER: common.TOOL_TIER_ORDER,
+  isProtectedCommunalGear: common.isProtectedCommunalGear,
+  getItemStackSize: common.getItemStackSize,
+  parseItemQuantity: common.parseItemQuantity,
+  formatStackCount: common.formatStackCount,
   SCAFFOLD_BLOCKS: common.SCAFFOLD_BLOCKS,
   CONTAINER_BLOCKS: common.CONTAINER_BLOCKS,
   SURPLUS_KEEP_RE: common.SURPLUS_KEEP_RE,
@@ -26,6 +32,7 @@ module.exports = {
   carriedEdibleFoodPoints: common.carriedEdibleFoodPoints,
   findThreatNearEscort: navigation.findThreatNearEscort,
   claimNearbyBed: navigation.claimNearbyBed,
+  exitProtectedZoneIfNeeded: navigation.exitProtectedZoneIfNeeded,
   runAgentSkill: common.runAgentSkill,
   createWalkMovements: common.createWalkMovements,
   walkToPosition: navigation.walkToPosition,
@@ -61,5 +68,15 @@ module.exports = {
   readSpawnerMobType: mining.readSpawnerMobType,
   scanNearbySpawners: mining.scanNearbySpawners,
   findSpawner: mining.findSpawner,
-  isMatureCrop: farming.isMatureCrop
+  isMatureCrop: farming.isMatureCrop,
+  compassDirection: scout.compassDirection,
+  resolveBiomeName: scout.resolveBiomeName,
+  scanArea: scout.scanArea,
+  buildSitrep: scout.buildSitrep,
+  whatCanICraft: scout.whatCanICraft,
+  normalizeDeliveryItemName: delivery.normalizeDeliveryItemName,
+  inferGatherStrategy: delivery.inferGatherStrategy,
+  resolveDeliveryChest: delivery.resolveDeliveryChest,
+  depositItemToChest: delivery.depositItemToChest,
+  deliverItem: delivery.deliverItem
 }

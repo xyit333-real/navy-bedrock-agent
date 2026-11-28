@@ -409,6 +409,66 @@ const TOOL_DEFINITIONS = [
     }
   },
   {
+    name: 'deliver_item',
+    description: 'Fetch requested item/stacks from carried stock or base storage (crafting if ingredients are stored) and deliver to a chest ("this chest"), player, or named landmark. Offers to mine/gather if storage is short.',
+    parameters: {
+      type: 'object',
+      properties: {
+        item: { type: 'string', description: 'Item or block ID (e.g. granite, oak_planks, torch)' },
+        count: { type: 'integer', description: 'Total item count (e.g. 256 for 4 stacks)' },
+        stacks: { type: 'number', description: 'Optional stack count (e.g. 4 for 4 stacks = 256 for normal items)' },
+        targetType: { type: 'string', description: '"chest", "player", or "landmark"' },
+        toPlayer: { type: 'string', description: 'Target or requesting player gamertag' },
+        landmark: { type: 'string', description: 'Optional destination landmark name' },
+        x: { type: 'number', description: 'Optional target chest X' },
+        y: { type: 'number', description: 'Optional target chest Y' },
+        z: { type: 'number', description: 'Optional target chest Z' },
+        allowCraft: { type: 'boolean', description: 'Craft from stored ingredients if short (default true)' }
+      },
+      required: ['item']
+    }
+  },
+  {
+    name: 'manage_landmarks',
+    description: 'Save, remove, list, or travel to named world landmarks (project sites, quarries, farms, delivery chests, plus storage/home/mine).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', description: '"save", "remove", "list", or "go"' },
+        name: { type: 'string', description: 'Landmark name' },
+        kind: { type: 'string', description: '"landmark", "project_site", "quarry", "farm", or "delivery_chest"' },
+        x: { type: 'number', description: 'Optional landmark X' },
+        y: { type: 'number', description: 'Optional landmark Y' },
+        z: { type: 'number', description: 'Optional landmark Z' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'scan_area',
+    description: 'Read-only loaded-chunk scout: summarize surroundings/creatures/biome or find specific blocks, biomes, or POIs without moving.',
+    parameters: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', description: '"summary", "blocks", "biome", "poi", or "entities"' },
+        query: { type: 'string', description: 'Block, resource, or biome name (for blocks/biome scans)' },
+        radius: { type: 'integer', description: 'Scan radius in blocks (default 64)' }
+      }
+    }
+  },
+  {
+    name: 'what_can_i_craft',
+    description: 'Read-only craftability check across carried inventory and indexed storage.',
+    parameters: {
+      type: 'object',
+      properties: {
+        item: { type: 'string', description: 'Optional item ID to check; omit to list craftable items' },
+        count: { type: 'integer', description: 'Desired quantity (default 1)' },
+        includeStorage: { type: 'boolean', description: 'Include indexed storage items (default true)' }
+      }
+    }
+  },
+  {
     name: 'stop_current_task',
     description: 'Stop the active task and stand ready.',
     parameters: {

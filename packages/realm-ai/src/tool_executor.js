@@ -28,7 +28,12 @@ const {
   tendAnimals,
   resolveOreStripSpec,
   stripMine,
-  findSpawner
+  findSpawner,
+  scanArea,
+  whatCanICraft,
+  deliverItem,
+  normalizeDeliveryItemName,
+  getItemStackSize
 } = require('./skills')
 const {
   discoverStorageContainers,
@@ -152,6 +157,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       brain.mode = 'idle'
       brain.activeTaskLabel = null
       brain.setActiveOrder ? brain.setActiveOrder(null) : (brain.activeOrder = null)
+      brain.pendingOffer = null
       brain.resumableTask = null
       brain.standingEscort = null
       brain._holdPosition = true
@@ -1162,6 +1168,88 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       brain.activeTaskLabel = args.username ? `guarding ${args.username}` : 'guarding area'
       return guardArea(agent, { username: args.username, radius: args.radius ?? 14, signal })
     }
+    case 'deliver_item': {
+      const rawItem = normalizeDeliveryItemName(bot, args.item)
+      if (!rawItem) return { ok: false, error: 'deliver_item requires an item name.' }
+      const stackSize = getItemStackSize(bot, rawItem)
+      const count = (args.stacks !== undefined && args.stacks !== null && Number.isFinite(Number(args.stacks)))
+        ? Math.max(1, Math.round(Number(args.stacks) * stackSize))
+        : Math.max(1, Math.round(Number(args.count) || 1))
+      const res = await deliverItem(agent, {
+        item: rawItem,
+        count,
+        targetType: args.targetType || null,
+        toPlayer: args.toPlayer || sender || null,
+        landmark: args.landmark || null,
+        x: args.x,
+        y: args.y,
+        z: args.z,
+        allowCraft: args.allowCraft !== false,
+        memory: brain.memory,
+        signal
+      })
+      if (res?.offer) {
+        brain.pendingOffer = res.offer
+      } else if (res?.ok && res.shortage === 0) {
+        brain.pendingOffer = null
+      }
+      return res
+    }
+    case 'manage_landmarks': {
+      const act = String(args.action || 'list').trim().toLowerCase()
+      const curDim = bot?.game?.dimension || 'overworld'
+      if (act === 'save' || act === 'add' || act === 'set') {
+        const refPos = (Number.isFinite(args.x) && Number.isFinite(args.z))
+          ? { x: args.x, y: Number.isFinite(args.y) ? args.y : (bot?.entity?.position?.y ?? 64), z: args.z }
+          : (sender && Object.values(bot?.entities || {}).find(e => e?.type === 'player' && e.username?.toLowerCase() === sender.toLowerCase())?.position) ||
+            (sender && Object.values(bot?.players || {}).find(p => p?.username?.toLowerCase() === sender.toLowerCase())?.entity?.position) ||
+            bot?.entity?.position
+        if (!refPos || !args.name) {
+          return { ok: false, error: 'Specify landmark name and valid coordinates (or stand there).' }
+        }
+        const saved = brain.memory.saveLandmark({
+          name: args.name,
+          x: refPos.x,
+          y: refPos.y ?? 64,
+          z: refPos.z,
+          dimension: curDim,
+          kind: args.kind || 'landmark',
+          owner: sender || null
+        })
+        return { ok: Boolean(saved), action: 'save', landmark: saved }
+      }
+      if (act === 'remove' || act === 'delete') {
+        const res = brain.memory.removeLandmark(args.name)
+        return { ok: res.removed, action: 'remove', ...(res.removed ? { removed: res.landmark } : { error: `No landmark matching "${args.name || ''}" found.` }) }
+      }
+      if (act === 'list') {
+        return { ok: true, action: 'list', landmarks: brain.memory.listLandmarks({ dimension: curDim, includeBuiltins: true }) }
+      }
+      if (act === 'go' || act === 'goto' || act === 'visit') {
+        const lm = brain.memory.getLandmark(args.name, { dimension: curDim })
+        if (!lm) return { ok: false, error: `No saved landmark matching "${args.name || ''}".` }
+        await surfaceIfNeededFor(agent, lm, signal)
+        const dist = bot?.entity?.position ? Math.hypot(lm.x - bot.entity.position.x, lm.z - bot.entity.position.z) : 0
+        const navTimeout = Math.min(480000, Math.max(120000, Math.round(dist * 550)))
+        await walkToPosition(agent, lm, { range: 3, goal: 'near', timeout: navTimeout, signal })
+        return { ok: true, action: 'go', landmark: lm }
+      }
+      return { ok: false, error: `Unknown manage_landmarks action "${args.action}". Use save, remove, list, or go.` }
+    }
+    case 'scan_area':
+      return scanArea(agent, {
+        kind: args.kind || 'summary',
+        query: args.query || '',
+        radius: args.radius ?? 64,
+        memory: brain.memory
+      })
+    case 'what_can_i_craft':
+      return whatCanICraft(agent, {
+        item: args.item || '',
+        count: args.count ?? 1,
+        includeStorage: args.includeStorage !== false,
+        memory: brain.memory
+      })
     default:
       return { ok: false, error: `Unknown tool ${name}` }
   }

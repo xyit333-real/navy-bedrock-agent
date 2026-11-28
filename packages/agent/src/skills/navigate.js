@@ -221,7 +221,7 @@ const isEnd = (goal, bot) => goal.isEnd(bot.entity.position.floored()) || goal.i
  *   one of them)
  * @returns {Promise<{ reached: true, ms: number, attempts: number }>}
  */
-async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movements: moves, stuckMs = 8000, legs = true, safety: waitSafety = true, escape = false, allowUnstick = true } = {}) {
+async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movements: moves, stuckMs = 8000, legs = true, safety: waitSafety = true, escape = false, allowUnstick = true, onLeg = null } = {}) {
   ensurePathfinder(bot)
   const started = Date.now()
   // `safety: false`: called by a safety behaviour itself (it has the controls; waiting for it would deadlock)
@@ -256,7 +256,7 @@ async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movemen
         await survive.surface(bot, { signal, timeout: Math.min(180000, timeout / 2) }).catch((err) => { if (isAbort(err)) throw err; log(bot, `goto: could not surface first: ${err.message}`) })
       }
     }
-    await travel(bot, center, { signal, timeout: timeout * 0.8, movements: moves, escape, allowUnstick })
+    await travel(bot, center, { signal, timeout: timeout * 0.8, movements: moves, escape, allowUnstick, onLeg })
   }
   let failures = 0
   let shortOfGoal = 0
@@ -288,7 +288,7 @@ async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movemen
       if (err.name === 'GotoTimeout') continue // out of time: the loop head reports it
       if (err.name === 'Timeout' && center && distXZ(center, bot.entity.position) > LEG / 2) {
         // pathfinder's A* ran out of think time: get closer in legs, then search again
-        await travel(bot, center, { signal, timeout: Math.max(10000, timeout - (Date.now() - started)) * 0.8, movements: moves, leg: LEG / 2, escape, allowUnstick })
+        await travel(bot, center, { signal, timeout: Math.max(10000, timeout - (Date.now() - started)) * 0.8, movements: moves, leg: LEG / 2, escape, allowUnstick, onLeg })
           .catch((e) => { if (isAbort(e)) throw e })
         continue
       }
@@ -334,10 +334,48 @@ const LEG = 32
 const distXZ = (a, b) => Math.hypot(a.x - b.x, a.z - b.z)
 
 /**
- * Walk towards `target` (x, z) in legs of `leg` blocks (GoalNearXZ: pathfinder picks the height), until within
- * `leg` of it. A leg that fails is retried once 16 blocks to the side (around a lake / a cliff).
+ * If an intermediate overland waypoint falls inside a protected zone that does NOT contain `target`,
+ * nudge it just outside the zone's perimeter (closest along/around the boundary toward `target`).
  */
-async function travel (bot, target, { signal, timeout = 120000, movements: moves, leg = LEG, escape = true, allowUnstick = true } = {}) {
+function detourAroundProtectedZone (bot, wp, target, here) {
+  if (!bot || !wp || typeof world.containingProtectedZone !== 'function') return wp
+  const baseY = Math.floor(here?.y ?? bot.entity?.position?.y ?? 64)
+  const zone = world.containingProtectedZone(bot, new Vec3(Math.floor(wp.x), baseY, Math.floor(wp.z)))
+  if (!zone) return wp
+  if (target) {
+    const destY = Math.floor(target.y ?? baseY)
+    const destZone = world.containingProtectedZone(bot, new Vec3(Math.floor(target.x), destY, Math.floor(target.z)))
+    if (destZone && destZone.name === zone.name) return wp
+  }
+  const pad = 3
+  const clampedX = Math.max(zone.min.x - pad, Math.min(zone.max.x + pad, wp.x))
+  const clampedZ = Math.max(zone.min.z - pad, Math.min(zone.max.z + pad, wp.z))
+  const candidates = [
+    { x: zone.min.x - pad, z: clampedZ },
+    { x: zone.max.x + pad, z: clampedZ },
+    { x: clampedX, z: zone.min.z - pad },
+    { x: clampedX, z: zone.max.z + pad }
+  ]
+  const refFrom = here || wp
+  const refTo = target || wp
+  let best = null
+  let bestScore = Infinity
+  for (const c of candidates) {
+    if (world.containingProtectedZone(bot, new Vec3(Math.floor(c.x), baseY, Math.floor(c.z)))) continue
+    const score = distXZ(refFrom, c) + distXZ(c, refTo)
+    if (score < bestScore) {
+      bestScore = score
+      best = c
+    }
+  }
+  return best || wp
+}
+
+/**
+ * Walk towards `target` (x, z) in legs of `leg` blocks (GoalNearXZ: pathfinder picks the height), until within
+ * `leg` of it. A leg that fails is retried sideways (around a lake / a cliff / a protected compound).
+ */
+async function travel (bot, target, { signal, timeout = 120000, movements: moves, leg = LEG, escape = true, allowUnstick = true, onLeg = null } = {}) {
   const { goals } = pf()
   const started = Date.now()
   let sideways = 0
@@ -347,16 +385,19 @@ async function travel (bot, target, { signal, timeout = 120000, movements: moves
     const here = bot.entity.position
     const d = distXZ(target, here)
     const dir = { x: (target.x - here.x) / d, z: (target.z - here.z) / d }
-    const side = sideways ? (sideways % 2 ? 1 : -1) * 16 : 0
+    const offset = sideways <= 2 ? 16 : 32
+    const side = sideways ? (sideways % 2 ? 1 : -1) * offset : 0
+    const rawWp = { x: here.x + dir.x * leg - dir.z * side, z: here.z + dir.z * leg + dir.x * side }
+    const detoured = detourAroundProtectedZone(bot, rawWp, target, here)
     // the leg's end on dry land (a waypoint in a lake leaves the bot swimming at a shore it may not climb)
-    const wp = dryNear(bot, { x: here.x + dir.x * leg - dir.z * side, z: here.z + dir.z * leg + dir.x * side }) ??
-      { x: here.x + dir.x * leg - dir.z * side, z: here.z + dir.z * leg + dir.x * side }
+    const wp = dryNear(bot, detoured) ?? detoured
     try {
       await goto(bot, new goals.GoalNearXZ(wp.x, wp.z, 4), { signal, timeout: Math.min(60000, timeout - (Date.now() - started)), attempts: 1, movements: moves, legs: false, escape, allowUnstick })
       sideways = 0
+      try { onLeg?.(bot.entity.position, here) } catch {}
     } catch (err) {
       if (isAbort(err)) throw err
-      if (++sideways > 2) return false
+      if (++sideways > 4) return false
       log(bot, `travel: leg to ${fmt(new Vec3(wp.x, here.y, wp.z))} failed (${err.message}); trying aside`)
     }
   }
@@ -747,9 +788,9 @@ function targetSpec (bot, args) {
 const navigate = defineSkill('navigate', async (bot, args) => {
   const goal = goalFor({ ...args, ...targetSpec(bot, args) }, bot)
   // a walk somewhere far (back to the spawn): a pit / a lake shore on the way is escaped from as a last resort
-  const r = await goto(bot, goal, { timeout: args.timeout ?? 120000, signal: args.signal, escape: args.escape ?? true })
+  const r = await goto(bot, goal, { timeout: args.timeout ?? 120000, signal: args.signal, escape: args.escape ?? true, onLeg: args.onLeg ?? null })
   const p = bot.entity.position
   return { reached: true, position: { x: p.x, y: p.y, z: p.z }, ms: r.ms }
 }, { description: 'walk to a position with mineflayer-pathfinder (re-plans, unsticks)' })
 
-module.exports = Object.assign(navigate, { goto, runOnce, travel, throughDoor, isDoorName, isStructureBlock, movements, goalFor, ensurePathfinder, unstick, digSafe, stepTo, stopPathfinder, fmt, dryNear, columnTop, targetSpec, describeBlocksAround, directPushToward })
+module.exports = Object.assign(navigate, { goto, runOnce, travel, detourAroundProtectedZone, throughDoor, isDoorName, isStructureBlock, movements, goalFor, ensurePathfinder, unstick, digSafe, stepTo, stopPathfinder, fmt, dryNear, columnTop, targetSpec, describeBlocksAround, directPushToward })
