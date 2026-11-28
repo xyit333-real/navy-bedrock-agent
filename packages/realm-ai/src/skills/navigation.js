@@ -294,6 +294,12 @@ async function followPlayer (agent, {
   let lastCrumbPos = bot.entity?.position?.clone?.() || null
   let lastCrumbId = null
   let lastCrumbDim = bot.game?.dimension || 'overworld'
+  let activeWpHops = []
+  let activeWpIdx = 0
+  let activeWpTarget = null
+  let activeWpGoalId = null
+  let activeWpPrevId = null
+  let activeWpStallAt = 0
 
   const onPathUpdate = (r) => {
     if (r?.status === 'noPath' || r?.status === 'timeout') lastPathStatus = r.status
@@ -502,10 +508,79 @@ async function followPlayer (agent, {
         lastMovedAt = now
       }
       const dist = pos.distanceTo(targetPos)
+      const targetDy = Math.abs(targetPos.y - pos.y)
       const trackingEntity = entity && targetPos === entity.position
+
+      // Route over learned 3D waypoint graph (e.g. mine staircases) when target is far or on another elevation
+      let currentWpHop = null
+      if (wpMem && typeof wpMem.findWaypointPath === 'function') {
+        const needWaypointRoute = !trackingEntity || dist > 24 || targetDy > 10
+        if (!needWaypointRoute) {
+          activeWpHops = []
+          activeWpIdx = 0
+          activeWpTarget = null
+          activeWpGoalId = null
+          activeWpPrevId = null
+        } else {
+          const targetShifted = !activeWpTarget ||
+            Math.hypot(targetPos.x - activeWpTarget.x, targetPos.y - activeWpTarget.y, targetPos.z - activeWpTarget.z) > 14
+          if (!activeWpHops.length || activeWpIdx >= activeWpHops.length || targetShifted) {
+            const foundHops = wpMem.findWaypointPath(pos, targetPos, { dimension: bot.game?.dimension || 'overworld' })
+            if (foundHops.length) {
+              activeWpHops = foundHops
+              activeWpIdx = 0
+              activeWpTarget = targetPos.clone ? targetPos.clone() : new Vec3(targetPos.x, targetPos.y, targetPos.z)
+              activeWpGoalId = null
+              activeWpStallAt = now
+              const nearStart = wpMem.getWaypoints?.(bot.game?.dimension || 'overworld')?.nodes?.find(n =>
+                Math.hypot(n.x - pos.x, n.y - pos.y, n.z - pos.z) <= 8
+              )
+              activeWpPrevId = nearStart?.id || null
+            } else if (targetShifted) {
+              activeWpHops = []
+              activeWpIdx = 0
+              activeWpTarget = targetPos.clone ? targetPos.clone() : new Vec3(targetPos.x, targetPos.y, targetPos.z)
+              activeWpGoalId = null
+              activeWpPrevId = null
+            }
+          }
+          while (activeWpIdx < activeWpHops.length) {
+            const h = activeWpHops[activeWpIdx]
+            if (Math.hypot(h.x - pos.x, h.y - pos.y, h.z - pos.z) <= 4.5) {
+              if (activeWpPrevId) wpMem.reportWaypointEdgeSuccess?.(activeWpPrevId, h.id)
+              activeWpPrevId = h.id
+              activeWpIdx++
+              activeWpGoalId = null
+              activeWpStallAt = now
+            } else {
+              break
+            }
+          }
+          if (activeWpIdx < activeWpHops.length) {
+            currentWpHop = activeWpHops[activeWpIdx]
+          }
+        }
+      }
+
       if (dist <= range + 1.5) {
         lastMovedAt = now
         lastPathStatus = null
+      } else if (currentWpHop) {
+        if (lastPathStatus === 'noPath' || lastPathStatus === 'timeout' || now - lastMovedAt > 8000) {
+          lastPathStatus = null
+          lastMovedAt = now
+          if (dig.nearStructure(bot)) {
+            await navigate.throughDoor(bot, pos.floored(), signal, new Vec3(currentWpHop.x, currentWpHop.y, currentWpHop.z)).catch(() => {})
+          }
+          if (now - activeWpStallAt > 16000) {
+            if (activeWpPrevId) wpMem.reportWaypointEdgeFailure?.(activeWpPrevId, currentWpHop.id)
+            activeWpHops = []
+            activeWpIdx = 0
+            activeWpGoalId = null
+            currentWpHop = null
+          }
+          goalActive = false
+        }
       } else if (lastPathStatus === 'noPath' || lastPathStatus === 'timeout' || now - lastMovedAt > 4500) {
         lastPathStatus = null
         lastMovedAt = now
@@ -521,24 +596,34 @@ async function followPlayer (agent, {
         goalActive = false
       }
 
-      const wantTerrain = Date.now() < terrainUntil && !dig.nearStructure(bot)
-      const wantMode = !trackingEntity || dist > 24 ? 'leg' : 'follow'
+      const wantTerrain = !currentWpHop && Date.now() < terrainUntil && !dig.nearStructure(bot)
+      const wantMode = currentWpHop ? 'waypoint' : (!trackingEntity || dist > 24 ? 'leg' : 'follow')
       if (
         !goalActive ||
         (trackingEntity ? entity : null) !== activeEntity ||
         wantTerrain !== usingTerrain ||
         wantMode !== activeMode ||
+        (wantMode === 'waypoint' && currentWpHop.id !== activeWpGoalId) ||
         (wantMode === 'leg' && now - lastLegAt > 4000)
       ) {
         bot.pathfinder.setMovements(wantTerrain ? terrainMoves : walkMoves)
-        if (wantMode === 'leg') {
+        if (wantMode === 'waypoint') {
+          bot.pathfinder.setGoal(new goals.GoalNear(currentWpHop.x, currentWpHop.y, currentWpHop.z, 3), false)
+          activeWpGoalId = currentWpHop.id
+        } else if (wantMode === 'leg') {
           const dx = targetPos.x - pos.x
+          const dy = targetPos.y - pos.y
           const dz = targetPos.z - pos.z
           const xz = Math.hypot(dx, dz) || 1
           const step = Math.min(20, xz)
           const wx = pos.x + (dx / xz) * step
           const wz = pos.z + (dz / xz) * step
-          bot.pathfinder.setGoal(new goals.GoalNearXZ(wx, wz, 3), false)
+          if (Math.abs(dy) > 6) {
+            const wy = Math.round(pos.y + Math.sign(dy) * Math.min(12, Math.abs(dy)))
+            bot.pathfinder.setGoal(new goals.GoalNear(wx, wy, wz, 3), false)
+          } else {
+            bot.pathfinder.setGoal(new goals.GoalNearXZ(wx, wz, 3), false)
+          }
           lastLegAt = now
         } else {
           bot.pathfinder.setGoal(new goals.GoalFollow(entity, range), true)

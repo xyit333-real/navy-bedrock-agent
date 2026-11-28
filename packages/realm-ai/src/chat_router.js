@@ -229,11 +229,40 @@ function parseFallbackCommand (text, sender, bot) {
       }
     }
   }
-  if (/\bfollow\b/.test(lower)) return { name: 'follow_player', args: { username: sender, range: 3 } }
+  const resolveMentionedPlayer = (phrase) => {
+    const clean = String(phrase || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+    if (!clean || clean === 'me' || clean === 'here' || clean === 'us') return sender
+    const candidates = new Set()
+    for (const k of Object.keys(bot?.players || {})) candidates.add(k)
+    for (const p of Object.values(bot?.players || {})) if (p?.username) candidates.add(p.username)
+    for (const e of Object.values(bot?.entities || {})) if (e?.type === 'player' && e.username) candidates.add(e.username)
+    const botSelf = String(bot?.username || '').toLowerCase()
+    const list = [...candidates].filter(u => u && u.toLowerCase() !== botSelf)
+    const exact = list.find(u => u.toLowerCase().replace(/[^a-z0-9]/g, '') === clean)
+    if (exact) return exact
+    if (clean.length >= 3) {
+      const partial = list.find(u => {
+        const nu = u.toLowerCase().replace(/[^a-z0-9]/g, '')
+        return nu.includes(clean) || clean.includes(nu)
+      })
+      if (partial) return partial
+    }
+    return null
+  }
+  const followMatch = lower.match(/\bfollow(?:\s+(?:after|along\s+with))?\s+([a-z0-9_ ]{2,24}?)(?:\s+(?:please|now|around|good\s+sir|sir))?$/)
+  if (/\bfollow\b/.test(lower)) {
+    const targetUser = (followMatch ? resolveMentionedPlayer(followMatch[1]) : null) || sender
+    return { name: 'follow_player', args: { username: targetUser, range: 3 } }
+  }
   if (/\bguard\b|\bprotect\b|\bdefend\b/.test(lower)) return { name: 'guard', args: { username: sender, radius: 14 } }
   const coordGoal = extractCoordsFromText(text)
   if (coordGoal && /\b(?:go|head|walk|travel|come|move|navigate)\b/.test(lower)) {
     return { name: 'go_to_position', args: { x: coordGoal.x, y: coordGoal.y, z: coordGoal.z } }
+  }
+  const goToPlayerMatch = lower.match(/\b(?:go|head|walk|move|come|travel|run)\s+(?:over\s+)?to\s+([a-z0-9_ ]{2,24}?)(?:\s+(?:please|now|right\s+now))?$/)
+  if (goToPlayerMatch) {
+    const matchedPlayer = resolveMentionedPlayer(goToPlayerMatch[1])
+    if (matchedPlayer) return { name: 'go_to_player', args: { username: matchedPlayer, range: 2 } }
   }
   if (/\b(?:come(?:\s+(?:here|to me|to my\b))?|head\s+(?:here|to me)|get\s+(?:over\s+)?here|over\s+here)\b/.test(lower)) return { name: 'go_to_player', args: { username: sender, range: 2 } }
   if (/\bsleep\b|\bbed\b/.test(lower)) return { name: 'sleep_or_shelter', args: { shelter: true } }

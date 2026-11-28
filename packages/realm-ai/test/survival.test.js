@@ -1266,7 +1266,7 @@ describe('@bedboo/realm-ai survival & recovery', () => {
     const digMod = require('@bedboo/agent/src/dig')
     const combatMod = require('@bedboo/agent/src/skills/combat')
     const agentInv = require('@bedboo/agent/src/inventory')
-    const { walkToPosition, containerAction, stripMine } = require('../src/skills')
+    const { walkToPosition, followPlayer, containerAction, stripMine } = require('../src/skills')
     const { surfaceIfNeededFor } = require('../src/skills/navigation')
     const { canFitItem, computeTransferDelta } = require('../src/skills/containers')
 
@@ -1597,6 +1597,54 @@ describe('@bedboo/realm-ai survival & recovery', () => {
         depositThreshold: 16
       })
       assert.strictEqual(outOfRangeOpens, 0, 'visitSupplyChest must not call openContainer when >6 blocks away')
+
+      // 7. followPlayer uses learned 3D staircase waypoints (GoalNear, walkMoves) instead of digging Y-blind GoalNearXZ at Y=-59,
+      //    and parseFallbackCommand resolves spaced player names ("go to jank boteko" / "follow jank boteko")
+      const fbBot = {
+        username: 'NavyBench6484',
+        players: {
+          vinifishy: { username: 'vinifishy' },
+          jankboteko1153: { username: 'jankboteko1153' }
+        },
+        entities: {}
+      }
+      assert.deepStrictEqual(
+        parseFallbackCommand('go to jank boteko', 'vinifishy', fbBot),
+        { name: 'go_to_player', args: { username: 'jankboteko1153', range: 2 } }
+      )
+      assert.deepStrictEqual(
+        parseFallbackCommand('go follow jank boteko', 'vinifishy', fbBot),
+        { name: 'follow_player', args: { username: 'jankboteko1153', range: 3 } }
+      )
+
+      const fpGoals = []
+      const fpAbort = new AbortController()
+      const fpBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(1524.5, -59, 1760.5) },
+        players: { jankboteko1153: { username: 'jankboteko1153', entity: null } },
+        entities: {},
+        _playerLocator: {
+          getLocation: () => ({ x: 1611, y: 16, z: 1788, dimension: 'overworld', source: 'locator' })
+        },
+        blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+        inventory: { items: () => [], slots: [] },
+        pathfinder: {
+          setMovements: () => {},
+          setGoal: (g) => {
+            if (g) {
+              fpGoals.push({ ctor: g.constructor?.name, x: g.x, y: g.y, z: g.z })
+              fpAbort.abort()
+            }
+          }
+        },
+        clearControlStates: () => {}
+      }
+      await followPlayer({ bot: fpBot, _memory: reloaded }, { username: 'jankboteko1153', protect: false, signal: fpAbort.signal })
+      assert.strictEqual(fpGoals.length, 1)
+      assert.strictEqual(fpGoals[0].ctor, 'GoalNear', 'followPlayer must route via 3D GoalNear waypoint hop instead of Y-blind GoalNearXZ')
+      assert.strictEqual(fpGoals[0].x, 1530)
+      assert.strictEqual(fpGoals[0].y, -59)
     } finally {
       navigateMod.ensurePathfinder = origEnsure
       navigateMod.movements = origMoves
