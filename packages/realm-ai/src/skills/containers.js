@@ -241,14 +241,27 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
   }
   if (!pos) return { ok: false, error: `No chest or container found within ${radius} blocks.` }
 
-  const containerMoves = createFarmMovements(bot)
-  await navigate.goto(bot, new goals.GoalNear(pos.x, pos.y, pos.z, 3), {
-    signal,
-    movements: containerMoves,
-    timeout: 30000,
-    attempts: 2,
-    legs: false
-  })
+  const here = bot.entity?.position
+  const distXZ = here ? Math.hypot(pos.x - here.x, pos.z - here.z) : 0
+  const distY = here ? Math.abs(pos.y - here.y) : 0
+  if (distXZ > 16 || distY > 8) {
+    await walkToPosition(agent, pos, {
+      range: 3,
+      goal: 'near',
+      timeout: Math.max(45000, Math.min(180000, Math.round(Math.hypot(distXZ, distY) * 1000))),
+      signal,
+      allowDigFallback: false
+    })
+  } else {
+    const containerMoves = createFarmMovements(bot)
+    await navigate.goto(bot, new goals.GoalNear(pos.x, pos.y, pos.z, 3), {
+      signal,
+      movements: containerMoves,
+      timeout: 30000,
+      attempts: 2,
+      legs: false
+    })
+  }
 
   const block = bot.blockAt(pos)
   if (!block || !CONTAINER_BLOCKS.includes(block.name)) {

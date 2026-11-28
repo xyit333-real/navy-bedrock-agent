@@ -942,6 +942,9 @@ async function walkOnto (bot, entity, signal) {
     checkAbort(signal)
     const p = entity.position
     if (bot.entity.position.distanceTo(p) < 1.35) { await waitTicks(bot, 3, signal); continue }
+    // Skip unreachable overhead ceiling-ledge drops (e.g. mined ceiling ore vein >=1.75m above feet with walk-only moves)
+    const horizDist = Math.hypot(p.x - bot.entity.position.x, p.z - bot.entity.position.z)
+    if (p.y - bot.entity.position.y > 1.75 && horizDist < 2.6) break
     const goal = new (goals().GoalNear)(p.x, p.y, p.z, 1.4)
     let unreachable = false
     await navigate.goto(bot, goal, {

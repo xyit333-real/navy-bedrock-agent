@@ -266,6 +266,34 @@ class RealmBrain {
   }
 
   findEscortTarget (fallbackUsername = null, now = Date.now()) {
+    const bot = this.agent?.bot
+    const curDim = bot?.game?.dimension || 'overworld'
+    const hasReachableFix = (name) => {
+      if (!name || !bot) return false
+      const lower = name.toLowerCase()
+      const playerObj = Object.values(bot.players || {}).find(p => p?.username?.toLowerCase() === lower)
+      if (playerObj?.entity?.position) return true
+      for (const e of Object.values(bot.entities || {})) {
+        if (e && e !== bot.entity && e.type === 'player' && e.position && e.username?.toLowerCase() === lower) return true
+      }
+      const loc = bot._playerLocator?.getLocation?.(name, { maxAgeMs: 10 * 60 * 1000 })
+      if (loc && (!loc.dimension || loc.dimension === curDim)) return true
+      return false
+    }
+
+    if (this.preferredFollowTarget) {
+      const pref = this.resolveOnlinePlayer(this.preferredFollowTarget, now)
+      if (pref && hasReachableFix(pref)) return pref
+    }
+    if (fallbackUsername) {
+      const fb = this.resolveOnlinePlayer(fallbackUsername, now)
+      if (fb && hasReachableFix(fb)) return fb
+    }
+    const nearest = this.findNearestPlayer()
+    if (nearest?.username) return nearest.username
+    const online = this.listOnlinePlayers(now)
+    const tracked = online.find(u => hasReachableFix(u))
+    if (tracked) return tracked
     if (this.preferredFollowTarget) {
       const pref = this.resolveOnlinePlayer(this.preferredFollowTarget, now)
       if (pref) return pref
@@ -274,9 +302,6 @@ class RealmBrain {
       const fb = this.resolveOnlinePlayer(fallbackUsername, now)
       if (fb) return fb
     }
-    const nearest = this.findNearestPlayer()
-    if (nearest?.username) return nearest.username
-    const online = this.listOnlinePlayers(now)
     return online[0] || null
   }
 

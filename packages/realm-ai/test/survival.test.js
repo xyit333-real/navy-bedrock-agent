@@ -1645,6 +1645,100 @@ describe('@bedboo/realm-ai survival & recovery', () => {
       assert.strictEqual(fpGoals[0].ctor, 'GoalNear', 'followPlayer must route via 3D GoalNear waypoint hop instead of Y-blind GoalNearXZ')
       assert.strictEqual(fpGoals[0].x, 1530)
       assert.strictEqual(fpGoals[0].y, -59)
+
+      // 8. v1.5.3 live-telemetry fixes:
+      //    (a) Safety#touchingLava catches hitbox-edge lava clipping (z=1776.8 beside lava at z=1777)
+      //    (b) containerAction routes multi-level chests through walkToPosition + 3D staircase waypoints
+      //    (c) findEscortTarget prefers visible/reachable player over untracked preferredFollowTarget & followPlayer exits on player_out_of_range
+      //    (d) dig.pickupNear skips overhead ceiling-ledge drops (dy > 1.75, horiz < 2.6) without calling navigate.goto
+      const { Safety } = require('@bedboo/agent/src/safety')
+      let lavaEscaped = 0
+      const edgeBot = Object.assign(new EventEmitter(), {
+        health: 14,
+        food: 20,
+        oxygenLevel: 20,
+        entity: { position: new Vec3(1693.6, 1.0, 1776.8), isInLava: false, eyeHeight: 1.62 },
+        entities: {},
+        inventory: { items: () => [], slots: [] },
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if (f.x === 1693 && f.y === 1 && f.z === 1777) return { name: 'lava', position: f, boundingBox: 'empty' }
+          if (f.y === 0) return { name: 'dripstone_block', position: f, boundingBox: 'block' }
+          return { name: 'air', position: f, boundingBox: 'empty' }
+        },
+        clearControlStates: () => {},
+        pathfinder: { setGoal: () => {} }
+      })
+      const edgeSafety = new Safety(edgeBot)
+      edgeSafety.escapeLava = async () => { lavaEscaped++; return 'escaped' }
+      edgeSafety.start()
+      assert.strictEqual(edgeSafety.touchingLava(), true, 'hitbox corner clipping lava at z=1777 must trigger touchingLava()')
+      edgeSafety.check(true)
+      await new Promise(r => setTimeout(r, 15))
+      assert.strictEqual(lavaEscaped, 1, 'Safety#check must trigger escapeLava on hitbox-edge lava touch')
+      edgeSafety.stop()
+
+      // (b) containerAction multi-level chest routes through 3D waypoints
+      const chestHops = []
+      navigateMod.goto = async (b, goal) => {
+        chestHops.push({ x: Math.round(goal.x), y: Math.round(goal.y), z: Math.round(goal.z) })
+        b.entity.position = new Vec3(goal.x + 0.5, goal.y, goal.z + 0.5)
+        return { reached: true, ms: 1 }
+      }
+      const deepChestBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(1524.5, -59, 1760.5) },
+        blockAt: (p) => (p.floored().equals(new Vec3(1611, 16, 1788)) ? { name: 'chest', position: p.floored() } : { name: 'air', boundingBox: 'empty' }),
+        inventory: { items: () => [], slots: [], emptySlotCount: () => 20 },
+        openContainer: async () => ({ containerItems: () => [], close: async () => {} })
+      }
+      const inspRes = await containerAction({ bot: deepChestBot, _memory: reloaded }, { action: 'inspect', x: 1611, y: 16, z: 1788 })
+      assert.strictEqual(inspRes.ok, true)
+      assert.ok(chestHops.some(h => h.y === -35) && chestHops.some(h => h.y === -10), `containerAction must route distant/multi-level chests via 3D waypoints, got ${JSON.stringify(chestHops)}`)
+
+      // (c) findEscortTarget prefers visible vinifishy over untracked jankboteko1153, and followPlayer exits on player_out_of_range
+      const escortBot = {
+        username: 'NavyBench6484',
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(1675, 74, 1780) },
+        players: {
+          jankboteko1153: { username: 'jankboteko1153', entity: null },
+          vinifishy: { username: 'vinifishy', entity: { position: new Vec3(1678, 75, 1779) } }
+        },
+        entities: {
+          1: { id: 1, type: 'player', username: 'vinifishy', position: new Vec3(1678, 75, 1779) }
+        },
+        _playerLocator: { getLocation: () => null },
+        inventory: { items: () => [], slots: [] },
+        pathfinder: { setMovements: () => {}, setGoal: () => {} },
+        clearControlStates: () => {}
+      }
+      const escortBrain = new RealmBrain({
+        agent: { bot: escortBot },
+        llm: { configured: false },
+        memory: reloaded,
+        config: { autonomousPlay: true, joinGreeting: false, owners: [] },
+        log: () => {}
+      })
+      escortBrain.preferredFollowTarget = 'jankboteko1153'
+      assert.strictEqual(escortBrain.findEscortTarget(), 'vinifishy', 'must prefer visible online player over untracked preferredFollowTarget')
+
+      const oorRes = await followPlayer({ bot: escortBot }, { username: 'jankboteko1153', protect: false, exitOnDisconnectMs: 50 })
+      assert.strictEqual(oorRes.status, 'player_out_of_range', 'autonomous followPlayer must exit after exitOnDisconnectMs when player has no entity/locator fix')
+
+      // (d) dig.pickupNear skips overhead ceiling-ledge drops without calling navigate.goto
+      digMod.pickupNear = origPickup
+      let ceilGotoCalls = 0
+      navigateMod.goto = async () => { ceilGotoCalls++; throw new Error('NoPath') }
+      const ceilBot = {
+        entity: { position: new Vec3(1611.5, 16, 1875.5) },
+        entities: {
+          99: { id: 99, name: 'item_entity', position: new Vec3(1611.5, 18.2, 1875.5), getDroppedItem: () => ({ name: 'raw_copper', count: 2 }) }
+        },
+        inventory: { items: () => [], slots: [] }
+      }
+      await digMod.pickupNear(ceilBot, new Vec3(1611.5, 16, 1875.5), { radius: 4, wait: 100, timeout: 400 })
+      assert.strictEqual(ceilGotoCalls, 0, 'pickupNear must skip unreachable overhead ceiling drops (dy > 1.75) without calling navigate.goto')
     } finally {
       navigateMod.ensurePathfinder = origEnsure
       navigateMod.movements = origMoves

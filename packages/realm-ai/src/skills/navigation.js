@@ -286,6 +286,7 @@ async function followPlayer (agent, {
   let lastLegAt = 0
   let lastKnownPos = null
   let lastSeenOnlineAt = Date.now()
+  let waitingWithoutTargetSince = 0
   let lastFoodAskAt = 0
   let waitingForFoodAck = false
   let foodPickupUntil = 0
@@ -490,8 +491,9 @@ async function followPlayer (agent, {
             }
             activeEntity = null
             activeMode = null
-            if (!player && exitOnDisconnectMs > 0 && now - lastSeenOnlineAt >= exitOnDisconnectMs) {
-              return { ok: true, status: 'player_left', following: username }
+            if (!waitingWithoutTargetSince) waitingWithoutTargetSince = now
+            if (exitOnDisconnectMs > 0 && ((!player && now - lastSeenOnlineAt >= exitOnDisconnectMs) || (now - waitingWithoutTargetSince >= exitOnDisconnectMs))) {
+              return { ok: true, status: player ? 'player_out_of_range' : 'player_left', following: username }
             }
             if (now - lastNotice > 15000) {
               lastNotice = now
@@ -502,6 +504,7 @@ async function followPlayer (agent, {
           }
         }
       }
+      waitingWithoutTargetSince = 0
 
       if (!lastPos || pos.distanceTo(lastPos) > 0.6) {
         lastPos = pos.clone()

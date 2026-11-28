@@ -348,9 +348,8 @@ class Safety extends EventEmitter {
   check (hurt) {
     if (!this.enabled || (this.busy && this.busy.type !== 'eat') || !this.bot.entity || this.bot.health <= 0) return
     const bot = this.bot
-    // lava first
-    const feet = bot.blockAt(bot.entity.position.floored())
-    if (bot.entity.isInLava || world.isLava(feet)) { this.run('lava', () => this.escapeLava()); return }
+    // lava first (center cell OR hitbox edge clipping adjacent lava)
+    if (this.touchingLava()) { this.run('lava', () => this.escapeLava()); return }
     // suffocating: gravel / sand fell into the head cell
     const head = bot.blockAt(bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0).floored())
     if (head && this.headInBlock() && head.diggable && !world.isProtected(bot, head.position) && !(this.headBlockedUntil > Date.now())) {
@@ -670,35 +669,64 @@ class Safety extends EventEmitter {
     return 'fled'
   }
 
-  /** out of lava: towards the nearest standable non-lava cell, jumping */
+  /** whether the bot's center or 0.34-block hitbox corners are touching lava (catches edge-clip burns where floored cell is air) */
+  touchingLava () {
+    const bot = this.bot
+    const pos = bot.entity?.position
+    if (!pos) return false
+    if (bot.entity.isInLava) return true
+    if (typeof bot.blockAt !== 'function') return false
+    if (world.isLava(bot.blockAt(pos.floored()))) return true
+    const r = 0.34
+    for (const dy of [0.1, 0.8]) {
+      for (const dx of [-r, r]) {
+        for (const dz of [-r, r]) {
+          const p = pos.offset(dx, dy, dz).floored()
+          if (world.isLava(bot.blockAt(p))) return true
+        }
+      }
+    }
+    return false
+  }
+
+  /** out of lava: towards the nearest standable non-lava cell (preferring cells not adjacent to lava) */
   async escapeLava () {
     const bot = this.bot
     const here = bot.entity.position.floored()
-    let best = null
+    let bestSafe = null
+    let bestAny = null
     for (const maxR of [4, 8]) {
       for (let dx = -maxR; dx <= maxR; dx++) {
         for (let dz = -maxR; dz <= maxR; dz++) {
           if (maxR > 4 && Math.abs(dx) <= 4 && Math.abs(dz) <= 4) continue
           for (let dy = -1; dy <= 1; dy++) {
             const p = here.offset(dx, dy, dz)
+            if (dx === 0 && dy === 0 && dz === 0 && world.lavaAround(bot, p)) continue
             if (!world.standable(bot, p) || world.isLava(bot.blockAt(p))) continue
             const d = Math.hypot(dx, dz) + Math.abs(dy)
-            if (!best || d < best.d) best = { p, d }
+            if (!world.lavaAround(bot, p)) {
+              if (!bestSafe || d < bestSafe.d) bestSafe = { p, d }
+            } else if (!bestAny || d < bestAny.d) {
+              bestAny = { p, d }
+            }
           }
         }
       }
-      if (best) break
+      if (bestSafe) break
     }
+    const best = bestSafe || bestAny
     for (let i = 0; i < 60 && bot.health > 0; i++) {
-      const feet = bot.blockAt(bot.entity.position.floored())
-      if (!bot.entity.isInLava && !world.isLava(feet)) break
+      const inLava = this.touchingLava()
+      const atBest = best && bot.entity.position.distanceTo(best.p.offset(0.5, 0, 0.5)) < 0.75
+      if (!inLava && (!best || atBest || !world.lavaAround(bot, bot.entity.position.floored()))) break
       if (best) await bot.lookAt(best.p.offset(0.5, 1.6, 0.5), true)
       bot.setControlState('forward', !!best)
-      bot.setControlState('jump', true)
+      bot.setControlState('sprint', !!best && !bot.entity.isInLava)
+      bot.setControlState('jump', Boolean(bot.entity.isInLava || world.isLava(bot.blockAt(bot.entity.position.floored())) || bot.entity.isCollidedHorizontally || (best && best.p.y > bot.entity.position.y + 0.1)))
       await bot.waitForTicks(1).catch(() => {})
     }
     bot.clearControlStates()
-    return bot.entity.isInLava ? 'still in lava' : 'escaped'
+    return this.touchingLava() ? 'still in lava' : 'escaped'
   }
 
   async swimUp () {
