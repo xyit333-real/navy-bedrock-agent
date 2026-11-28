@@ -153,7 +153,12 @@ function isOpenDoorOrGate (block) {
   if (!/(?:^|_)(?:door|fence_gate)$/.test(name)) return false
   const props = block.getProperties?.() || {}
   if (props.upper_block_bit === 1 || props.upper_block_bit === true) return false
-  return props.open_bit === 1 || props.open_bit === true || props.open === true
+  if (props.open_bit !== undefined) return props.open_bit === 1 || props.open_bit === true
+  if (props.open !== undefined) return props.open === 1 || props.open === true
+  for (const [k, v] of Object.entries(props)) {
+    if (/open/i.test(k)) return v === 1 || v === true
+  }
+  return false
 }
 
 /**
@@ -225,6 +230,7 @@ class QuirkMonitor {
   checkDoorsAndGates (bot, now) {
     const pos = bot.entity?.position
     if (!pos || typeof bot.blockAt !== 'function' || typeof bot.activateBlock !== 'function') return
+    if (bot.currentWindow) return
 
     const fx = Math.floor(pos.x)
     const fy = Math.floor(pos.y)
@@ -242,21 +248,36 @@ class QuirkMonitor {
           const block = bot.blockAt(p)
           if (!isOpenDoorOrGate(block)) continue
           const k = `${p.x},${p.y},${p.z}`
-          if (p.distanceTo(pos) <= 2.3 && !this._passedOpenDoors.has(k)) {
-            this._passedOpenDoors.set(k, { pos: p, seenAt: now })
+          const centerDist = Math.hypot(p.x + 0.5 - pos.x, p.y - pos.y, p.z + 0.5 - pos.z)
+          if (centerDist <= 2.6 && !this._passedOpenDoors.has(k)) {
+            this._passedOpenDoors.set(k, {
+              pos: p,
+              seenAt: now,
+              seenFrom: { x: pos.x, y: pos.y, z: pos.z },
+              minDist: centerDist
+            })
           }
         }
       }
     }
 
-    // Close any passed door/gate once safely clear of the doorway (3.0m - 5.5m away)
+    // Close any passed door/gate as soon as Navy clears the doorway (handles walking >=2.0m after crossing and sprinting up to 5.5m)
     for (const [k, entry] of this._passedOpenDoors.entries()) {
       if (now - entry.seenAt > 10000) {
         this._passedOpenDoors.delete(k)
         continue
       }
-      const dist = entry.pos.distanceTo(pos)
-      if (dist >= 3.0 && dist <= 5.5) {
+      const cx = entry.pos.x + 0.5
+      const cz = entry.pos.z + 0.5
+      const dist = Math.hypot(cx - pos.x, entry.pos.y - pos.y, cz - pos.z)
+      if (dist < entry.minDist) entry.minDist = dist
+      const dx0 = entry.seenFrom.x - cx
+      const dz0 = entry.seenFrom.z - cz
+      const dx1 = pos.x - cx
+      const dz1 = pos.z - cz
+      const crossedSide = (dx0 * dx1 + dz0 * dz1) < -0.25
+      const clearedDoor = dist >= 3.0 || (dist >= 2.0 && (entry.minDist <= 1.7 || crossedSide))
+      if (clearedDoor && dist <= 5.5) {
         this._passedOpenDoors.delete(k)
         const block = bot.blockAt(entry.pos)
         if (isOpenDoorOrGate(block)) {

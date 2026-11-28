@@ -1,6 +1,6 @@
 {
   "name": "@bedboo/realm-ai",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "private": true,
   "description": "Autonomous Cloud-LLM Minecraft Bedrock Realm companion built on @bedboo/agent and bedboo",
   "license": "LGPL-3.0-only",

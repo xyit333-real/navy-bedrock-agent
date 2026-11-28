@@ -1351,19 +1351,19 @@ describe('@bedboo/realm-ai survival & recovery', () => {
           goto: () => new Promise(r => { resolveSwitchback = r })
         }
       }
-      // Move sideways/away into 7 fresh cells every 120ms so straight-line distance doesn't drop, yet freshCellCount >= 6
+      // Move sideways/away into fresh cells every 400ms (< 500ms watch tick) so freshCellCount reaches >= 6 before noProgressMs (3200ms)
       let swStep = 0
       const swTicker = setInterval(() => {
         swStep++
         switchBot.entity.position = new Vec3(0.5 - swStep, 10, 0.5 + (swStep % 2))
-        if (swStep === 8 && resolveSwitchback) resolveSwitchback()
-      }, 120)
+        if (swStep === 10 && resolveSwitchback) resolveSwitchback()
+      }, 400)
       try {
-        await navigateMod.runOnce(switchBot, { x: 20, y: 10, z: 0 }, { ms: 4000, stuckMs: 3000, noProgressMs: 650 })
+        await navigateMod.runOnce(switchBot, { x: 20, y: 10, z: 0 }, { ms: 7000, stuckMs: 6000, noProgressMs: 3200 })
       } finally {
         clearInterval(swTicker)
       }
-      assert.ok(swStep >= 8, 'switchback runOnce should stay alive past noProgressMs while traversing fresh cells')
+      assert.ok(swStep >= 10, 'switchback runOnce should stay alive past noProgressMs while traversing fresh cells')
 
       const oscBot = {
         entity: { position: new Vec3(0.5, 10, 0.5) },

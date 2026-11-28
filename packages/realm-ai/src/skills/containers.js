@@ -13,6 +13,7 @@ const {
   TOOL_TIER_ORDER,
   MINED_VALUABLE_ITEMS,
   MINED_STONE_ITEMS,
+  isProtectedCommunalGear,
   toolTierRank,
   sleep,
   findPlayer,
@@ -143,12 +144,13 @@ function computeTransferDelta (bot, beforeCnt, afterCnt, requested, dir = 'withd
   return requested
 }
 
-function buildMiningKitPlan (bot, contents = [], { mode = 'essentials' } = {}) {
+function buildMiningKitPlan (bot, contents = [], { mode = 'essentials', allowDiamondGear = false } = {}) {
   const carriedCounts = inventory.counts(bot)
   const slots = bot.inventory?.slots || []
   const wornArmor = [5, 6, 7, 8].map(idx => slots[idx]).filter(Boolean)
   const offhandItem = slots[45] || null
   const desiredList = []
+  const allowedGear = (it) => Boolean(it?.name) && (allowDiamondGear || !isProtectedCommunalGear(it.name))
   for (const suffix of ['pickaxe', 'sword', 'axe', 'shovel', 'hoe', 'helmet', 'chestplate', 'leggings', 'boots']) {
     let bestCarriedRank = Infinity
     for (const [k, v] of Object.entries(carriedCounts)) {
@@ -165,7 +167,7 @@ function buildMiningKitPlan (bot, contents = [], { mode = 'essentials' } = {}) {
       bestCarriedRank = Math.min(bestCarriedRank, toolTierRank(offhandItem.name))
     }
     const bestInChest = contents
-      .filter(it => it?.name?.endsWith(`_${suffix}`))
+      .filter(it => allowedGear(it) && it.name.endsWith(`_${suffix}`))
       .sort((a, b) => toolTierRank(a.name) - toolTierRank(b.name))[0]
     if (bestInChest && toolTierRank(bestInChest.name) < bestCarriedRank) {
       desiredList.push({ stack: bestInChest, want: 1 })
@@ -176,11 +178,14 @@ function buildMiningKitPlan (bot, contents = [], { mode = 'essentials' } = {}) {
     if (sh) desiredList.push({ stack: sh, want: 1 })
   }
   if (mode === 'mining_kit') {
-    const isWorkPick = (n) => /^(?:copper|iron|diamond|netherite)_pickaxe$/.test(n || '')
+    const isWorkPick = (n) => allowDiamondGear
+      ? /^(?:copper|iron|diamond|netherite)_pickaxe$/.test(n || '')
+      : /^(?:copper|iron)_pickaxe$/.test(n || '')
+    const isCarriedWorkPick = (n) => /^(?:copper|iron|diamond|netherite)_pickaxe$/.test(n || '')
     let workPickCount = Object.entries(carriedCounts)
-      .filter(([k]) => isWorkPick(k))
+      .filter(([k]) => isCarriedWorkPick(k))
       .reduce((s, [, v]) => s + v, 0) +
-      desiredList.filter(d => isWorkPick(d.stack?.name)).reduce((s, d) => s + d.want, 0)
+      desiredList.filter(d => isCarriedWorkPick(d.stack?.name)).reduce((s, d) => s + d.want, 0)
     if (workPickCount < 2) {
       const extraPicks = contents
         .filter(it => it && isWorkPick(it.name))

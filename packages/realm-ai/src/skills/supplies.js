@@ -9,6 +9,7 @@ const {
   READY_FOOD_ITEMS,
   READY_FOOD_SET,
   TORCH_RE,
+  isProtectedCommunalGear,
   toolTierRank,
   isLogItemName,
   countSupplyItems,
@@ -146,7 +147,7 @@ async function ensureTaskSupplies (agent, {
           if (signal?.aborted || toolSatisfied(kind)) continue
           const wantMore = kind === 'pickaxe' ? Math.max(1, (Number(minPickaxes) || 1) - countToolsOfKind(bot, 'pickaxe')) : 1
           const matchingTools = stacks
-            .filter(s => s.name && s.name.endsWith(`_${kind}`))
+            .filter(s => s.name && s.name.endsWith(`_${kind}`) && !isProtectedCommunalGear(s.name))
             .sort((a, b) => toolTierRank(a.name) - toolTierRank(b.name))
           let pulled = 0
           for (const st of matchingTools) {
@@ -226,7 +227,7 @@ async function ensureTaskSupplies (agent, {
       const candidates = []
       for (const loc of nearbyLocs) {
         for (const [name, cnt] of Object.entries(loc.items || {})) {
-          if (cnt > 0 && name.endsWith(`_${kind}`) && !candidates.includes(name)) candidates.push(name)
+          if (cnt > 0 && name.endsWith(`_${kind}`) && !isProtectedCommunalGear(name) && !candidates.includes(name)) candidates.push(name)
         }
       }
       candidates.sort((a, b) => toolTierRank(a) - toolTierRank(b))
@@ -479,8 +480,9 @@ async function pullMaterialsForObtain (agent, {
   }
 
   // 1. Direct lookup: if the exact item is already in an indexed chest, grab it directly!
+  //    Leave communal diamond/netherite gear untouched so Navy crafts his own from mined diamonds.
   const missingDirect = want - inventory.count(bot, req)
-  if (missingDirect > 0 && hasExactInReach(req)) {
+  if (missingDirect > 0 && !isProtectedCommunalGear(req) && hasExactInReach(req)) {
     const res = await fetchFromStorage(agent, {
       memory,
       item: req,
@@ -567,7 +569,7 @@ async function pullMaterialsForObtain (agent, {
         continue
       }
       const lack = needQty - inventory.count(bot, ing)
-      if (lack <= 0 || !hasExactInReach(ing)) continue
+      if (lack <= 0 || ing === 'diamond' || ing === 'netherite_ingot' || !hasExactInReach(ing)) continue
       const res = await fetchFromStorage(agent, {
         memory,
         item: ing,

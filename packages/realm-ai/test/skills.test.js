@@ -2566,4 +2566,172 @@ describe('@bedboo/realm-ai skills & containers', () => {
       fs.rmSync(tmpMemPath, { force: true })
     }
   })
+
+  it('v1.6.1 Good Roommate Protocol: door-closing sprint/custom-prop polish and communal diamond/netherite gear etiquette', async () => {
+    const { Vec3 } = require('vec3')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const { QuirkMonitor } = require('../src/quirks')
+    const { buildMiningKitPlan } = require('../src/skills/containers')
+    const { ensureTaskSupplies, pullMaterialsForObtain } = require('../src/skills')
+    const { recordOpenedChest } = require('../src/storage')
+
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    const tmpMemPath = path.join(os.tmpdir(), `realm-ai-v161-${Date.now()}.json`)
+
+    try {
+      // 1. isOpenDoorOrGate handles custom add-on open properties (e.g. poplar_door)
+      assert.strictEqual(isOpenDoorOrGate({ name: 'poplar_door', getProperties: () => ({ 'poplar:open': true, upper_block_bit: 0 }) }), true)
+      assert.strictEqual(isOpenDoorOrGate({ name: 'poplar_door', getProperties: () => ({ 'poplar:open': false, upper_block_bit: 0 }) }), false)
+      assert.strictEqual(isOpenDoorOrGate({ name: 'poplar_door', getProperties: () => ({ 'poplar:open': true, upper_block_bit: 1 }) }), false)
+
+      // 2. QuirkMonitor#checkDoorsAndGates closes door once crossed even at 2.3m (sprint safety) and skips when chest window is open
+      const doorPos = new Vec3(10, 64, 10)
+      let doorOpen = true
+      let activateCalls = 0
+      const doorBot = {
+        entity: { position: new Vec3(10.5, 64, 8.3) }, // 2.2m south of door center (10.5, 64, 10.5)
+        currentWindow: null,
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if (f.equals(doorPos)) {
+            return {
+              name: 'poplar_door',
+              position: f,
+              getProperties: () => ({ 'poplar:open': doorOpen, upper_block_bit: 0 })
+            }
+          }
+          return { name: 'air', position: f, getProperties: () => ({}) }
+        },
+        activateBlock: async (blk) => {
+          if (blk.position.equals(doorPos)) {
+            activateCalls++
+            doorOpen = !doorOpen
+          }
+        }
+      }
+      const qm = new QuirkMonitor({ brain: { agent: { bot: doorBot } }, log: () => {} })
+
+      // Approaching on same side at 2.2m -> tracks door, does NOT shut it in Navy's face
+      qm.checkDoorsAndGates(doorBot, 1000)
+      assert.strictEqual(activateCalls, 0, 'must not close door while still approaching at 2.2m')
+
+      // Stepping into doorway (minDist <= 1.7), then crossing to 2.3m on north side while currentWindow open -> skipped
+      doorBot.entity.position = new Vec3(10.5, 64, 10.5)
+      qm.checkDoorsAndGates(doorBot, 1700)
+      doorBot.entity.position = new Vec3(10.5, 64, 12.8)
+      doorBot.currentWindow = { id: 1 }
+      qm.checkDoorsAndGates(doorBot, 2400)
+      assert.strictEqual(activateCalls, 0, 'must skip door closing while chest window is open')
+
+      // Once window closes at 2.3m beyond the door -> closes cleanly without needing >=3.0m
+      doorBot.currentWindow = null
+      qm.checkDoorsAndGates(doorBot, 3100)
+      assert.strictEqual(activateCalls, 1, 'must close crossed door at 2.3m without sprinting past 5.5m')
+      assert.strictEqual(doorOpen, false)
+
+      // 3. buildMiningKitPlan leaves diamond/netherite gear untouched in chests & counts carried self-crafted diamond pickaxe
+      const chestContents = [
+        { type: 278, name: 'diamond_pickaxe', count: 1 },
+        { type: 279, name: 'diamond_axe', count: 1 },
+        { type: 743, name: 'netherite_sword', count: 1 },
+        { type: 311, name: 'diamond_chestplate', count: 1 },
+        { type: 901, name: 'copper_pickaxe', count: 1 },
+        { type: 257, name: 'iron_pickaxe', count: 2 },
+        { type: 258, name: 'iron_axe', count: 1 }
+      ]
+      const emptyKitBot = { inventory: { slots: new Array(46).fill(null), items: () => [] } }
+      const essentialsPlan = buildMiningKitPlan(emptyKitBot, chestContents, { mode: 'essentials' }).map(d => d.stack.name)
+      assert.strictEqual(essentialsPlan.includes('diamond_pickaxe'), false, 'must leave communal diamond_pickaxe')
+      assert.strictEqual(essentialsPlan.includes('diamond_axe'), false, 'must leave communal diamond_axe')
+      assert.strictEqual(essentialsPlan.includes('netherite_sword'), false, 'must leave communal netherite_sword')
+      assert.strictEqual(essentialsPlan.includes('diamond_chestplate'), false, 'must leave communal diamond_chestplate')
+      assert.strictEqual(essentialsPlan.includes('iron_pickaxe'), true, 'should pick iron_pickaxe instead')
+      assert.strictEqual(essentialsPlan.includes('iron_axe'), true, 'should pick iron_axe instead')
+
+      const selfDiaBot = {
+        inventory: {
+          slots: new Array(46).fill(null),
+          items: () => [{ type: 278, name: 'diamond_pickaxe', count: 1 }]
+        }
+      }
+      const miningPlan = buildMiningKitPlan(selfDiaBot, chestContents, { mode: 'mining_kit' }).map(d => d.stack.name)
+      assert.strictEqual(miningPlan.filter(n => n.endsWith('_pickaxe')).length, 1, 'carried self-crafted diamond_pickaxe counts toward 2-pickaxe quota (adds only 1 backup pickaxe)')
+      assert.strictEqual(miningPlan.includes('diamond_pickaxe'), false, 'must still not take second diamond_pickaxe from chest')
+
+      // 4. ensureTaskSupplies & pullMaterialsForObtain skip communal diamond gear/diamonds, while crafting from carried self-mined diamonds still pulls planks
+      navigateMod.ensurePathfinder = () => {}
+      navigateMod.movements = () => ({})
+      navigateMod.goto = async () => {}
+
+      const mem = new MemoryStore(tmpMemPath)
+      const storagePos = new Vec3(10, 64, 10)
+      let chestStacks = [
+        { type: 278, name: 'diamond_pickaxe', metadata: 0, count: 1 },
+        { type: 279, name: 'diamond_axe', metadata: 0, count: 1 },
+        { type: 901, name: 'copper_pickaxe', metadata: 0, count: 1 },
+        { type: 264, name: 'diamond', metadata: 0, count: 12 },
+        { type: 5, name: 'oak_planks', metadata: 0, count: 16 }
+      ]
+      let botInv = []
+      const supBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(8.5, 64, 10.5), yaw: 0 },
+        registry: { blocksByName: { chest: { id: 54 } }, itemsByName: {} },
+        findBlocks: () => [],
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if (f.equals(storagePos)) return { name: 'chest', position: f, boundingBox: 'block' }
+          return { name: 'air', position: f, boundingBox: 'empty' }
+        },
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => Math.max(0, 36 - botInv.length),
+          items: () => botInv
+        },
+        openContainer: async () => ({
+          inventoryStart: 27,
+          slots: new Array(63).fill(null),
+          containerItems: () => chestStacks.filter(s => s.count > 0),
+          withdraw: async (type, _m, count) => {
+            const st = chestStacks.find(s => s.type === type && s.count > 0)
+            if (!st) throw new Error('missing')
+            const take = Math.min(st.count, count)
+            st.count -= take
+            const ex = botInv.find(i => i.name === st.name)
+            if (ex) ex.count += take
+            else botInv.push({ type: st.type, name: st.name, metadata: 0, count: take })
+          },
+          close: async () => {}
+        })
+      }
+      recordOpenedChest(mem, supBot, { name: 'chest', position: storagePos }, chestStacks)
+
+      await ensureTaskSupplies({ bot: supBot }, {
+        needTools: ['pickaxe', 'axe'],
+        minPickaxes: 1,
+        allowCraft: false,
+        scanLiveChests: false,
+        memory: mem
+      })
+      assert.strictEqual(botInv.some(i => i.name === 'copper_pickaxe'), true, 'ensureTaskSupplies must pick copper_pickaxe over communal diamond_pickaxe')
+      assert.strictEqual(botInv.some(i => i.name === 'diamond_pickaxe'), false, 'ensureTaskSupplies must leave communal diamond_pickaxe in chest')
+      assert.strictEqual(botInv.some(i => i.name === 'diamond_axe'), false, 'ensureTaskSupplies must leave communal diamond_axe in chest')
+
+      // pullMaterialsForObtain('diamond_pickaxe') refuses communal diamond_pickaxe and communal diamonds,
+      // but pulls oak_planks for sticks when Navy carries 3 self-mined diamonds
+      botInv = [{ type: 264, name: 'diamond', metadata: 0, count: 3 }]
+      const pullRes = await pullMaterialsForObtain({ bot: supBot }, { item: 'diamond_pickaxe', count: 1, memory: mem })
+      assert.strictEqual(pullRes.fetchedDirect, 0, 'must not steal communal diamond_pickaxe')
+      assert.strictEqual(botInv.some(i => i.name === 'diamond_pickaxe'), false)
+      assert.strictEqual(botInv.find(i => i.name === 'diamond')?.count, 3, 'must not withdraw communal diamonds from chest')
+      assert.ok(botInv.some(i => i.name === 'oak_planks' && i.count >= 2), 'must still pull oak_planks to craft sticks for self-mined diamond_pickaxe')
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+      fs.rmSync(tmpMemPath, { force: true })
+    }
+  })
 })

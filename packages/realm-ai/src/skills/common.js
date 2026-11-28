@@ -20,6 +20,12 @@ function isLogItemName (name) {
 }
 
 const TOOL_TIER_ORDER = ['netherite', 'diamond', 'iron', 'copper', 'stone', 'golden', 'wooden']
+const PROTECTED_COMMUNAL_GEAR_RE = /^(?:diamond|netherite)_(?:pickaxe|axe|shovel|sword|hoe|helmet|chestplate|leggings|boots)$/
+
+function isProtectedCommunalGear (itemOrName) {
+  const name = typeof itemOrName === 'string' ? itemOrName : String(itemOrName?.name || '')
+  return PROTECTED_COMMUNAL_GEAR_RE.test(name.toLowerCase())
+}
 
 function toolTierRank (name) {
   const m = String(name || '').match(/^([a-z]+)_/)
@@ -241,6 +247,7 @@ module.exports = {
   LOG_ITEMS,
   isLogItemName,
   TOOL_TIER_ORDER,
+  isProtectedCommunalGear,
   toolTierRank,
   SCAFFOLD_BLOCKS,
   CONTAINER_BLOCKS,
