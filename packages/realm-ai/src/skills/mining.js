@@ -2,6 +2,7 @@
 const { Vec3 } = require('vec3')
 const { goals } = require('mineflayer-pathfinder')
 const navigate = require('@bedboo/agent/src/skills/navigate')
+const survive = require('@bedboo/agent/src/skills/survive')
 const dig = require('@bedboo/agent/src/dig')
 const inventory = require('@bedboo/agent/src/inventory')
 const world = require('@bedboo/agent/src/world')
@@ -863,6 +864,37 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
 
   setPreserveOrePickaxe(bot, preserveIronForOre)
   try {
+    // If a supply chest exists at the target mining level and we are currently on a different level (e.g. at Y=-59
+    // needing iron at Y=16, or on the surface at Y=74 heading to Y=16/-59), walk there via existing mine stairs first.
+    if (
+      validSupplyChest &&
+      Number.isFinite(validSupplyChest.y) &&
+      Math.abs(validSupplyChest.y - goalY) <= 12 &&
+      Math.abs(bot.entity.position.y - goalY) > 6 &&
+      Math.hypot(validSupplyChest.x - bot.entity.position.x, validSupplyChest.z - bot.entity.position.z) <= 200
+    ) {
+      const supDist = Math.hypot(
+        validSupplyChest.x - bot.entity.position.x,
+        validSupplyChest.y - bot.entity.position.y,
+        validSupplyChest.z - bot.entity.position.z
+      )
+      agent.event?.('log', { msg: `strip_mine: moving from Y=${Math.round(bot.entity.position.y)} to target-level supply chest at (${Math.round(validSupplyChest.x)}, ${Math.round(validSupplyChest.y)}, ${Math.round(validSupplyChest.z)}) for Y=${goalY}` })
+      await walkToPosition(agent, validSupplyChest, {
+        range: 3,
+        timeout: Math.max(120000, Math.min(300000, Math.round(supDist * 1200))),
+        signal,
+        allowDigFallback: false
+      }).catch((err) => {
+        if (signal?.aborted || err?.code === 'ABORTED') throw err
+      })
+      if (!signal?.aborted && Math.abs(bot.entity.position.y - validSupplyChest.y) <= 20) {
+        const needDepNow = shouldDepositMined() || (depositStone !== false && getSurplusStonePlan().length > 0)
+        if (needDepNow || (restockFromSupply && needsSupplyRestock())) {
+          await visitSupplyChest({ deposit: needDepNow, restock: restockFromSupply })
+        }
+      }
+    }
+
     const supplyNearY = validSupplyChest && Math.abs(bot.entity.position.y - goalY) <= 12 &&
       Math.hypot(validSupplyChest.x - bot.entity.position.x, validSupplyChest.z - bot.entity.position.z) <= 96
     const entranceSameLevel = !Number.isFinite(mineEntrance?.y) || Math.abs(bot.entity.position.y - mineEntrance.y) <= 24
@@ -979,6 +1011,33 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
           turns: 0,
           stoppedReason: 'descent_blocked',
           error: `Could not descend into ${spec.key} Y-range (${spec.minY}..${spec.maxY}); stopped at Y=${Math.round(bot.entity.position.y)}.`
+        }
+      }
+    } else if (bot.entity.position.y < goalY - 3) {
+      agent.event?.('log', { msg: `strip_mine: currently at Y=${Math.round(bot.entity.position.y)}, ascending to target Y=${goalY}` })
+      await survive.climbUp(bot, { targetY: goalY, signal, timeout: 180000 }).catch((err) => {
+        if (signal?.aborted || err?.code === 'ABORTED') throw err
+      })
+      if (bot.entity.position.y < goalY - 6) {
+        const msg = `Could not ascend to target level Y=${goalY} from Y=${Math.round(bot.entity.position.y)} for ${spec.key}.`
+        agent.event?.('log', { msg: `strip_mine: ${msg}` })
+        if (typeof say === 'function' && !signal?.aborted) {
+          say(msg)
+        }
+        return {
+          ok: false,
+          ore: spec.key,
+          item: spec.item,
+          targetY: goalY,
+          gained: gainedNow(),
+          steps: 0,
+          oresMined: 0,
+          turns: 0,
+          deposited: depositedTotals,
+          depositedStone: depositedStoneTotals,
+          depositTrips,
+          stoppedReason: 'ascent_blocked',
+          error: msg
         }
       }
     }

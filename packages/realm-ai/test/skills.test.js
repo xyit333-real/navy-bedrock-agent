@@ -1891,4 +1891,112 @@ describe('@bedboo/realm-ai skills & containers', () => {
       agentInv.makeRoom = origMakeRoom
     }
   })
+
+  it('travels up from diamond level (Y=-59) to the Y=16 supply chest or climbs up instead of mining iron at Y=-59', async () => {
+    const { Vec3 } = require('vec3')
+    const { stripMine } = require('../src/skills')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const surviveMod = require('@bedboo/agent/src/skills/survive')
+    const digMod = require('@bedboo/agent/src/dig')
+    const agentInv = require('@bedboo/agent/src/inventory')
+
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    const origStepTo = navigateMod.stepTo
+    const origClimbUp = surviveMod.climbUp
+    const origNearStr = digMod.nearStructure
+    const origDigBlock = digMod.digBlock
+    const origPickup = digMod.pickupNear
+    const origMakeRoom = agentInv.makeRoom
+
+    try {
+      const walkedTo = []
+      const dugYs = []
+      navigateMod.ensurePathfinder = () => {}
+      navigateMod.movements = () => ({ exclusionAreasBreak: [] })
+      navigateMod.goto = async (b, goal) => {
+        walkedTo.push({ x: Math.round(goal.x), y: Math.round(goal.y ?? b.entity.position.y), z: Math.round(goal.z) })
+        b.entity.position = new Vec3(goal.x + 0.5, goal.y ?? b.entity.position.y, goal.z + 0.5)
+        return { reached: true, ms: 1 }
+      }
+      navigateMod.stepTo = async (b, dest) => {
+        b.entity.position = new Vec3(dest.x + 0.5, dest.y, dest.z + 0.5)
+        return true
+      }
+      digMod.nearStructure = () => false
+      digMod.pickupNear = async () => {}
+      digMod.digBlock = async (_b, blk) => {
+        dugYs.push(blk.position.y)
+        return true
+      }
+      agentInv.makeRoom = async () => {}
+
+      const makeBot = () => ({
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(1524.5, -59, 1760.7), yaw: 0 },
+        registry: { blocksByName: { chest: { id: 54 } }, itemsByName: {} },
+        findBlocks: () => [],
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          return { name: 'stone', position: f, boundingBox: 'block', diggable: true }
+        },
+        canDigBlock: () => true,
+        equip: async () => {},
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => 20,
+          items: () => [
+            { type: 901, name: 'copper_pickaxe', count: 2 },
+            { type: 50, name: 'torch', count: 24 },
+            { type: 364, name: 'cooked_beef', count: 12 },
+            { type: 5, name: 'oak_planks', count: 16 }
+          ]
+        }
+      })
+
+      // 1. With a Y=16 supply chest, bot at Y=-59 walks up to (1611, 16, 1788) and mines at Y=16 (never at Y=-59)
+      const res1 = await stripMine({ bot: makeBot() }, {
+        ore: 'iron',
+        count: 16,
+        maxLength: 2,
+        targetY: 16,
+        direction: 'east',
+        supplyChest: { x: 1611, y: 16, z: 1788, dimension: 'overworld' },
+        restockFromSupply: false
+      })
+      assert.strictEqual(res1.ok, true)
+      assert.ok(walkedTo.some(g => g.x === 1611 && g.y === 16 && g.z === 1788), `expected walk up to Y=16 supply chest, got ${JSON.stringify(walkedTo)}`)
+      assert.ok(dugYs.length > 0 && dugYs.every(y => y >= 16), `expected all digging at Y>=16, got ${JSON.stringify(dugYs)}`)
+
+      // 2. Without a supply chest, if climbUp fails to ascend from Y=-59 to Y=16, aborts cleanly with ascent_blocked instead of mining at -59
+      dugYs.length = 0
+      let climbCalled = false
+      const spoken = []
+      surviveMod.climbUp = async () => { climbCalled = true }
+      const res2 = await stripMine({ bot: makeBot() }, {
+        ore: 'iron',
+        count: 16,
+        maxLength: 2,
+        targetY: 16,
+        say: (m) => spoken.push(m)
+      })
+      assert.strictEqual(climbCalled, true, 'expected survive.climbUp attempt when starting below goalY')
+      assert.strictEqual(res2.ok, false)
+      assert.strictEqual(res2.stoppedReason, 'ascent_blocked')
+      assert.strictEqual(dugYs.length, 0, 'must not mine iron at Y=-59 when ascent to Y=16 fails')
+      assert.ok(spoken.some(s => /Y=16/i.test(s)), `expected player chat explanation, got ${JSON.stringify(spoken)}`)
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+      navigateMod.stepTo = origStepTo
+      surviveMod.climbUp = origClimbUp
+      digMod.nearStructure = origNearStr
+      digMod.digBlock = origDigBlock
+      digMod.pickupNear = origPickup
+      agentInv.makeRoom = origMakeRoom
+    }
+  })
 })
