@@ -226,15 +226,25 @@ function inspectWindow (win) {
   return { capacity, freeSlots, stacks, items }
 }
 
-function markUnreachable (container, signal) {
+const UNREACHABLE_TTL_MS = 5 * 60 * 1000
+
+function isSavedUnreachable (saved, now = Date.now()) {
+  if (!saved?.unreachable) return false
+  if (!Number.isFinite(saved.unreachableAt)) return true
+  return now - saved.unreachableAt < UNREACHABLE_TTL_MS
+}
+
+function markUnreachable (container, signal, agent = null) {
   if (!container || signal?.aborted) return
+  if (agent?.safety?.busy || agent?.safety?.recentlyIntervened?.(5000)) return
   container.live = {
     capacity: container.live?.capacity || (container.isDouble ? 54 : 27),
     freeSlots: 0,
     stacks: [],
     items: {},
     ...(container.live || {}),
-    unreachable: true
+    unreachable: true,
+    unreachableAt: Date.now()
   }
 }
 
@@ -703,7 +713,7 @@ function serializeRoomChests (containers, assignments, { dimension = 'overworld'
       ...(a.patternId ? { patternId: a.patternId } : {}),
       ...(a.itemTokens ? { itemTokens: a.itemTokens } : {}),
       ...(a.acceptsUnassigned ? { acceptsUnassigned: true } : {}),
-      ...(c.live?.unreachable ? { unreachable: true } : {}),
+      ...(c.live?.unreachable ? { unreachable: true, unreachableAt: c.live.unreachableAt || Date.now() } : {}),
       label: a.label || formatCategoryLabel(a.category),
       fromSign: Boolean(a.fromSign),
       manual: Boolean(a.manual),
@@ -941,7 +951,7 @@ async function scanStorageRoom (agent, { memory, radius = 12, signal } = {}) {
       scannedIds.add(c.id)
       totalItems += Object.values(c.live.items).reduce((s, n) => s + n, 0)
     } catch {
-      markUnreachable(c, signal)
+      markUnreachable(c, signal, agent)
       if (!signal?.aborted) scannedIds.add(c.id)
       if (!c.live) c.live = { capacity: c.isDouble ? 54 : 27, freeSlots: 0, stacks: [], items: {} }
     }
@@ -1023,7 +1033,7 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
       c.live = await withContainer(agent, c, async (win) => inspectWindow(win), { signal })
       scannedIds.add(c.id)
     } catch {
-      markUnreachable(c, signal)
+      markUnreachable(c, signal, agent)
       if (!signal?.aborted) scannedIds.add(c.id)
       if (!c.live) c.live = { capacity: c.isDouble ? 54 : 27, freeSlots: 0, stacks: [], items: {} }
     }
@@ -1074,7 +1084,7 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
         src.live = inspectWindow(win)
         return res
       }, { signal }).catch(() => {
-        markUnreachable(src, signal)
+        markUnreachable(src, signal, agent)
         fullSet.add(src.id)
         return { movedStacks: 0, movedItems: 0 }
       })
@@ -1121,7 +1131,7 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
               fullSet.add(destId)
             }
           }, { signal }).catch(() => {
-            markUnreachable(dest, signal)
+            markUnreachable(dest, signal, agent)
             fullSet.add(destId)
           })
           if (shuttle.totalItems() < beforeCount) progress = true
@@ -1139,7 +1149,7 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
           fallback.live = inspectWindow(win)
           itemsMoved += dep.depositedItems
         }, { signal }).catch(() => {
-          markUnreachable(fallback, signal)
+          markUnreachable(fallback, signal, agent)
           fullSet.add(fallback.id)
         })
       }
@@ -1266,16 +1276,20 @@ async function fileDumpChest (agent, { memory, x, y, z, radius = 14, signal } = 
         freeSlots: saved.freeSlots ?? (c.isDouble ? 54 : 27),
         stacks: Object.entries(saved.items).map(([name, count]) => ({ name, count })),
         items: { ...saved.items },
-        ...(saved.unreachable ? { unreachable: true } : {})
+        ...(isSavedUnreachable(saved) ? { unreachable: true, unreachableAt: saved.unreachableAt } : {})
       }
     } else {
-      c.live = await withContainer(agent, c, async (win) => inspectWindow(win), { signal }).catch(() => ({
-        capacity: c.isDouble ? 54 : 27,
-        freeSlots: 0,
-        stacks: [],
-        items: {},
-        unreachable: !signal?.aborted
-      }))
+      c.live = await withContainer(agent, c, async (win) => inspectWindow(win), { signal }).catch(() => {
+        const mark = !signal?.aborted && !(agent?.safety?.busy || agent?.safety?.recentlyIntervened?.(5000))
+        return {
+          capacity: c.isDouble ? 54 : 27,
+          freeSlots: 0,
+          stacks: [],
+          items: {},
+          unreachable: mark,
+          ...(mark ? { unreachableAt: Date.now() } : {})
+        }
+      })
     }
   }
 
@@ -1340,7 +1354,7 @@ async function fileDumpChest (agent, { memory, x, y, z, radius = 14, signal } = 
             fullSet.add(destId)
           }
         }, { signal }).catch(() => {
-          markUnreachable(dest, signal)
+          markUnreachable(dest, signal, agent)
           fullSet.add(destId)
         })
       }
@@ -1399,7 +1413,7 @@ function findInStorage (memory, { item, category, dimension = null } = {}) {
   let totalCount = 0
 
   for (const c of chests) {
-    if (c.unreachable) continue
+    if (isSavedUnreachable(c)) continue
     if (dimension && (c.dimension || 'overworld') !== dimension) continue
     const chestCatMatch = Boolean(qCat) && (
       c.category === qCat ||
@@ -1595,14 +1609,14 @@ async function labelStorageSigns (agent, { memory, radius = 12, overwriteSigns =
         freeSlots: saved.freeSlots ?? (c.isDouble ? 54 : 27),
         stacks: Object.entries(saved.items).map(([name, count]) => ({ name, count })),
         items: { ...saved.items },
-        ...(saved.unreachable ? { unreachable: true } : {})
+        ...(isSavedUnreachable(saved) ? { unreachable: true, unreachableAt: saved.unreachableAt } : {})
       }
     } else {
       try {
         c.live = await withContainer(agent, c, async (win) => inspectWindow(win), { signal })
         scannedIds.add(c.id)
       } catch {
-        markUnreachable(c, signal)
+        markUnreachable(c, signal, agent)
         if (!signal?.aborted) scannedIds.add(c.id)
         if (!c.live) c.live = { capacity: c.isDouble ? 54 : 27, freeSlots: 0, stacks: [], items: {} }
       }
@@ -1661,16 +1675,20 @@ async function unloadToStorageRoom (agent, { memory, radius = 14, category = nul
         freeSlots: saved.freeSlots ?? (c.isDouble ? 54 : 27),
         stacks: Object.entries(saved.items).map(([name, count]) => ({ name, count })),
         items: { ...saved.items },
-        ...(saved.unreachable ? { unreachable: true } : {})
+        ...(isSavedUnreachable(saved) ? { unreachable: true, unreachableAt: saved.unreachableAt } : {})
       }
     } else {
-      c.live = await withContainer(agent, c, async (win) => inspectWindow(win), { signal }).catch(() => ({
-        capacity: c.isDouble ? 54 : 27,
-        freeSlots: 0,
-        stacks: [],
-        items: {},
-        unreachable: !signal?.aborted
-      }))
+      c.live = await withContainer(agent, c, async (win) => inspectWindow(win), { signal }).catch(() => {
+        const mark = !signal?.aborted && !(agent?.safety?.busy || agent?.safety?.recentlyIntervened?.(5000))
+        return {
+          capacity: c.isDouble ? 54 : 27,
+          freeSlots: 0,
+          stacks: [],
+          items: {},
+          unreachable: mark,
+          ...(mark ? { unreachableAt: Date.now() } : {})
+        }
+      })
     }
   }
 
@@ -1783,7 +1801,7 @@ async function unloadToStorageRoom (agent, { memory, radius = 14, category = nul
         dest.live = inspectWindow(win)
         if (chestDeposited > 0) usedChests.add(destId)
       }, { signal }).catch(() => {
-        markUnreachable(dest, signal)
+        markUnreachable(dest, signal, agent)
         fullSet.add(destId)
       })
     }

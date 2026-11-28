@@ -929,7 +929,7 @@ function nearbyDrops (bot, center, radius, skip, want) {
     return name !== want && inventory.unwanted(bot, name)
   }
   return Object.values(bot.entities)
-    .filter((e) => e.name === 'item' && !skip.has(e.id) && e.position.distanceTo(center) <= radius && !unwanted(e))
+    .filter((e) => (e.name === 'item' || e.name === 'item_entity') && !skip.has(e.id) && e.position.distanceTo(center) <= radius && !unwanted(e))
     .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))
 }
 

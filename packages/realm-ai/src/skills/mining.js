@@ -1374,6 +1374,7 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       let dugThisStep = 0
       for (const cell of [nextHead, nextFeet]) {
         for (let g = 0; g < 6 && !signal?.aborted; g++) {
+          if (agent.safety?.busy) await agent.safety.idle(signal).catch(() => {})
           const blk = bot.blockAt(cell)
           if (!blk || world.isPassable(blk)) break
           if (!isSafeTunnelCell(cell)) break
@@ -1386,7 +1387,10 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
             dugThisStep++
             if (wasTarget) oresMined++
           }
-          if (!dugOk) break
+          if (!dugOk) {
+            if (agent.safety?.busy || agent.safety?.recentlyIntervened?.(2500)) continue
+            break
+          }
         }
       }
       if (dugThisStep > 0) {
@@ -1431,6 +1435,7 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
         }
       }
 
+      if (agent.safety?.busy) await agent.safety.idle(signal).catch(() => {})
       const stepped = await navigate.stepTo(bot, nextFeet, signal, { ticks: 25 }).catch((err) => {
         if (signal?.aborted || err?.code === 'ABORTED') throw err
         return false
@@ -1441,6 +1446,9 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
         if (!bot.entity.isInWater) {
           lastSafeTunnelPos = bot.entity.position.floored()
         }
+      } else if (agent.safety?.busy || agent.safety?.recentlyIntervened?.(2500)) {
+        if (agent.safety?.busy) await agent.safety.idle(signal).catch(() => {})
+        continue
       } else {
         consecutiveStepFails++
         if (consecutiveStepFails >= 4) {

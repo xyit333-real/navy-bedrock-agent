@@ -38,7 +38,7 @@ function optimizePathfinder (bot) {
   if (!pathfinder || pathfinder._optimized) return
   pathfinder._optimized = true
   pathfinder.tickTimeout = 25
-  pathfinder.thinkTimeout = 4500
+  pathfinder.thinkTimeout = Math.max(Number(pathfinder.thinkTimeout) || 0, 4500)
   pathfinder.searchRadius = 64
 
   if (typeof pathfinder.bestHarvestTool !== 'function') return

@@ -536,7 +536,7 @@ class MemoryStore {
     const chestEntries = Object.values(st.chests || {})
     const categories = {}
     for (const c of chestEntries) {
-      if (c.role === 'unreachable' || c.unreachable) continue
+      if (c.role === 'unreachable' || (c.unreachable && (!Number.isFinite(c.unreachableAt) || Date.now() - c.unreachableAt < 5 * 60 * 1000))) continue
       const cat = c.role === 'dump'
         ? 'dump'
         : (c.role === 'group' || c.role === 'pattern' ? (c.label || c.patternId || 'group') : (c.category || 'misc'))

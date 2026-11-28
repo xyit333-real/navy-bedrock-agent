@@ -8,7 +8,15 @@ function checkHealthWatchdog (brain, now = Date.now()) {
   const bot = brain.agent?.bot
   if (!bot?.entity || bot.health <= 0) return
 
-  if (bot.vehicle) {
+  const activeVehicle = Boolean(
+    bot.vehicle &&
+    (!bot.entities || bot.vehicle.id === undefined || Boolean(bot.entities[bot.vehicle.id]))
+  )
+  if (bot.vehicle && !activeVehicle) {
+    try { bot.vehicle = null } catch {}
+  }
+
+  if (activeVehicle) {
     brain._wasInVehicle = true
     brain.health.lastPhysicsTickAt = now
   } else if (brain.health.physicsTicks > 0 && brain.health.lastPhysicsTickAt > 0) {
@@ -25,7 +33,17 @@ function checkHealthWatchdog (brain, now = Date.now()) {
       const pendingStr = pending ? `${pending.received || 0}recv/${pending.remaining?.size ?? '?'}rem` : 'none'
       let ctrlJump = false
       try { ctrlJump = Boolean(bot.getControlState?.('jump')) } catch {}
-      brain.log(`[physics] STALL ${gap}ms at=(${p.x.toFixed(1)},${p.y.toFixed(1)},${p.z.toFixed(1)}) chunk=(${cx},${cz}) colLoaded=${colLoaded} pending=${pendingStr} jumpQ=${Boolean(bot.jumpQueued)} ctrlJump=${ctrlJump}`)
+      let recoveredCol = false
+      if (!colLoaded && typeof bot._bedrock?.world?.ensureColumn === 'function') {
+        if (!brain._lastEnsureColumnAt || now - brain._lastEnsureColumnAt >= 4000) {
+          brain._lastEnsureColumnAt = now
+          try {
+            bot._bedrock.world.ensureColumn(p)
+            recoveredCol = true
+          } catch {}
+        }
+      }
+      brain.log(`[physics] STALL ${gap}ms at=(${p.x.toFixed(1)},${p.y.toFixed(1)},${p.z.toFixed(1)}) chunk=(${cx},${cz}) colLoaded=${colLoaded} pending=${pendingStr} jumpQ=${Boolean(bot.jumpQueued)} ctrlJump=${ctrlJump}${recoveredCol ? ' action=ensureColumn' : ''}`)
     }
   }
 

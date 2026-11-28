@@ -145,13 +145,13 @@ function nextSurvivalStep (bot, { autoSleep = true, skipSleep = false, skipFood 
     return { name: 'gather_blocks', args: { item: 'log', count: 6 } }
   }
   if (!hasAny(['stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'])) {
-    if (count('iron_ingot') >= 3 && (logCount >= 1 || count('oak_planks') >= 2 || count('stick') >= 2)) {
+    if (count('iron_ingot') >= 3 && (logCount >= 1 || plankCount >= 2 || count('stick') >= 2)) {
       return { name: 'obtain_item', args: { item: 'iron_pickaxe', count: 1 } }
     }
     return { name: 'obtain_item', args: { item: 'stone_pickaxe', count: 1 } }
   }
   if (!hasAny(['stone_sword', 'iron_sword', 'diamond_sword', 'netherite_sword'])) {
-    if (count('iron_ingot') >= 2 && (logCount >= 1 || count('oak_planks') >= 2 || count('stick') >= 1)) {
+    if (count('iron_ingot') >= 2 && (logCount >= 1 || plankCount >= 2 || count('stick') >= 1)) {
       return { name: 'obtain_item', args: { item: 'iron_sword', count: 1 } }
     }
     return { name: 'obtain_item', args: { item: 'stone_sword', count: 1 } }

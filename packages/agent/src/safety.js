@@ -292,7 +292,7 @@ class Safety extends EventEmitter {
     if (wet) this._lastWet = Date.now()
     if (air < (this._air ?? 20) || (air <= 0 && !wet)) this._airFalling = Date.now()
     this._air = air
-    if (this.busy) return
+    if (this.busy && this.busy.type !== 'eat') return
     this.check(false)
   }
 
@@ -346,7 +346,7 @@ class Safety extends EventEmitter {
   }
 
   check (hurt) {
-    if (!this.enabled || this.busy || !this.bot.entity || this.bot.health <= 0) return
+    if (!this.enabled || (this.busy && this.busy.type !== 'eat') || !this.bot.entity || this.bot.health <= 0) return
     const bot = this.bot
     // lava first
     const feet = bot.blockAt(bot.entity.position.floored())
@@ -380,7 +380,18 @@ class Safety extends EventEmitter {
     // no weapon and low, or a creeper while the bot could not take its blast: run (unless the last flight from that
     // creeper went nowhere — a ledge, lava, a wall: then it is fought, hit and run, rather than waited for)
     const cornered = this._cornered?.id === t.target.id && this._cornered.until > Date.now()
-    const weak = (!combat.bestWeapon(bot) && bot.health <= this.opts.fleeHealth) || (t.target.name === 'creeper' && bot.health <= 10 && !cornered) ||
+    let creeperNearBuild = false
+    if (t.target.name === 'creeper' && !cornered && typeof bot.blockAt === 'function') {
+      const inventory = require('./inventory')
+      const hasBow = inventory.count(bot, 'bow') > 0 && inventory.count(bot, 'arrow') > 0
+      if (!hasBow) {
+        try {
+          creeperNearBuild = world.isProtected(bot, bot.entity.position.floored()) || require('./dig').nearStructure(bot)
+        } catch {}
+      }
+    }
+    const weak = (!combat.bestWeapon(bot) && bot.health <= this.opts.fleeHealth) ||
+      (t.target.name === 'creeper' && !cornered && (bot.health <= 10 || creeperNearBuild)) ||
       (!cornered && eff.flee.some((f) => f(t.target)))
     if (weak) this.run('flee', () => this.flee(t.target), t.target)
     else this.run('fight', () => this.fight(t.target), t.target)
@@ -402,6 +413,12 @@ class Safety extends EventEmitter {
   }
 
   run (type, fn, target) {
+    if (this.busy?.type === 'eat') {
+      try { this.bot.autoEat?.cancelEat?.() } catch {}
+      if (this.bot.autoEat) this.bot.autoEat._eating = false
+      this._eatingSince = 0
+      this.release('eat')
+    }
     if (!this.claim(type)) return
     const token = this.busy.token
     const bot = this.bot
@@ -589,7 +606,7 @@ class Safety extends EventEmitter {
     const bot = this.bot
     const combat = require('./skills/combat')
     await bot.waitForTicks(6).catch(() => {}) // the drops spawn a moment after the death
-    const near = () => Object.values(bot.entities).filter((e) => e.name === 'item' && e.position.distanceTo(where) <= 3 &&
+    const near = () => Object.values(bot.entities).filter((e) => (e.name === 'item' || e.name === 'item_entity') && e.position.distanceTo(where) <= 3 &&
       e.position.xzDistanceTo(bot.entity.position) <= 4 && Math.abs(e.position.y - bot.entity.position.y) <= 1.2)
     const until = Date.now() + 4000
     try {

@@ -1072,4 +1072,191 @@ describe('@bedboo/realm-ai survival & recovery', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('preempts eating on lethal hazards, flees creepers near structures, actively recovers stalled chunk columns, preserves thinkTimeout, and expires transient chest unreachability (Phase 1 v1.4.0)', async () => {
+    const { Vec3 } = require('vec3')
+    const { Safety } = require('@bedboo/agent/src/safety')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const { checkHealthWatchdog } = require('../src/watchdog')
+    const { buildWorldState } = require('../src/state')
+    const { findInStorage, scanStorageRoom } = require('../src/storage')
+
+    // 1. Safety preempts 'eat' claim on lava and flees creepers inside protected structures
+    let canceledEat = 0
+    let escapedLava = 0
+    let fledCreeper = 0
+    const creeperEnt = { id: 77, name: 'creeper', type: 'hostile', position: new Vec3(2, 64, 0) }
+    const safetyBot = Object.assign(new EventEmitter(), {
+      entity: { position: new Vec3(0, 64, 0), isInLava: true, eyeHeight: 1.62 },
+      health: 20,
+      food: 14,
+      oxygenLevel: 20,
+      entities: { 77: creeperEnt },
+      nearestEntity: (fn) => Object.values(safetyBot.entities).find((e) => !fn || fn(e)) || null,
+      inventory: {
+        items: () => [{ name: 'iron_sword', count: 1 }],
+        slots: []
+      },
+      autoEat: Object.assign(new EventEmitter(), {
+        enabled: true,
+        isEating: true,
+        _eating: true,
+        cancelEat: () => { canceledEat++ },
+        disableAuto: () => {},
+        enableAuto: () => {}
+      }),
+      blockAt: () => ({ name: 'air', boundingBox: 'empty', position: new Vec3(0, 64, 0) }),
+      clearControlStates: () => {},
+      pathfinder: { setGoal: () => {} }
+    })
+    const safety = new Safety(safetyBot)
+    safety.escapeLava = async () => { escapedLava++; return 'escaped' }
+    safety.flee = async () => { fledCreeper++; return 'fled' }
+    safety.start()
+    safety.claim('eat')
+    assert.strictEqual(safety.busy?.type, 'eat')
+
+    // Lava check while eating -> cancels meal & runs escapeLava
+    safety.check(false)
+    await new Promise(r => setTimeout(r, 15))
+    assert.strictEqual(canceledEat, 1, 'must cancel autoEat when lava hazard triggers')
+    assert.strictEqual(escapedLava, 1, 'must run escapeLava even while eating')
+
+    // Creeper inside protected zone without bow -> flees instead of meleeing at full health
+    safetyBot.entity.isInLava = false
+    safetyBot._agent = {
+      state: {
+        protectedZones: [{
+          name: 'base',
+          dimension: 'overworld',
+          min: { x: -10, y: 50, z: -10 },
+          max: { x: 10, y: 80, z: 10 }
+        }]
+      }
+    }
+    safety.claim('eat')
+    safety.check(false)
+    await new Promise(r => setTimeout(r, 15))
+    assert.strictEqual(fledCreeper, 1, 'must flee creeper inside protected structure when lacking bow')
+    safety.stop()
+
+    // 2. checkHealthWatchdog clears ghost vehicle and actively calls ensureColumn on colLoaded=false stall
+    let ensuredPos = null
+    const stalledBot = {
+      health: 20,
+      entity: { position: new Vec3(1640.5, 16, 1788.5) },
+      vehicle: { id: 999 }, // ghost vehicle not in entities
+      entities: {},
+      world: { getColumnAt: () => null },
+      _bedrock: {
+        world: {
+          ensureColumn: (p) => { ensuredPos = p }
+        }
+      }
+    }
+    const stallLogs = []
+    const mockBrain = {
+      _running: true,
+      _lastStallLogAt: 0,
+      _lastEnsureColumnAt: 0,
+      mode: 'command',
+      agent: { bot: stalledBot },
+      health: { physicsTicks: 100, lastPhysicsTickAt: 1000, physicsStalls: 0, maxPhysicsGapMs: 0, stuckJumpAlerts: 0 },
+      log: (m) => stallLogs.push(m)
+    }
+    checkHealthWatchdog(mockBrain, 5000)
+    assert.strictEqual(stalledBot.vehicle, null, 'ghost vehicle missing from bot.entities must be cleared')
+    assert.ok(ensuredPos && Math.floor(ensuredPos.x) === 1640, 'watchdog must call ensureColumn when colLoaded=false during physics stall')
+    assert.ok(stallLogs.some(l => l.includes('action=ensureColumn')), 'stall log should record action=ensureColumn')
+
+    // 3. optimizePathfinder preserves thinkTimeout=10000 and survival_planner accepts non-oak planks
+    const pfBot = {
+      pathfinder: { thinkTimeout: 10000, tickTimeout: 10, searchRadius: 32 },
+      loadPlugin: () => {}
+    }
+    navigateMod.ensurePathfinder(pfBot)
+    assert.strictEqual(pfBot.pathfinder.thinkTimeout, 10000, 'optimizePathfinder must not clobber thinkTimeout=10000 down to 4500')
+
+    const cherryStep = nextSurvivalStep({
+      food: 20,
+      time: { timeOfDay: 6000 },
+      inventory: {
+        slots: [],
+        items: () => [
+          { name: 'iron_ingot', count: 3 },
+          { name: 'cherry_planks', count: 10 }
+        ]
+      }
+    })
+    assert.deepStrictEqual(cherryStep, { name: 'obtain_item', args: { item: 'iron_pickaxe', count: 1 } })
+
+    // 4. buildWorldState detects item_entity drops and storage unreachable TTL / safety exemption works
+    const snap = buildWorldState({
+      bot: {
+        entity: { position: new Vec3(0, 64, 0) },
+        entities: {
+          1: {
+            id: 1,
+            name: 'item_entity',
+            position: new Vec3(2, 64, 0),
+            getDroppedItem: () => ({ name: 'raw_iron', count: 5 })
+          }
+        },
+        inventory: { items: () => [], slots: [], emptySlotCount: () => 36 },
+        registry: { blocksByName: {} }
+      }
+    })
+    assert.deepStrictEqual(snap.nearbyDroppedItems, [{ item: 'raw_iron', count: 5, distance: 2 }])
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'realm-ai-p1-ttl-'))
+    try {
+      const mem = new MemoryStore(path.join(tmpDir, 'mem.json'))
+      const chestVec = new Vec3(10, 64, 10)
+      const origGoto = navigateMod.goto
+      const origMoves = navigateMod.movements
+      navigateMod.movements = () => ({ exclusionAreasBreak: [] })
+      navigateMod.goto = async () => ({ reached: true })
+      try {
+        const failBot = {
+          game: { dimension: 'overworld' },
+          entity: { position: new Vec3(9, 64, 10) },
+          registry: { blocksByName: { chest: { id: 54 } } },
+          findBlocks: () => [chestVec],
+          blockAt: (p) => (p.floored().equals(chestVec) ? { name: 'chest', position: chestVec, getProperties: () => ({}) } : { name: 'air' }),
+          openContainer: async () => { throw new Error('window closed by safety') }
+        }
+        // When safety recently intervened, chest open failure must NOT mark chest unreachable
+        await scanStorageRoom({
+          bot: failBot,
+          safety: { busy: false, recentlyIntervened: () => true }
+        }, { memory: mem, radius: 8 })
+        assert.strictEqual(Boolean(mem.getStorage().chests['10,64,10']?.unreachable), false, 'safety-interrupted chest open must not mark chest unreachable')
+
+        // Expired unreachableAt (>5 min ago) is no longer treated as unreachable in findInStorage
+        mem.updateStorage({
+          schemaVersion: 2,
+          chests: {
+            '10,64,10': {
+              id: '10,64,10',
+              dimension: 'overworld',
+              at: { x: 10, y: 64, z: 10 },
+              category: 'ores',
+              label: 'Ores',
+              unreachable: true,
+              unreachableAt: Date.now() - 6 * 60 * 1000,
+              items: { raw_iron: 32 }
+            }
+          }
+        })
+        const found = findInStorage(mem, { item: 'raw_iron' })
+        assert.strictEqual(found.ok, true, 'expired unreachableAt chest should become searchable again after 5m TTL')
+        assert.strictEqual(found.totalCount, 32)
+      } finally {
+        navigateMod.goto = origGoto
+        navigateMod.movements = origMoves
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

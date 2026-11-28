@@ -227,7 +227,7 @@ async function fish (bot, { count = 3, timeout = 180000, signal, obtainRod = fal
       const had = inventory.counts(bot)
       for (let i = 0; i < 30; i++) {
         await waitTicks(bot, 2, signal)
-        if (!Object.values(bot.entities).some((e) => e.name === 'item' && e.position.distanceTo(bot.entity.position) < 8)) break
+        if (!Object.values(bot.entities).some((e) => (e.name === 'item' || e.name === 'item_entity') && e.position.distanceTo(bot.entity.position) < 8)) break
       }
       const got = Object.entries(inventory.counts(bot)).filter(([n, c]) => c > (had[n] ?? 0)).map(([n, c]) => `${c - (had[n] ?? 0)} ${n}`)
       fishCaught += Object.entries(inventory.counts(bot)).filter(([n]) => FISH.slice(0, 2).includes(n)).reduce((k, [n, c]) => k + Math.max(0, c - (had[n] ?? 0)), 0)

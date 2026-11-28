@@ -40,7 +40,7 @@ function buildWorldState (agent, ctx = {}) {
         position: { x: Math.round(e.position.x), y: Math.round(e.position.y), z: Math.round(e.position.z) }
       })
     }
-    if (e.name === 'item' && dist <= 8) {
+    if ((e.name === 'item' || e.name === 'item_entity') && dist <= 8) {
       try {
         const d = e.getDroppedItem?.()
         if (d?.name) nearbyDroppedItems.push({ item: d.name, count: d.count || 1, distance: dist })
