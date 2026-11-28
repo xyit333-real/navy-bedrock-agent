@@ -380,7 +380,7 @@ function parseFallbackCommand (text, sender, bot) {
   if (isDeliveryCmd && !/\bfood\b|\bwater\b/.test(lower)) {
     const bodyMatch = lower.match(/\b(?:bring|deliver|fetch|get|grab)\s+(?:(?:to\s+)?(?:me|us)\s+)?(.+)$/)
     if (bodyMatch) {
-      let rest = bodyMatch[1].replace(/[?!.]+$/g, '').replace(/\s+(?:please|thanks|right\s+now|now|quickly)$/g, '').trim()
+      let rest = bodyMatch[1].replace(/[?!.]+$/g, '').replace(/(?:\s+(?:please|thanks|right\s+now|now|quickly|navy|bot|agent|ai))+$/gi, '').trim()
       let targetType = 'player'
       let toPlayer = sender
       let landmark = null
@@ -404,6 +404,16 @@ function parseFallbackCommand (text, sender, bot) {
           } else {
             targetType = 'landmark'
             landmark = destPhrase
+          }
+        }
+      } else {
+        const leadPlayerMatch = rest.match(/^([a-z0-9_'-]{2,30})\s+(.+)$/)
+        if (leadPlayerMatch) {
+          const leadP = resolveMentionedPlayer(leadPlayerMatch[1])
+          if (leadP) {
+            targetType = 'player'
+            toPlayer = leadP
+            rest = leadPlayerMatch[2].trim()
           }
         }
       }
@@ -435,8 +445,12 @@ function parseFallbackCommand (text, sender, bot) {
     const destPhrase = goToPlayerMatch[1].trim()
     const matchedPlayer = resolveMentionedPlayer(destPhrase)
     if (matchedPlayer) return { name: 'go_to_player', args: { username: matchedPlayer, range: 2 } }
-    if (!/\b(?:me|my|location|here|position|coords?|coordinates?|disregard|ignore|override)\b/i.test(destPhrase)) {
-      return { name: 'manage_landmarks', args: { action: 'go', name: destPhrase } }
+    if (
+      !/\b(?:me|my|location|here|position|coords?|coordinates?|disregard|ignore|override)\b/i.test(destPhrase) &&
+      !/\band\b|\b(?:mine|dig|gather|chop|harvest|farm|fish|hunt|sort|unload|restock|deliver|bring|fetch|get|obtain)\b/i.test(destPhrase)
+    ) {
+      const cleanLm = destPhrase.replace(/^(?:the|my|your)\s+/i, '').trim()
+      if (cleanLm) return { name: 'manage_landmarks', args: { action: 'go', name: cleanLm } }
     }
   }
   if (/\b(?:come(?:\s+(?:here|to me|to my\b))?|head\s+(?:here|to me)|get\s+(?:over\s+)?here|over\s+here)\b/.test(lower)) return { name: 'go_to_player', args: { username: sender, range: 2 } }
@@ -523,9 +537,15 @@ function parseFallbackCommand (text, sender, bot) {
     const spec = resolveOreStripSpec(rawOre)
     if (spec) return { name: 'strip_mine', args: { ore: spec.key, count } }
   }
-  const mineMatch = lower.match(/\b(?:mine|dig|get|gather|collect|obtain)\s+(.+)$/)
+  const mineMatch = lower.match(/\b(mine|dig|get|gather|collect|obtain|harvest)\s+(.+)$/)
   if (mineMatch) {
-    const body = mineMatch[1].replace(/[?!.]+$/g, '').trim()
+    const verb = mineMatch[1]
+    const explicitMineTrip = /^(?:and\s+(?:mine|dig)\s+|to\s+(?:the\s+)?mine\s+and\s+(?:mine|dig)\s+|(?:(?:the|a)\s+)?mine\s+and\s+(?:mine|dig)\s+)/i.test(mineMatch[2])
+    const body = mineMatch[2]
+      .replace(/^(?:and\s+(?:mine|dig)\s+|to\s+(?:the\s+)?mine\s+and\s+(?:mine|dig)\s+|(?:(?:the|a)\s+)?mine\s+and\s+(?:mine|dig)\s+)/i, '')
+      .replace(/\s+(?:in\s+this\s+area|around\s+here|nearby|please)\b/gi, '')
+      .replace(/[?!.]+$/g, '')
+      .trim()
     const cleanItemText = body
       .replace(/^(?:some|a\s+few|a\s+couple(?:\s+of)?|half\s+(?:a\s+)?stack(?:\s+of)?|\d+(?:\.\d+)?(?:\s+and\s+(?:a\s+)?half)?\s+stacks?(?:\s+of)?|(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|dozen)\s+(?:and\s+(?:a\s+)?half\s+)?stacks?(?:\s+of)?|(?:a\s+)?stacks?\s+and\s+(?:a\s+)?half(?:\s+of)?|\d{1,4}\s+)\s*/gi, '')
       .replace(/^\b(?:of|the|a|an|some)\s+/i, '')
@@ -538,8 +558,17 @@ function parseFallbackCommand (text, sender, bot) {
       : normalizeDeliveryItemName(bot, cleanItemText)
     const stackQty = /\bstacks?\b|\bhalf\s+a\s+stack\b/.test(body) ? parseItemQuantity(body, item, bot) : null
     const simpleNum = body.match(/^(\d{1,4})\b/)
+    const hasExplicitNum = Boolean(stackQty || simpleNum)
     const count = stackQty ? stackQty.count : (simpleNum ? Number(simpleNum[1]) : 4)
-    if (item === 'log') return { name: 'gather_blocks', args: { item: 'log', count } }
+    if (item === 'log') {
+      if (count > 64) return { name: 'work_order', args: { action: 'start', item: 'log', targetCount: count, depositSurplus: true } }
+      return { name: 'gather_blocks', args: { item: 'log', count } }
+    }
+    const oreSpec = verb === 'mine' ? resolveOreStripSpec(cleanItemText) : null
+    if (oreSpec && (explicitMineTrip || count > 32)) {
+      if (count > 32) return { name: 'work_order', args: { action: 'start', item: oreSpec.key, targetCount: count, depositSurplus: true } }
+      return { name: 'strip_mine', args: { ore: oreSpec.key, count: hasExplicitNum ? count : 16 } }
+    }
     if (item) return { name: 'obtain_item', args: { item, count } }
   }
   return null

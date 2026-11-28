@@ -1212,4 +1212,47 @@ describe('Phase 4 lifecycle caps, cancellation, and WeakMap hooks', () => {
     assert.strictEqual(act2(), 2)
     assert.deepStrictEqual(bot2.entity.position.floored(), new Vec3(1676, 74, 1792))
   })
+
+  it('ignores player chat messages in Agent death-message detector while recording real death messages', async () => {
+    const { Agent } = require('../src/runner')
+    const navigateMod = require('../src/skills/navigate')
+    const origMovements = navigateMod.movements
+    navigateMod.movements = () => ({})
+    const bot = Object.assign(new EventEmitter(), {
+      username: 'NavyBench6484',
+      health: 20,
+      food: 20,
+      oxygenLevel: 20,
+      entity: { position: new Vec3(0, 64, 0) },
+      entities: {},
+      game: { gameMode: 'survival', dimension: 'overworld' },
+      inventory: { items: () => [], slots: [] },
+      registry: { blocksByName: {}, itemsByName: {} },
+      blockAt: () => ({ name: 'stone' }),
+      waitForChunksToLoad: async () => {},
+      waitForTicks: async () => {},
+      clearControlStates: () => {},
+      loadPlugin: () => {},
+      pathfinder: { setGoal: () => {}, setMovements: () => {} },
+      tool: {},
+      collectBlock: {},
+      armorManager: {},
+      pvp: {}
+    })
+    const agent = new Agent({ bot, autoEat: false, safety: false })
+    try {
+      await agent.start()
+      bot.emit('messagestr', '<NavyBench6484> Affirmative. Delivering a lava bucket to jank.')
+      bot.emit('messagestr', '<vinifishy> NavyBench6484 fell off?')
+      assert.strictEqual(agent.events.filter((e) => e.type === 'death-message').length, 0)
+
+      bot.emit('messagestr', 'NavyBench6484 tried to swim in lava')
+      const deathMsgs = agent.events.filter((e) => e.type === 'death-message')
+      assert.strictEqual(deathMsgs.length, 1)
+      assert.strictEqual(deathMsgs[0].msg, 'NavyBench6484 tried to swim in lava')
+    } finally {
+      await agent.stop().catch(() => {})
+      navigateMod.movements = origMovements
+    }
+  })
 })

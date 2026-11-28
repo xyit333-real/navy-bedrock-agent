@@ -886,7 +886,7 @@ describe('@bedboo/realm-ai skills & containers', () => {
       assert.ok(wLogs.some((l) => l.includes('[physics] WARN jump active while idle')))
 
       // Battery runs locator_persistence and stop_and_stillness in order and formats health telemetry
-      assert.strictEqual(BATTERY_TESTS.length, 10)
+      assert.strictEqual(BATTERY_TESTS.length, 14)
       const batCtrl = new BatSoakController({
         brain: wBrain,
         nextSurvivalStep,
@@ -912,7 +912,7 @@ describe('@bedboo/realm-ai skills & containers', () => {
       })
       assert.match(teleWithHealth, /chunk=\(6,6\)/)
       assert.match(teleWithHealth, /health=\{chunkRec:1,nearBot:4,physStalls:1/)
-      assert.match(teleWithHealth, /battery=2\/10\(pass:2,fail:0,skip:0\)/)
+      assert.match(teleWithHealth, /battery=2\/14\(pass:2,fail:0,skip:0\)/)
 
       // Fractional low HP (>0 and <0.05) displays as hp=0.1 instead of hp=0, and agent log e.msg increments noPaths
       wBot.health = 0.03

@@ -4,14 +4,34 @@ const inventory = require('@bedboo/agent/src/inventory')
 const survive = require('@bedboo/agent/src/skills/survive')
 const { isNight } = require('@bedboo/agent/src/skills/rest')
 const dig = require('@bedboo/agent/src/dig')
-const { BREED_FOODS, walkToPosition, underOpenSkyIgnoringTrees, isVeryDark, tidyInventory } = require('./skills')
-const { LOG_ITEMS, TOOL_TIER_ORDER: TIER_PREFIX_ORDER } = require('./skills/common')
+const navigate = require('@bedboo/agent/src/skills/navigate')
+const world = require('@bedboo/agent/src/world')
+const {
+  BREED_FOODS,
+  walkToPosition,
+  underOpenSkyIgnoringTrees,
+  isVeryDark,
+  tidyInventory,
+  scanArea,
+  buildSitrep,
+  whatCanICraft,
+  parseItemQuantity,
+  normalizeDeliveryItemName,
+  inferGatherStrategy,
+  resolveDeliveryChest,
+  depositItemToChest
+} = require('./skills')
+const { LOG_ITEMS, isLogItemName, TOOL_TIER_ORDER: TIER_PREFIX_ORDER } = require('./skills/common')
 const { discoverStorageContainers, scanStorageRoom, sortStorageRoom, unloadToStorageRoom } = require('./storage')
 const { classifyPhobia } = require('./quirks')
 
 const BATTERY_TESTS = [
   'locator_persistence',
   'stop_and_stillness',
+  'scout_sitrep_and_craft',
+  'landmark_save_go_cleanup',
+  'door_and_protected_transit',
+  'delivery_chest_and_stack_math',
   'chunk_border_walk_out',
   'chunk_border_walk_back',
   'inventory_declutter',
@@ -532,6 +552,110 @@ class SoakTestController {
         return record(pass ? 'pass' : 'fail', detail)
       }
 
+      if (testName === 'scout_sitrep_and_craft') {
+        const mem = this.brain?.memory
+        const scan = scanArea(this.brain.agent, { kind: 'summary', radius: 48, memory: mem })
+        const sitrep = buildSitrep(this.brain.agent, { activeTask: 'battery scout', memory: mem })
+        const craft = whatCanICraft(this.brain.agent, { item: 'torch', count: 4, includeStorage: true, memory: mem })
+        const stalls = delta('physicsStalls')
+        const pass = Boolean(scan?.ok && sitrep && craft?.ok) && stalls === 0
+        const detail = `biome=${scan?.biome || '?'} creatures=${scan?.creatureCount ?? 0} sitrepLen=${String(sitrep || '').length} canCraftTorch=${Boolean(craft?.canCraft)} stalls=${stalls}`
+        return record(pass ? 'pass' : 'fail', detail)
+      }
+
+      if (testName === 'landmark_save_go_cleanup') {
+        const testNameKey = '_battery_camp'
+        const wpTarget = this._pickOpenWalkTarget(bot, anchor, 18)
+        let saved = null
+        let wentOk = false
+        let goErr = ''
+        try {
+          const saveRes = await this.brain.executeTool('manage_landmarks', {
+            action: 'save',
+            name: testNameKey,
+            kind: 'landmark',
+            x: wpTarget.x,
+            y: wpTarget.y,
+            z: wpTarget.z
+          }, { signal })
+          saved = this.brain?.memory?.getLandmark?.(testNameKey, { dimension: bot.game?.dimension || 'overworld' })
+          if (saveRes?.ok && saved) {
+            const goRes = await this.brain.executeTool('manage_landmarks', {
+              action: 'go',
+              name: testNameKey
+            }, { signal }).catch((err) => {
+              if (signal?.aborted) throw err
+              goErr = err.message
+              return { ok: false }
+            })
+            wentOk = Boolean(goRes?.ok)
+          }
+        } finally {
+          await this.brain.executeTool('manage_landmarks', { action: 'remove', name: testNameKey }, { signal }).catch(() => {
+            this.brain?.memory?.removeLandmark?.(testNameKey)
+          })
+          await walkToPosition(this.brain.agent, anchor, { range: 5, goal: 'xz', timeout: 30000, signal, allowDigFallback: false }).catch(() => {})
+        }
+        const distTarget = bot.entity?.position ? distXZ(bot.entity.position, wpTarget) : 999
+        const pass = Boolean(saved && wentOk) && distTarget <= 12 && delta('physicsStalls') === 0
+        const detail = `saved=${Boolean(saved)} wentOk=${wentOk} distTarget=${distTarget.toFixed(1)}m removedAfter=${!this.brain?.memory?.getLandmark?.(testNameKey)}${goErr ? ` err="${goErr.slice(0, 50)}"` : ''}`
+        return record(pass ? 'pass' : 'fail', detail)
+      }
+
+      if (testName === 'door_and_protected_transit') {
+        const poplarRecognized = navigate.isDoorName('poplar_door') && navigate.isDoorName('oak_door') && !navigate.isDoorName('iron_door')
+        let moves = null
+        try {
+          if (bot.registry?.blocksByName?.water && bot.registry?.blocksByName?.lava) {
+            moves = navigate.movements(bot)
+          }
+        } catch {}
+        const blocksByName = bot.registry?.blocksByName || {}
+        const doorEntries = Object.values(blocksByName).filter((b) => b && navigate.isDoorName(b.name))
+        const allOpenable = !doorEntries.length || !moves?.openable || doorEntries.every((b) => moves.openable.has(b.id))
+        const inProtectedZone = Boolean(world.isProtected(bot, bot.entity.position.floored()))
+        let nearbyDoorCount = 0
+        if (doorEntries.length && typeof bot.findBlocks === 'function') {
+          nearbyDoorCount = bot.findBlocks({ matching: doorEntries.map((d) => d.id), maxDistance: 12, count: 16 }).length
+        }
+        const pass = poplarRecognized && allOpenable
+        const detail = `poplarDoor=${poplarRecognized} regDoors=${doorEntries.length} openableOk=${allOpenable} nearbyDoors=${nearbyDoorCount} inProtectedZone=${inProtectedZone}`
+        return record(pass ? 'pass' : 'fail', detail)
+      }
+
+      if (testName === 'delivery_chest_and_stack_math') {
+        const qGranite = parseItemQuantity('4 stacks of granite', 'granite', bot)?.count
+        const qHalf = parseItemQuantity('half a stack of torches', 'torch', bot)?.count
+        const qPearl = parseItemQuantity('2 stacks of ender_pearl', 'ender_pearl', bot)?.count
+        const normLog = normalizeDeliveryItemName(bot, 'logs')
+        const stratGranite = inferGatherStrategy(bot, 'granite')?.mode
+        const mathOk = qGranite === 256 && qHalf === 32 && qPearl === 32 && normLog === 'log' && stratGranite === 'mine_blocks'
+
+        let liveNote = 'mathOnly'
+        let chestOk = true
+        const nearbyChests = discoverStorageContainers(bot, { radius: 12 })
+        if (nearbyChests.length > 0 && typeof bot.openContainer === 'function') {
+          const safeStack = (bot.inventory?.items?.() || []).find((it) => it && it.count >= 2 && (it.name === 'cobblestone' || it.name === 'dirt' || (isLogItemName(it.name) && !/^stripped_/.test(it.name))))
+          if (safeStack) {
+            const target = resolveDeliveryChest(bot, { memory: this.brain.memory, radius: 12 })
+            if (target?.ok && target.pos) {
+              const dep = await depositItemToChest(this.brain.agent, target.pos, safeStack.name, 2, { signal }).catch((e) => ({ ok: false, error: e.message }))
+              chestOk = Boolean(dep?.ok && dep.moved === 2)
+              liveNote = `deposit2_${safeStack.name}=${dep?.moved ?? 0}@(${target.pos.x},${target.pos.y},${target.pos.z})`
+            } else {
+              liveNote = 'noResolvedChest'
+            }
+          } else {
+            liveNote = `chests=${nearbyChests.length}_no2SafeItem`
+          }
+        } else {
+          liveNote = 'noChestWithin12m'
+        }
+        const pass = mathOk && chestOk
+        const detail = `math=${mathOk} (4st=${qGranite},half=${qHalf},pearl=${qPearl},logs=${normLog},strat=${stratGranite}) live=${liveNote}`
+        return record(pass ? 'pass' : 'fail', detail)
+      }
+
       if (testName === 'chunk_border_walk_out') {
         let openSkyStart = true
         try { openSkyStart = underOpenSkyIgnoringTrees(bot) } catch {}
@@ -643,7 +767,7 @@ class SoakTestController {
         if (!openSky) return record('skip', 'underground (not under open sky)')
         const countLogs = () => {
           const c = inventory.counts(bot)
-          return LOG_ITEMS.reduce((s, n) => s + (c[n] || 0), 0)
+          return Object.entries(c).reduce((s, [n, cnt]) => s + ((isLogItemName(n) && !/^stripped_/.test(n)) ? cnt : 0), 0)
         }
         const logsBefore = countLogs()
         let gatherErr = ''

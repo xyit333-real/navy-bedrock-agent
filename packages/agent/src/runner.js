@@ -263,7 +263,7 @@ class Agent extends EventEmitter {
       lastHealth = bot.health
     })
     onBot('messagestr', (msg, position) => {
-      if (bot.username && msg.includes(bot.username) && /death|died|slain|killed|drown|burn|fell|suffocat|lava|blew|shot/i.test(msg)) this.event('death-message', { msg })
+      if (bot.username && !/^<[^>]+>\s/.test(msg) && msg.includes(bot.username) && /death|died|slain|killed|drown|burn|fell|suffocat|lava|blew|shot/i.test(msg)) this.event('death-message', { msg })
     })
     this._invTimer = setInterval(() => { if (bot.health > 0 && bot.entity) this._lastInventory = inventory.counts(bot) }, 2000)
     onBot('death', () => this.onDeath())

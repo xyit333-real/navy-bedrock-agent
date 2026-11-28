@@ -894,13 +894,18 @@ class MemoryStore {
     if (!qKey) return null
     const map = this.data.landmarks || {}
 
+    const direct = map[qKey]
+    if (direct && (!dimension || (direct.dimension || 'overworld') === dimension)) {
+      return { ...direct, ...(direct.chestPos ? { chestPos: { ...direct.chestPos } } : {}) }
+    }
+
     if (['storage', 'storage_room', 'chest_room', 'chests'].includes(qKey)) {
       const rc = this.data.storage?.roomCenter
       if (rc && Number.isFinite(rc.x) && (!dimension || (rc.dimension || 'overworld') === dimension)) {
         return { name: 'storage_room', x: Math.round(rc.x), y: Math.round(rc.y ?? 64), z: Math.round(rc.z), dimension: rc.dimension || 'overworld', kind: 'storage', virtual: true }
       }
     }
-    if (['home', 'home_bed', 'bed', 'spawn'].includes(qKey)) {
+    if (['home', 'house', 'home_bed', 'bed', 'spawn'].includes(qKey)) {
       const b = this.getLastBed()
       if (b && (!dimension || (b.dimension || 'overworld') === dimension)) {
         return { name: 'home_bed', x: b.x, y: b.y, z: b.z, dimension: b.dimension || 'overworld', kind: 'home', virtual: true }
@@ -919,10 +924,6 @@ class MemoryStore {
       }
     }
 
-    const direct = map[qKey]
-    if (direct && (!dimension || (direct.dimension || 'overworld') === dimension)) {
-      return { ...direct, ...(direct.chestPos ? { chestPos: { ...direct.chestPos } } : {}) }
-    }
     const candidates = Object.entries(map).filter(([, lm]) => lm && (!dimension || (lm.dimension || 'overworld') === dimension))
     const aliasHit = candidates.find(([, lm]) => (lm.aliases || []).some(a => normalizeLandmarkKey(a) === qKey))
     if (aliasHit) return { ...aliasHit[1], ...(aliasHit[1].chestPos ? { chestPos: { ...aliasHit[1].chestPos } } : {}) }
@@ -930,6 +931,23 @@ class MemoryStore {
     if (partial.length >= 1) {
       const lm = partial[0][1]
       return { ...lm, ...(lm.chestPos ? { chestPos: { ...lm.chestPos } } : {}) }
+    }
+    // Fall back to coordinate-bearing saved notes (e.g. remember(kind:"note", key:"house", value:"x:1700 y:79 z:1769"))
+    for (const [noteKey, noteVal] of Object.entries(this.data.notes || {})) {
+      const nKey = normalizeLandmarkKey(noteKey)
+      if (!nKey || !(nKey === qKey || nKey.includes(qKey) || qKey.includes(nKey))) continue
+      const m = String(noteVal || '').match(/x\s*[:=]?\s*(-?\d+(?:\.\d+)?)\s*(?:,\s*|\s+)y\s*[:=]?\s*(-?\d+(?:\.\d+)?)\s*(?:,\s*|\s+)z\s*[:=]?\s*(-?\d+(?:\.\d+)?)/i)
+      if (m) {
+        return {
+          name: noteKey,
+          x: Math.round(Number(m[1])),
+          y: Math.round(Number(m[2])),
+          z: Math.round(Number(m[3])),
+          dimension: dimension || 'overworld',
+          kind: 'landmark',
+          virtual: true
+        }
+      }
     }
     return null
   }

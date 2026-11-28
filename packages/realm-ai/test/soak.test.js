@@ -952,4 +952,78 @@ describe('@bedboo/realm-ai soak & locator', () => {
       fs.rmSync(woMem, { force: true })
     }
   })
+
+  it('includes v1.7.x scout, landmark, door, and delivery tests in standalone BATTERY_TESTS', async () => {
+    const { SoakTestController, BATTERY_TESTS } = require('../src/soak')
+    const { Vec3 } = require('vec3')
+    assert.ok(BATTERY_TESTS.includes('scout_sitrep_and_craft'))
+    assert.ok(BATTERY_TESTS.includes('landmark_save_go_cleanup'))
+    assert.ok(BATTERY_TESTS.includes('door_and_protected_transit'))
+    assert.ok(BATTERY_TESTS.includes('delivery_chest_and_stack_math'))
+    assert.strictEqual(BATTERY_TESTS.length, 14)
+
+    const memPath = path.join(os.tmpdir(), `realm-ai-battery-v172-${Date.now()}.json`)
+    try {
+      const mem = new MemoryStore(memPath)
+      const chestKey = '102,64,100'
+      const chestItems = []
+      const bot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(100, 64, 100), yaw: 0, pitch: 0 },
+        entities: {},
+        inventory: {
+          items: () => [{ name: 'cobblestone', type: 'cobblestone', count: 8, slot: 9, stackSize: 64 }, { name: 'oak_log', type: 'oak_log', count: 4, slot: 10, stackSize: 64 }],
+          slots: [],
+          emptySlotCount: () => 34
+        },
+        registry: {
+          blocksByName: {
+            chest: { id: 54, name: 'chest', boundingBox: 'block' },
+            poplar_door: { id: 500, name: 'poplar_door', boundingBox: 'block' }
+          },
+          itemsByName: {
+            torch: { id: 50, name: 'torch', stackSize: 64 },
+            cobblestone: { id: 4, name: 'cobblestone', stackSize: 64 },
+            ender_pearl: { id: 368, name: 'ender_pearl', stackSize: 16 }
+          },
+          biomes: { 1: { name: 'plains' } }
+        },
+        recipesFor: () => [{ result: { count: 4 }, inShape: [['coal'], ['stick']] }],
+        findBlocks: () => [new Vec3(102, 64, 100)],
+        blockAt: (p) => {
+          const k = `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`
+          if (k === chestKey) return { id: 54, name: 'chest', position: new Vec3(102, 64, 100), boundingBox: 'block', biome: { name: 'plains' } }
+          return { name: Math.floor(p.y) < 64 ? 'stone' : 'air', position: p, boundingBox: Math.floor(p.y) < 64 ? 'block' : 'empty', biome: { name: 'plains' } }
+        },
+        openContainer: async () => ({
+          inventoryStart: 27,
+          slots: new Array(63).fill(null),
+          containerItems: () => chestItems,
+          deposit: async (type, _meta, count) => {
+            chestItems.push({ name: type, type, count })
+            const cur = bot.inventory.items()
+            const st = cur.find(i => i.name === type)
+            if (st) st.count -= count
+          },
+          close: async () => {}
+        })
+      }
+      const brain = new RealmBrain({
+        agent: { bot, _memory: mem, _abortTask: () => {} },
+        llm: { configured: false },
+        memory: mem,
+        config: { autonomousPlay: false, joinGreeting: false },
+        log: () => {}
+      })
+      const ctrl = new SoakTestController({ brain, batteryMode: true, log: () => {} })
+
+      for (const t of ['scout_sitrep_and_craft', 'door_and_protected_transit', 'delivery_chest_and_stack_math']) {
+        const res = await ctrl._runBatteryTest(t, bot, new AbortController().signal)
+        assert.strictEqual(res.ok, true, `${t} must pass in mock battery run: ${res.note}`)
+        assert.strictEqual(ctrl.batteryResults.get(t)?.status, 'pass')
+      }
+    } finally {
+      fs.rmSync(memPath, { force: true })
+    }
+  })
 })

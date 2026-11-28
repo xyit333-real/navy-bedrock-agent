@@ -1084,4 +1084,139 @@ describe('@bedboo/realm-ai chat, config & LLM', () => {
       fs.rmSync(memPath, { force: true })
     }
   })
+
+  it('prevents say-only action ghosting, fixes delivery/mine fallback routes, preserves command mode across stop+walk, and remaps chest presets (v1.7.2)', async () => {
+    const { Vec3 } = require('vec3')
+    const { executeTool } = require('../src/tool_executor')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    navigateMod.ensurePathfinder = () => {}
+    navigateMod.movements = () => ({ canDig: false, exclusionAreasBreak: [], exclusionAreasPlace: [], exclusionAreasStep: [] })
+    const bot = Object.assign(new EventEmitter(), {
+      username: 'NavyBench6484',
+      health: 20,
+      food: 20,
+      game: { dimension: 'overworld' },
+      time: { timeOfDay: 1000 },
+      entity: { position: new Vec3(1665, 74, 1785), yaw: 0, pitch: 0 },
+      entities: {
+        1: { id: 1, type: 'player', username: 'jankboteko1153', position: new Vec3(1670, 74, 1785) }
+      },
+      players: {
+        vinifishy: { username: 'vinifishy', entity: { position: new Vec3(1666, 74, 1785) } },
+        jankboteko1153: { username: 'jankboteko1153', entity: { position: new Vec3(1670, 74, 1785) } }
+      },
+      inventory: {
+        items: () => [],
+        slots: [],
+        emptySlotCount: () => 36
+      },
+      registry: { blocksByName: { chest: { id: 54, name: 'chest', boundingBox: 'block' } }, itemsByName: {} },
+      findBlocks: () => [new Vec3(1666, 74, 1785)],
+      blockAt: (p) => {
+        if (Math.floor(p.x) === 1666 && Math.floor(p.y) === 74 && Math.floor(p.z) === 1785) {
+          return { id: 54, name: 'chest', position: new Vec3(1666, 74, 1785), boundingBox: 'block' }
+        }
+        return { id: 0, name: 'air', position: p, boundingBox: 'empty' }
+      },
+      openContainer: async () => ({
+        inventoryStart: 27,
+        slots: new Array(63).fill(null),
+        containerItems: () => [{ name: 'iron_pickaxe', type: 'iron_pickaxe', count: 1, metadata: 0, stackSize: 1 }],
+        withdraw: async () => {},
+        close: async () => {}
+      }),
+      pathfinder: { setGoal: () => {}, setMovements: () => {} },
+      clearControlStates: () => {},
+      chat: () => {}
+    })
+
+    // 1. Fallback routing fixes from live session
+    assert.deepStrictEqual(
+      parseFallbackCommand('bring jank a stack of poplar planks navy', 'vinifishy', bot),
+      { name: 'deliver_item', args: { item: 'poplar_planks', count: 64, targetType: 'player', toPlayer: 'jankboteko1153' } }
+    )
+    assert.deepStrictEqual(
+      parseFallbackCommand('go to the mine and mine coal', 'vinifishy', bot),
+      { name: 'strip_mine', args: { ore: 'coal', count: 16 } }
+    )
+    assert.deepStrictEqual(
+      parseFallbackCommand('harvest 4 stacks of log in this area', 'vinifishy', bot),
+      { name: 'work_order', args: { action: 'start', item: 'log', targetCount: 256, depositSurplus: true } }
+    )
+    assert.deepStrictEqual(
+      parseFallbackCommand('go to the storage room', 'vinifishy', bot),
+      { name: 'manage_landmarks', args: { action: 'go', name: 'storage room' } }
+    )
+
+    // 2. Unmatched say-only action promise ("Affirmative. Obtaining 2 iron axes.") continues to step 1 so LLM calls the tool
+    const memPath = path.join(os.tmpdir(), `realm-ai-v172-chat-${Date.now()}.json`)
+    try {
+      const mem = new MemoryStore(memPath)
+      let llmTurn = 0
+      const toolCalls = []
+      const modesSeen = []
+      const brain = new RealmBrain({
+        agent: { bot, _abortTask: () => {} },
+        llm: {
+          configured: true,
+          complete: async ({ messages }) => {
+            llmTurn++
+            if (llmTurn === 1) {
+              return { text: '', calls: [{ id: 's1', name: 'say', args: { message: 'Affirmative. Obtaining 2 iron axes.' } }] }
+            }
+            if (llmTurn === 2) {
+              assert.ok(messages.some(m => m.role === 'user' && /without calling any action tool/i.test(m.content || '')))
+              return { text: '', calls: [{ id: 'a1', name: 'obtain_item', args: { item: 'iron_axe', count: 2 } }] }
+            }
+            if (llmTurn === 3) {
+              return { text: 'Obtained 2 iron axes.', calls: [] }
+            }
+            if (llmTurn === 4) {
+              return {
+                text: '',
+                calls: [
+                  { id: 'st1', name: 'stop_current_task', args: {} },
+                  { id: 'gp1', name: 'go_to_position', args: { x: 1702, y: 79, z: 1769 } }
+                ]
+              }
+            }
+            return { text: '', calls: [] }
+          }
+        },
+        memory: mem,
+        config: { autonomousPlay: false, joinGreeting: false, botTrigger: 'navy', owners: [] },
+        log: () => {}
+      })
+      const origExec = brain.executeTool.bind(brain)
+      brain.executeTool = async (name, args, ctx) => {
+        toolCalls.push({ name, args })
+        if (name === 'go_to_position') {
+          modesSeen.push(brain.mode)
+          return { ok: true, reached: true }
+        }
+        if (name === 'obtain_item') return { ok: true, item: args.item, count: args.count }
+        return origExec(name, args, ctx)
+      }
+      brain.start()
+
+      await brain.executeCommand('vinifishy', 'navy make sure you carry 2 iron axes in your inventory')
+      assert.strictEqual(llmTurn, 3, 'must continue to step 1 for action tool after unmatched Affirmative say-only reply')
+      assert.ok(toolCalls.some(c => c.name === 'obtain_item' && c.args.item === 'iron_axe' && c.args.count === 2))
+
+      // 3. stop_current_task + go_to_position in the same turn switches mode back to 'command' so tether cannot abort walk home
+      await brain.executeCommand('vinifishy', 'navy end your mining work order and go home')
+      assert.deepStrictEqual(modesSeen, ['command'])
+
+      // 4. chest_interact({ action: 'withdraw', chest: 'essentials' }) remaps preset to item: 'essentials'
+      const chestRes = await executeTool(brain, 'chest_interact', { action: 'withdraw', chest: 'essentials' }, { sender: 'vinifishy' })
+      assert.strictEqual(chestRes.mode, 'essentials')
+      brain.stop()
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      fs.rmSync(memPath, { force: true })
+    }
+  })
 })

@@ -628,4 +628,63 @@ describe('@bedboo/realm-ai v1.7.0 co-op delivery, scout & transit', () => {
       cleanup()
     }
   })
+
+  it('mirrors coord notes into landmarks and avoids surface mineEntrance Y=96 when strip-mining underground (v1.7.2)', async () => {
+    const { mem, cleanup } = makeTempMem()
+    const { executeTool } = require('../src/tool_executor')
+    const { stripMine } = require('../src/skills')
+    const origEnsure = navigateAgent.ensurePathfinder
+    const origMoves = navigateAgent.movements
+    navigateAgent.ensurePathfinder = () => {}
+    navigateAgent.movements = () => ({ canDig: false, exclusionAreasBreak: [], exclusionAreasPlace: [], exclusionAreasStep: [] })
+    try {
+      const bot = createMockBot({
+        pos: new Vec3(1630, 16, 1797),
+        initialInv: [{ name: 'iron_pickaxe', count: 1 }]
+      })
+      bot.canDigBlock = () => false
+      const brain = new RealmBrain({
+        agent: { bot, _abortTask: () => {} },
+        llm: { configured: false },
+        memory: mem,
+        config: { autonomousPlay: false, joinGreeting: false },
+        log: () => {}
+      })
+
+      // 1. remember(kind:"note", key:"house", value:"x:1700 y:79 z:1769") mirrors into landmarks and resolves before lastBed
+      mem.setLastBed({ x: 1702, y: 79, z: 1769, dimension: 'overworld' })
+      const remRes = await executeTool(brain, 'remember', {
+        kind: 'note',
+        key: 'house',
+        value: 'x:1700 y:79 z:1769'
+      }, { sender: 'vinifishy' })
+      assert.strictEqual(remRes.ok, true)
+      assert.strictEqual(mem.getLandmark('house')?.x, 1700)
+      assert.strictEqual(mem.getLandmark('house')?.y, 79)
+      assert.strictEqual(mem.getLandmark('house')?.z, 1769)
+
+      // 2. stripMine(ore: 'any') at Y=16 with surface mineEntrance Y=96 never ascends toward Y=96
+      const logs = []
+      const res = await stripMine(
+        {
+          bot,
+          _memory: mem,
+          event: (_t, d) => { if (d?.msg) logs.push(d.msg) }
+        },
+        {
+          ore: 'any',
+          count: 1,
+          maxLength: 2,
+          mineEntrance: { x: 1615, y: 96, z: 1795, dimension: 'overworld' },
+          supplyChest: { x: 1630, y: 16, z: 1797, dimension: 'overworld' }
+        }
+      )
+      assert.ok(!logs.some(m => /target Y=96/i.test(m)), `Must not target surface mineEntrance Y=96, got logs: ${JSON.stringify(logs)}`)
+      assert.ok(res)
+    } finally {
+      navigateAgent.ensurePathfinder = origEnsure
+      navigateAgent.movements = origMoves
+      cleanup()
+    }
+  })
 })

@@ -641,7 +641,11 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         let tx = args.x
         let ty = args.y
         let tz = args.z
-        const chestHint = String(args.chest || '').trim().toLowerCase()
+        const CHEST_ITEM_PRESETS = new Set(['essentials', 'essential', 'basic', 'basics', 'kit', 'gear', 'tools', 'supplies', 'mining_kit', 'food', 'rations', 'surplus', 'all'])
+        const rawChestHint = String(args.chest || '').trim().toLowerCase()
+        const remappedPreset = (!args.item && CHEST_ITEM_PRESETS.has(rawChestHint)) ? rawChestHint : null
+        const chestHint = remappedPreset ? 'nearest' : rawChestHint
+        const effectiveItem = args.item ?? remappedPreset ?? 'all'
         const supplyChest = brain.getMineSupplyChest()
         const homeChest = brain.getHomeChest()
         if (!Number.isFinite(tx) && (chestHint === 'dump' || chestHint === 'copper')) {
@@ -673,13 +677,13 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           const nearbySupply = nearby.find(c => /navy\s*supply/i.test(c.sign?.rawText || ''))
           const curY = bot.entity.position.y
           const supplyNear = supplyChest && Math.hypot(supplyChest.x - bot.entity.position.x, supplyChest.z - bot.entity.position.z) <= 24 && Math.abs((supplyChest.y ?? curY) - curY) <= 12
-          const wantsKit = ['essentials', 'mining_kit', 'food', 'surplus', 'mined_valuables', 'mined_ores', 'ores_and_gems'].includes(String(args.item || '').toLowerCase())
+          const wantsKit = ['essentials', 'mining_kit', 'food', 'surplus', 'mined_valuables', 'mined_ores', 'ores_and_gems'].includes(String(effectiveItem).toLowerCase())
           if (nearbySupply) {
             const sp = nearbySupply.primaryPos || nearbySupply.pos
             tx = sp.x
             ty = sp.y
             tz = sp.z
-          } else if (supplyChest && (supplyNear || (curY <= 32 && ['essentials', 'mining_kit', 'food', 'mined_valuables', 'mined_ores', 'ores_and_gems'].includes(String(args.item || '').toLowerCase())))) {
+          } else if (supplyChest && (supplyNear || (curY <= 32 && ['essentials', 'mining_kit', 'food', 'mined_valuables', 'mined_ores', 'ores_and_gems'].includes(String(effectiveItem).toLowerCase())))) {
             tx = supplyChest.x
             ty = supplyChest.y
             tz = supplyChest.z
@@ -690,7 +694,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           }
         }
         const actLower = String(args.action ?? 'inspect').toLowerCase()
-        const itemLower = String(args.item ?? 'all').toLowerCase().trim()
+        const itemLower = String(effectiveItem).toLowerCase().trim()
         const isResupplyMode = actLower === 'withdraw' && ['essentials', 'essential', 'basic', 'basics', 'kit', 'gear', 'tools', 'supplies', 'mining_kit', 'food', 'rations'].includes(itemLower)
         const invBefore = isResupplyMode ? inventory.counts(bot) : null
 
@@ -716,7 +720,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           ? { ok: false, action: 'withdraw', mode: itemLower, withdrew: {} }
           : await containerAction(agent, {
             action: args.action ?? 'inspect',
-            item: args.item ?? 'all',
+            item: effectiveItem,
             count: args.count,
             x: tx,
             y: ty,
@@ -767,7 +771,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           if (skipFarSupplyDetour && !res.ok && Number.isFinite(tx)) {
             res = await containerAction(agent, {
               action: args.action ?? 'inspect',
-              item: args.item ?? 'all',
+              item: effectiveItem,
               count: args.count,
               x: tx,
               y: ty,
@@ -1003,9 +1007,29 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           })
         }
       }
+      let savedLandmark = null
+      const noteCoords = args.kind !== 'nickname' && args.kind !== 'rule'
+        ? extractCoordsFromText(String(args.value || ''))
+        : null
+      if (
+        noteCoords &&
+        args.key &&
+        !/^(?:proximity|door)_protocol$/i.test(String(args.key)) &&
+        typeof brain.memory?.saveLandmark === 'function'
+      ) {
+        savedLandmark = brain.memory.saveLandmark({
+          name: args.key,
+          x: noteCoords.x,
+          y: noteCoords.y ?? (bot?.entity?.position?.y ?? 64),
+          z: noteCoords.z,
+          dimension: bot?.game?.dimension || 'overworld',
+          owner: sender || null
+        })
+      }
       return {
         ok: true,
         remembered: { kind: args.kind, key: args.key, value: args.value },
+        ...(savedLandmark ? { landmark: savedLandmark } : {}),
         ...(spawnClaim ? { spawnClaim } : {}),
         ...(mineEntrance ? { mineEntrance } : {}),
         ...(brain.memory.getMineSupplyChest?.() && /(?:supply|mining)[_\s-]*chest/i.test(combined) ? { mineSupplyChest: brain.memory.getMineSupplyChest() } : {})

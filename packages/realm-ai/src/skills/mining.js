@@ -997,12 +997,18 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
   const sameLevelSupplyY = (validSupplyChest && Number.isFinite(validSupplyChest.y) && Math.abs(bot.entity.position.y - validSupplyChest.y) <= 16)
     ? Math.round(validSupplyChest.y)
     : null
-  const sameLevelEntranceY = (mineEntrance && Number.isFinite(mineEntrance.y) && Math.abs(bot.entity.position.y - mineEntrance.y) <= 20)
+  const undergroundSupplyY = (validSupplyChest && Number.isFinite(validSupplyChest.y) && validSupplyChest.y < 48)
+    ? Math.round(validSupplyChest.y)
+    : null
+  const undergroundEntranceY = (mineEntrance && Number.isFinite(mineEntrance.y) && mineEntrance.y < 48)
     ? Math.round(mineEntrance.y)
+    : null
+  const sameLevelEntranceY = (undergroundEntranceY !== null && Math.abs(bot.entity.position.y - undergroundEntranceY) <= 20)
+    ? undergroundEntranceY
     : null
   const goalY = (targetY !== undefined && targetY !== null && targetY !== '' && Number.isFinite(Number(targetY)))
     ? Math.round(Number(targetY))
-    : (spec.targetY ?? sameLevelSupplyY ?? sameLevelEntranceY ?? (bot.entity.position.y < 40 ? Math.round(bot.entity.position.y) : (mineEntrance?.y ?? validSupplyChest?.y ?? Math.round(bot.entity.position.y))))
+    : (spec.targetY ?? sameLevelSupplyY ?? sameLevelEntranceY ?? (bot.entity.position.y < 40 ? Math.round(bot.entity.position.y) : (undergroundSupplyY ?? undergroundEntranceY ?? 16)))
 
   setPreserveOrePickaxe(bot, preserveIronForOre)
   try {

@@ -1369,6 +1369,8 @@ class RealmBrain {
             if (reply.calls.some(c => c.name === 'say') || reply.text) saidForStop = true
           } else {
             if (call.name !== 'say' && call.name !== 'remember') {
+              this.mode = 'command'
+              ranStopTask = false
               this._holdPosition = false
               if (!this.preferredFollowTarget || !this.resolveOnlinePlayer(this.preferredFollowTarget)) {
                 this.preferredFollowTarget = username
@@ -1469,7 +1471,7 @@ class RealmBrain {
         if (!hadNonSayTool && saidSomething) {
           if (step === 0) {
             const saidText = reply.calls.filter(c => c.name === 'say').map(c => c.args?.message || '').join(' ')
-            const promisesAction = /\b(?:heading|moving|en route|on my way|going to|coming to|following|guarding|starting|mining|gathering|chopping|farming|sorting|unloading|depositing|fetching|restocking|withdrawing|registering|saving|recording|acknowledged|halting|stopping|pausing|standing by|holding|searching|scanning|locating)\b/i.test(saidText)
+            const promisesAction = /\b(?:affirmative|heading|moving|en route|on my way|going to|coming to|walking|navigating|proceeding|delivering|bringing|initiating|obtaining|crafting|following|guarding|starting|mining|gathering|chopping|harvesting|farming|sorting|unloading|depositing|fetching|restocking|withdrawing|registering|saving|recording|acknowledged|halting|stopping|pausing|standing by|holding|searching|scanning|locating|returning|sleeping|resting)\b/i.test(saidText)
             const fbRaw = parseFallbackCommand(command, username, this.agent.bot)
             const fb = (fbRaw?.name === 'stop_current_task' || promisesAction) ? fbRaw : null
             if (fb && fb.name !== 'say') {
@@ -1500,6 +1502,13 @@ class RealmBrain {
                   this.saySafe(summarizeFallbackResult(fb.name, fbRes))
                 }
               }
+            } else if (!fb && promisesAction && !isReadOnlyQuery(command) && this.llm?.configured !== false) {
+              this.log('[brain] Say-only action promise without fallback match; prompting LLM for action tool on next step')
+              messages.push({
+                role: 'user',
+                content: 'You sent a chat acknowledgement without calling any action tool. Now invoke the required action tool (deliver_item, work_order, obtain_item, chest_interact, go_to_player, go_to_position, manage_landmarks, strip_mine, gather_blocks, etc.) without repeating say. If no action is needed, reply with plain text and no tool calls.'
+              })
+              continue
             }
           }
           break
