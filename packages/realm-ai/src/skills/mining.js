@@ -56,8 +56,11 @@ async function terraformArea (agent, { mode = 'flatten', width, length, height, 
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
 
   const act = String(mode || 'flatten').trim().toLowerCase()
+  if (['quarry', 'pit', 'shaft'].includes(act)) {
+    return digQuarry(agent, { width, length, x, y, z, signal })
+  }
   if (!['clear', 'excavate', 'flatten', 'level', 'tunnel', 'fill'].includes(act)) {
-    return { ok: false, error: `Unsupported terraform mode "${mode}". Use clear, flatten, tunnel, or fill.` }
+    return { ok: false, error: `Unsupported terraform mode "${mode}". Use clear, flatten, tunnel, fill, or quarry.` }
   }
 
   const origin = (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z))
@@ -1964,11 +1967,375 @@ async function findSpawner (agent, {
   }
 }
 
+/**
+ * Ordered clockwise perimeter coordinates around [minX..maxX] x [minZ..maxZ] for a continuous quarry spiral staircase.
+ */
+function buildQuarryPerimeter (minX, maxX, minZ, maxZ) {
+  const ring = []
+  for (let x = minX; x <= maxX; x++) ring.push({ x, z: minZ })
+  for (let z = minZ + 1; z <= maxZ; z++) ring.push({ x: maxX, z })
+  for (let x = maxX - 1; x >= minX; x--) ring.push({ x, z: maxZ })
+  for (let z = maxZ - 1; z >= minZ + 1; z--) ring.push({ x: minX, z })
+  return ring
+}
+
+/**
+ * Excavate a downward open-pit mine / quarry layer by layer with a walkable perimeter spiral staircase.
+ */
+async function digQuarry (agent, {
+  width = 9,
+  length = width,
+  x,
+  y,
+  z,
+  topY: rawTopY,
+  currentY: rawCurrentY,
+  targetY: rawTargetY,
+  depth,
+  staircase = true,
+  block,
+  maxBlocks = 160,
+  timeoutMs = 180000,
+  signal
+} = {}) {
+  const bot = agent?.bot
+  if (!bot?.entity?.position) return { ok: false, error: 'Bot is not spawned.' }
+
+  const w = clampInt(width, 3, 16, 9)
+  const len = clampInt(length, 3, 16, w)
+  const origin = (Number.isFinite(Number(x)) && Number.isFinite(Number(y)) && Number.isFinite(Number(z)))
+    ? new Vec3(Math.floor(Number(x)), Math.floor(Number(y)), Math.floor(Number(z)))
+    : bot.entity.position.floored()
+
+  const topY = Number.isFinite(Number(rawTopY)) ? Math.floor(Number(rawTopY)) : origin.y - 1
+  const currentY = Number.isFinite(Number(rawCurrentY)) ? Math.floor(Number(rawCurrentY)) : topY
+  const targetY = Number.isFinite(Number(rawTargetY))
+    ? clampInt(Number(rawTargetY), -59, topY, -58)
+    : (Number.isFinite(Number(depth))
+        ? Math.max(-59, topY - clampInt(Number(depth), 1, 200, 32) + 1)
+        : Math.max(-59, Math.min(topY, -58)))
+
+  if (currentY < targetY) {
+    return {
+      ok: true,
+      completed: true,
+      width: w,
+      length: len,
+      origin: { x: origin.x, y: origin.y, z: origin.z },
+      topY,
+      currentY,
+      targetY,
+      staircase: Boolean(staircase),
+      dug: 0,
+      layersCleared: 0,
+      skippedStructure: 0,
+      skippedUnsafe: 0,
+      skippedUnreachable: 0,
+      stoppedReason: 'completed'
+    }
+  }
+
+  const minX = origin.x - Math.floor((w - 1) / 2)
+  const maxX = origin.x + Math.floor(w / 2)
+  const minZ = origin.z - Math.floor((len - 1) / 2)
+  const maxZ = origin.z + Math.floor(len / 2)
+  const useStair = staircase !== false && w >= 3 && len >= 3
+  const ring = useStair ? buildQuarryPerimeter(minX, maxX, minZ, maxZ) : []
+  const stairCellForY = (yPos) => {
+    if (!ring.length) return null
+    const idx = Math.max(0, topY - yPos) % ring.length
+    return ring[idx]
+  }
+
+  if (currentY === topY) {
+    let protectedCount = 0
+    for (let px = minX; px <= maxX; px++) {
+      for (let pz = minZ; pz <= maxZ; pz++) {
+        const p = new Vec3(px, topY, pz)
+        const b = bot.blockAt?.(p)
+        if (world.isProtected(bot, p) || (b && (navigate.isStructureBlock(b.name) || world.PROTECTED.has(b.name)))) {
+          protectedCount++
+        }
+      }
+    }
+    if (protectedCount >= Math.ceil(w * len * 0.5)) {
+      return {
+        ok: false,
+        completed: false,
+        width: w,
+        length: len,
+        origin: { x: origin.x, y: origin.y, z: origin.z },
+        topY,
+        currentY,
+        targetY,
+        staircase: useStair,
+        dug: 0,
+        layersCleared: 0,
+        skippedStructure: protectedCount,
+        skippedUnsafe: 0,
+        skippedUnreachable: 0,
+        stoppedReason: 'protected_zone',
+        error: 'Quarry footprint overlaps a protected zone or player structure. Move outside the protected area and try again.'
+      }
+    }
+  }
+
+  if (bestPickaxeTierRank(bot) < 1 && currentY < 60) {
+    return {
+      ok: false,
+      completed: false,
+      width: w,
+      length: len,
+      origin: { x: origin.x, y: origin.y, z: origin.z },
+      topY,
+      currentY,
+      targetY,
+      staircase: useStair,
+      dug: 0,
+      layersCleared: 0,
+      skippedStructure: 0,
+      skippedUnsafe: 0,
+      skippedUnreachable: 0,
+      stoppedReason: 'pickaxe_depleted',
+      error: 'No pickaxe available for quarry excavation.'
+    }
+  }
+
+  const walkMoves = createWalkMovements(bot)
+  const deadline = Date.now() + Math.max(15000, timeoutMs)
+  const blockBudget = Math.max(16, Math.min(500, Math.round(Number(maxBlocks) || 160)))
+  let dug = 0
+  let layersCleared = 0
+  let skippedStructure = 0
+  let skippedUnsafe = 0
+  let skippedUnreachable = 0
+  let stoppedReason = null
+  let resumeY = currentY
+
+  const freeSlotsNow = () => (typeof bot.inventory?.emptySlotCount === 'function'
+    ? bot.inventory.emptySlotCount()
+    : inventory.freeSlots(bot))
+
+  const moveNearQuarryCell = async (pos, maxRange = 4.2) => {
+    if (bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5)) <= maxRange) return true
+    try {
+      await navigate.goto(bot, new goals.GoalNear(pos.x, pos.y + 1, pos.z, 3), {
+        signal,
+        movements: walkMoves,
+        timeout: 4500,
+        attempts: 0,
+        legs: false,
+        escape: false,
+        allowUnstick: false
+      })
+    } catch {}
+    return bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5)) <= 4.6
+  }
+
+  const canDigQuarryCell = (p, { countSkips = true, stairAbove = null } = {}) => {
+    const b = bot.blockAt?.(p)
+    if (!b || world.isPassable(b) || b.diggable === false || b.name === 'bedrock') return false
+    if (world.isLiquid(b) || world.lavaAround(bot, p)) {
+      if (countSkips) skippedUnsafe++
+      return false
+    }
+    if (world.isProtected(bot, p) || navigate.isStructureBlock(b.name) || world.PROTECTED.has(b.name)) {
+      if (countSkips) skippedStructure++
+      return false
+    }
+    if (!world.safeToDig(bot, p)) {
+      if (countSkips) skippedUnsafe++
+      return false
+    }
+    if (stairAbove && p.x === stairAbove.x && p.z === stairAbove.z) {
+      const above = bot.blockAt?.(p.offset(0, 1, 0))
+      if (above && world.isFalling(above)) {
+        if (countSkips) skippedUnsafe++
+        return false
+      }
+    }
+    return true
+  }
+
+  for (let yPos = currentY; yPos >= targetY; yPos--) {
+    if (signal?.aborted) { stoppedReason = 'aborted'; break }
+    if (Date.now() >= deadline) { stoppedReason = 'timeout'; break }
+    if (dug >= blockBudget) { stoppedReason = 'batch_limit'; break }
+    if (freeSlotsNow() <= 2) {
+      await inventory.makeRoom(bot, { min: 2, target: 4 }).catch(() => {})
+      if (freeSlotsNow() <= 2) {
+        stoppedReason = 'inventory_full'
+        break
+      }
+    }
+
+    const stair = stairCellForY(yPos)
+    const stairAbove = stairCellForY(yPos + 1)
+
+    // Keep the perimeter staircase tread continuous even across natural caves or gaps
+    if (stair && typeof bot.placeBlock === 'function') {
+      const stairPos = new Vec3(stair.x, yPos, stair.z)
+      const sb = bot.blockAt?.(stairPos)
+      if (sb && (world.isPassable(sb) || world.isLiquid(sb)) && !world.isProtected(bot, stairPos)) {
+        const filler = pickFillerItem(bot, block)
+        const pr = filler ? findPlacementRef(bot, stairPos) : null
+        if (filler && pr && (await moveNearQuarryCell(stairPos, 4.0))) {
+          await bot.equip(filler, 'hand').catch(() => {})
+          await bot.placeBlock(pr.ref, pr.face).catch(() => {})
+        }
+      }
+    }
+
+    const layerTargets = []
+    for (let px = minX; px <= maxX; px++) {
+      for (let pz = minZ; pz <= maxZ; pz++) {
+        if (stair && px === stair.x && pz === stair.z) continue
+        const p = new Vec3(px, yPos, pz)
+        if (canDigQuarryCell(p, { countSkips: true, stairAbove })) {
+          layerTargets.push(p)
+        }
+      }
+    }
+
+    let layerAbortedEarly = false
+    if (layerTargets.length > 0) {
+      const feet = bot.entity.position.floored()
+      layerTargets.sort((a, b) => {
+        const aUnder = (a.x === feet.x && a.z === feet.z && feet.y === yPos + 1) ? 1 : 0
+        const bUnder = (b.x === feet.x && b.z === feet.z && feet.y === yPos + 1) ? 1 : 0
+        if (aUnder !== bUnder) return aUnder - bUnder
+        const da = Math.hypot(a.x - bot.entity.position.x, a.z - bot.entity.position.z)
+        const db = Math.hypot(b.x - bot.entity.position.x, b.z - bot.entity.position.z)
+        return da - db
+      })
+
+      for (const p of layerTargets) {
+        if (signal?.aborted) { stoppedReason = 'aborted'; layerAbortedEarly = true; break }
+        if (Date.now() >= deadline) { stoppedReason = 'timeout'; layerAbortedEarly = true; break }
+        if (dug >= blockBudget) { stoppedReason = 'batch_limit'; layerAbortedEarly = true; break }
+        if (agent.safety?.busy) await agent.safety.idle(signal).catch(() => {})
+        if (dug > 0 && dug % 12 === 0 && freeSlotsNow() <= 2) {
+          await inventory.makeRoom(bot, { min: 2, target: 4 }).catch(() => {})
+          if (freeSlotsNow() <= 2) {
+            stoppedReason = 'inventory_full'
+            layerAbortedEarly = true
+            break
+          }
+        }
+
+        const fresh = bot.blockAt?.(p)
+        if (!fresh || !canDigQuarryCell(p, { countSkips: false, stairAbove })) continue
+        if (/stone|deepslate|ore|andesite|diorite|granite|tuff|basalt/.test(fresh.name) && bestPickaxeTierRank(bot) < 1) {
+          stoppedReason = 'pickaxe_depleted'
+          layerAbortedEarly = true
+          break
+        }
+
+        // Never drop into an open cave beneath our own feet; step aside onto a solid tread first
+        const curFeet = bot.entity.position.floored()
+        if (curFeet.x === p.x && curFeet.z === p.z && curFeet.y === yPos + 1) {
+          const twoBelow = bot.blockAt?.(p.offset(0, -1, 0))
+          if (!twoBelow || world.isPassable(twoBelow) || world.isLiquid(twoBelow)) {
+            if (stair) {
+              await moveNearQuarryCell(new Vec3(stair.x, yPos, stair.z), 1.8).catch(() => {})
+              const afterStep = bot.entity.position.floored()
+              if (afterStep.x === p.x && afterStep.z === p.z) {
+                skippedUnsafe++
+                continue
+              }
+            } else {
+              skippedUnsafe++
+              continue
+            }
+          }
+        }
+
+        if (!(await moveNearQuarryCell(p, 4.2))) {
+          skippedUnreachable++
+          continue
+        }
+
+        for (let settle = 0; settle < 4 && !signal?.aborted; settle++) {
+          const blk = bot.blockAt?.(p)
+          if (!blk || !canDigQuarryCell(p, { countSkips: false, stairAbove })) break
+          const aboveBefore = bot.blockAt?.(p.offset(0, 1, 0))
+          const mightRefill = world.isFalling(blk) || (aboveBefore && world.isFalling(aboveBefore))
+          try {
+            if (await dig.digBlock(bot, blk, signal)) {
+              dug++
+              if (!mightRefill) break
+              await sleep(120, signal)
+            } else {
+              break
+            }
+          } catch (err) {
+            if (signal?.aborted) { stoppedReason = 'aborted'; layerAbortedEarly = true }
+            break
+          }
+        }
+        if (layerAbortedEarly) break
+      }
+    }
+
+    if (layerAbortedEarly) {
+      resumeY = yPos
+      break
+    }
+
+    layersCleared++
+    resumeY = yPos - 1
+    if (layersCleared % 4 === 0 && !signal?.aborted) {
+      await maybeAutoPlaceTorch(agent, { signal }).catch(() => {})
+    }
+    if (yPos > targetY && stair && !signal?.aborted && dug < blockBudget) {
+      await moveNearQuarryCell(new Vec3(stair.x, yPos, stair.z), 2.5).catch(() => {})
+    }
+  }
+
+  let completed = resumeY < targetY
+  if (!completed && resumeY <= -59) {
+    let diggableLeft = 0
+    const stairLast = stairCellForY(resumeY)
+    for (let px = minX; px <= maxX; px++) {
+      for (let pz = minZ; pz <= maxZ; pz++) {
+        if (stairLast && px === stairLast.x && pz === stairLast.z) continue
+        if (canDigQuarryCell(new Vec3(px, resumeY, pz), { countSkips: false })) diggableLeft++
+      }
+    }
+    if (diggableLeft === 0) {
+      completed = true
+      resumeY = targetY - 1
+    }
+  }
+
+  return {
+    ok: dug > 0 || completed || layersCleared > 0,
+    completed,
+    width: w,
+    length: len,
+    origin: { x: origin.x, y: origin.y, z: origin.z },
+    topY,
+    currentY: resumeY,
+    targetY,
+    staircase: useStair,
+    dug,
+    layersCleared,
+    skippedStructure,
+    skippedUnsafe,
+    skippedUnreachable,
+    stoppedReason: completed
+      ? 'completed'
+      : (stoppedReason || (dug >= blockBudget ? 'batch_limit' : (dug === 0 ? 'blocked' : 'paused')))
+  }
+}
+
 module.exports = {
   yawToCardinal,
   directionVector,
   countDiggableAhead,
   terraformArea,
+  buildQuarryPerimeter,
+  digQuarry,
   ORE_STRIP_SPECS,
   ALL_ORE_BLOCKS,
   PICKAXE_TIER_RANK,

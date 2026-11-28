@@ -1218,5 +1218,51 @@ describe('@bedboo/realm-ai chat, config & LLM', () => {
       navigateMod.movements = origMoves
       fs.rmSync(memPath, { force: true })
     }
+
+    // 5. v1.8.0 quarry fallback routing, retired Gemini 404 cleanup, and quarry activeOrder persistence
+    const { formatCommandError } = require('../src/brain')
+    assert.deepStrictEqual(
+      parseFallbackCommand('dig a 9x9 tunnel straight down to bedrock from your current position', 'vinifishy', bot),
+      { name: 'dig_quarry', args: { width: 9, length: 9, targetY: -58, staircase: true } }
+    )
+    assert.deepStrictEqual(
+      parseFallbackCommand('build a giant pit mine', 'vinifishy', bot),
+      { name: 'dig_quarry', args: { width: 12, length: 12, targetY: -58, staircase: true } }
+    )
+    assert.strictEqual(rankGeminiCandidates('gemini-3.5-flash-lite').includes('gemini-2.5-flash-lite'), false)
+    assert.strictEqual(
+      formatCommandError(new Error('[gemini-2.5-flash-lite] LLM HTTP 404: {"error":{"code":404}}')),
+      'My cognitive relay hit a retired model endpoint (HTTP 404). Please retry.'
+    )
+
+    const qMemPath = path.join(os.tmpdir(), `realm-ai-quarry-order-${Date.now()}.json`)
+    try {
+      const qMem = new MemoryStore(qMemPath)
+      qMem.setActiveOrder({
+        item: 'quarry',
+        mode: 'quarry',
+        targetCount: 129,
+        targetY: -58,
+        quarry: {
+          origin: { x: 1800, y: 71, z: 1700 },
+          width: 9,
+          length: 9,
+          topY: 70,
+          currentY: 54,
+          targetY: -58,
+          staircase: true,
+          layersCompleted: 16,
+          totalBlocksDug: 1280
+        }
+      })
+      const reloaded = new MemoryStore(qMemPath).getActiveOrder()
+      assert.strictEqual(reloaded.mode, 'quarry')
+      assert.strictEqual(reloaded.quarry.width, 9)
+      assert.strictEqual(reloaded.quarry.currentY, 54)
+      assert.strictEqual(reloaded.quarry.layersCompleted, 16)
+      assert.strictEqual(reloaded.quarry.totalBlocksDug, 1280)
+    } finally {
+      fs.rmSync(qMemPath, { force: true })
+    }
   })
 })

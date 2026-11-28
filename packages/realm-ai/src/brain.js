@@ -20,6 +20,7 @@ const {
   tidyInventory,
   ensureTaskSupplies,
   stripMine,
+  digQuarry,
   scanArea,
   whatCanICraft,
   depositItemToChest,
@@ -1025,9 +1026,12 @@ class RealmBrain {
     }
     if (/\b(?:how\s+much|how\s+many|inventory|what\s+do\s+you\s+have)\b/.test(lower) && bot?.inventory) {
       const counts = inventory.counts(bot)
-      const orderNote = this.activeOrder
-        ? ` Order: ${this.activeOrder.totalDeposited + countOrderItem(bot, this.activeOrder.item)}/${this.activeOrder.targetCount} ${this.activeOrder.item}.`
-        : ''
+      const q = this.activeOrder?.mode === 'quarry' ? this.activeOrder.quarry : null
+      const orderNote = q
+        ? ` Quarry: ${q.layersCompleted}/${this.activeOrder.targetCount} layers (Y=${q.currentY}->${q.targetY}, dug=${q.totalBlocksDug}).`
+        : (this.activeOrder
+            ? ` Order: ${this.activeOrder.totalDeposited + countOrderItem(bot, this.activeOrder.item)}/${this.activeOrder.targetCount} ${this.activeOrder.item}.`
+            : '')
       if (!this.llm?.configured) {
         const top = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => `${v} ${k.replace(/_/g, ' ')}`).join(', ')
         this.saySafe(`Carrying: ${top || 'nothing'}.${orderNote}`)
@@ -1420,6 +1424,12 @@ class RealmBrain {
               this.saySafe(`Affirmative. Starting ${call.args?.mode || 'excavation'} operation.`)
               saidSomething = true
               saidSinceLastAction = true
+            } else if (call.name === 'dig_quarry') {
+              const qw = call.args?.width || 9
+              const ql = call.args?.length || qw
+              this.saySafe(`Affirmative. Excavating ${qw}x${ql} quarry down to Y=${call.args?.targetY ?? -58}.`)
+              saidSomething = true
+              saidSinceLastAction = true
             }
           }
 
@@ -1651,6 +1661,166 @@ class RealmBrain {
       const freeNow = typeof bot.inventory?.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : inventory.freeSlots(bot)
       if (this.activeOrder) {
         const order = this.activeOrder
+        if (order.mode === 'quarry' && order.quarry) {
+          const finishQuarry = async (reason = 'complete') => {
+            if (order.quarry.origin && bot.entity?.position && Math.hypot(order.quarry.origin.x - bot.entity.position.x, order.quarry.origin.z - bot.entity.position.z) > 6) {
+              await this.executeTool('go_to_position', { x: order.quarry.origin.x, y: order.quarry.origin.y, z: order.quarry.origin.z, range: 3 }, { signal }).catch(() => null)
+            }
+            if (order.depositChest) {
+              await this.withSuppressedToolBreak(async () => {
+                await containerAction(this.agent, {
+                  action: 'deposit',
+                  item: 'mined_valuables',
+                  x: order.depositChest.x,
+                  y: order.depositChest.y,
+                  z: order.depositChest.z,
+                  signal
+                }).catch(() => null)
+                if (order.depositSurplus) {
+                  await containerAction(this.agent, {
+                    action: 'deposit',
+                    item: 'surplus',
+                    x: order.depositChest.x,
+                    y: order.depositChest.y,
+                    z: order.depositChest.z,
+                    signal
+                  }).catch(() => null)
+                }
+              })
+            }
+            const ql = order.quarry
+            this.setActiveOrder(null)
+            hadIdleWork = true
+            const returnTo = !this.soak ? this.findEscortTarget(order.owner) : null
+            const msg = `Quarry ${reason}: ${ql.width}x${ql.length} dug ${ql.totalBlocksDug} blocks across ${ql.layersCompleted} layers down to Y=${ql.targetY}.`
+            if (returnTo) {
+              this._idlePausedUntil = 0
+              this.saySafe(`${msg} Returning to ${returnTo}.`)
+            } else {
+              this._idlePausedUntil = Date.now() + 120000
+              this.saySafe(msg)
+            }
+          }
+
+          if (order.quarry.currentY < order.quarry.targetY) {
+            await finishQuarry('complete')
+            return
+          }
+          if (freeNow <= 3) {
+            hadIdleWork = true
+            if (order.depositChest) {
+              await this.withSuppressedToolBreak(async () => {
+                await containerAction(this.agent, {
+                  action: 'deposit',
+                  item: 'mined_valuables',
+                  x: order.depositChest.x,
+                  y: order.depositChest.y,
+                  z: order.depositChest.z,
+                  signal
+                }).catch(() => null)
+                await containerAction(this.agent, {
+                  action: 'deposit',
+                  item: 'surplus',
+                  x: order.depositChest.x,
+                  y: order.depositChest.y,
+                  z: order.depositChest.z,
+                  signal
+                }).catch(() => null)
+              })
+            } else {
+              await this.withSuppressedToolBreak(() => tidyInventory(this.agent, { minFree: 6, signal }).catch(() => null))
+            }
+            return
+          }
+
+          hadIdleWork = true
+          this.activeIdleStep = 'dig_quarry'
+          try {
+            await ensureTaskSupplies(this.agent, {
+              needTools: ['pickaxe', 'shovel'],
+              minPickaxes: 2,
+              needTorches: 16,
+              needFood: 6,
+              needWood: 8,
+              memory: this.memory,
+              homeChest: this.getHomeChest(),
+              supplyChest: this.soak ? null : this.getMineSupplyChest(),
+              signal
+            }).catch(() => null)
+            const q = order.quarry
+            const maxRimRadius = Math.max(18, Math.max(q.width, q.length) + 6)
+            if (q.origin && bot.entity?.position && Math.hypot(q.origin.x - bot.entity.position.x, q.origin.z - bot.entity.position.z) > maxRimRadius) {
+              await this.executeTool('go_to_position', { x: q.origin.x, y: q.origin.y, z: q.origin.z, range: 3 }, { signal }).catch(() => null)
+            }
+            const qRes = await digQuarry(this.agent, {
+              width: q.width,
+              length: q.length,
+              x: q.origin.x,
+              y: q.origin.y,
+              z: q.origin.z,
+              topY: q.topY,
+              currentY: q.currentY,
+              targetY: q.targetY,
+              staircase: q.staircase,
+              maxBlocks: 160,
+              signal
+            })
+            if (bot.health <= 0) {
+              this.setActiveOrder(null)
+              return
+            }
+            q.currentY = qRes.currentY ?? q.currentY
+            q.layersCompleted += (qRes.layersCleared || 0)
+            q.totalBlocksDug += (qRes.dug || 0)
+            order.totalDeposited = q.layersCompleted
+            this.setActiveOrder(order)
+            this.recordAction(`order:quarry -> y=${q.currentY} dug=${qRes.dug ?? 0} total=${q.totalBlocksDug}`)
+            if (qRes.completed) {
+              await finishQuarry('complete')
+              return
+            }
+            if (!qRes.ok && !['inventory_full', 'batch_limit', 'timeout'].includes(qRes.stoppedReason)) {
+              const needsPick = qRes.stoppedReason === 'pickaxe_depleted'
+              const homeChest = this.getHomeChest()
+              const pos = bot.entity?.position
+              if (needsPick && !order._restockedAfterFail && homeChest && pos && Math.hypot(homeChest.x - pos.x, homeChest.z - pos.z) <= 96) {
+                order._restockedAfterFail = true
+                const restockRes = await containerAction(this.agent, {
+                  action: 'withdraw',
+                  item: 'essentials',
+                  x: homeChest.x,
+                  y: homeChest.y,
+                  z: homeChest.z,
+                  signal
+                }).catch(() => null)
+                if (restockRes?.ok) {
+                  order.consecutiveFailures = 0
+                  return
+                }
+              }
+              order.consecutiveFailures = (order.consecutiveFailures || 0) + 1
+              if (order.consecutiveFailures >= 2) {
+                this.setActiveOrder(null)
+                this._idlePausedUntil = Date.now() + 15000
+                this.saySafe(`Quarry paused at Y=${q.currentY}: ${String(qRes.error || qRes.stoppedReason || 'blocked').slice(0, 90)}`)
+              }
+            } else {
+              order.consecutiveFailures = 0
+            }
+          } catch (err) {
+            if (!signal.aborted && !/aborted|preempted/i.test(err.message)) {
+              this.log(`[order] quarry step failed: ${err.message}`)
+              order.consecutiveFailures = (order.consecutiveFailures || 0) + 1
+              if (order.consecutiveFailures >= 2) {
+                this.setActiveOrder(null)
+                this.saySafe(`Quarry paused: ${String(err.message).slice(0, 90)}`)
+              }
+            }
+          } finally {
+            if (this.activeIdleStep === 'dig_quarry') this.activeIdleStep = null
+          }
+          return
+        }
         const carried = countOrderItem(bot, order.item)
         const depositItemKey = order.item === 'log' ? 'wood' : (order.item === 'any' ? 'mined_valuables' : order.item)
         const isDeliveryOrder = Boolean(order.deliveryTarget)

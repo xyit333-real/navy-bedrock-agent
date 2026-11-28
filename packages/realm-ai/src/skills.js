@@ -57,6 +57,8 @@ module.exports = {
   ensureTaskSupplies: supplies.ensureTaskSupplies,
   pullMaterialsForObtain: supplies.pullMaterialsForObtain,
   terraformArea: mining.terraformArea,
+  buildQuarryPerimeter: mining.buildQuarryPerimeter,
+  digQuarry: mining.digQuarry,
   tendAnimals: farming.tendAnimals,
   tidyInventory: containers.tidyInventory,
   ORE_STRIP_SPECS: mining.ORE_STRIP_SPECS,

@@ -2734,4 +2734,118 @@ describe('@bedboo/realm-ai skills & containers', () => {
       fs.rmSync(tmpMemPath, { force: true })
     }
   })
+
+  it('excavates downward quarries with walkable spiral perimeter stairs, refuses protected footprints, and waits briefly for fresh locator fixes', async () => {
+    const { Vec3 } = require('vec3')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const digMod = require('@bedboo/agent/src/dig')
+    const invMod = require('@bedboo/agent/src/inventory')
+    const { buildQuarryPerimeter, digQuarry, goToPlayer } = require('../src/skills')
+
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    const origDigBlock = digMod.digBlock
+    const origMakeRoom = invMod.makeRoom
+
+    try {
+      const ring = buildQuarryPerimeter(-2, 2, -2, 2)
+      assert.strictEqual(ring.length, 16)
+      for (let i = 0; i < ring.length; i++) {
+        const a = ring[i]
+        const b = ring[(i + 1) % ring.length]
+        assert.strictEqual(Math.abs(a.x - b.x) + Math.abs(a.z - b.z), 1, 'perimeter staircase cells must be orthogonally adjacent')
+      }
+
+      const blocks = new Map()
+      const key = (x, y, z) => `${x},${y},${z}`
+      for (let x = -4; x <= 4; x++) {
+        for (let z = -4; z <= 4; z++) {
+          for (let y = 65; y <= 70; y++) {
+            blocks.set(key(x, y, z), y === 65 ? 'bedrock' : 'stone')
+          }
+          for (let y = 71; y <= 75; y++) {
+            blocks.set(key(x, y, z), 'air')
+          }
+        }
+      }
+
+      navigateMod.ensurePathfinder = () => {}
+      navigateMod.movements = () => ({})
+      navigateMod.goto = async (b, goal) => {
+        if (Number.isFinite(goal?.x) && Number.isFinite(goal?.z) && b?.entity) {
+          b.entity.position = new Vec3(goal.x + 0.5, goal.y ?? b.entity.position.y, goal.z + 0.5)
+        }
+        return { reached: true, ms: 1 }
+      }
+      invMod.makeRoom = async () => {}
+      digMod.digBlock = async (_b, blk) => {
+        blocks.set(key(blk.position.x, blk.position.y, blk.position.z), 'air')
+        return true
+      }
+
+      const qBot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(0.5, 71, 0.5), yaw: 0 },
+        inventory: {
+          items: () => [{ name: 'iron_pickaxe', count: 1 }],
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => 25
+        },
+        registry: { blocksByName: {}, itemsByName: {} },
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          const nm = blocks.get(key(f.x, f.y, f.z)) || 'air'
+          return { name: nm, position: f, boundingBox: nm === 'air' ? 'empty' : 'block', diggable: nm !== 'air' && nm !== 'bedrock' }
+        },
+        canDigBlock: () => true,
+        equip: async () => {}
+      }
+
+      const qRes = await digQuarry({ bot: qBot }, { width: 5, length: 5, x: 0, y: 71, z: 0, targetY: 68, staircase: true, maxBlocks: 200 })
+      assert.strictEqual(qRes.ok, true)
+      assert.strictEqual(qRes.completed, true)
+      assert.strictEqual(qRes.layersCleared, 3)
+      assert.strictEqual(qRes.dug, 72, '5x5 x 3 layers minus 1 stair block per layer = 72 blocks dug')
+
+      for (const y of [70, 69, 68]) {
+        const stair = ring[(70 - y) % ring.length]
+        assert.strictEqual(blocks.get(key(stair.x, y, stair.z)), 'stone', `stair cell at y=${y} must remain solid`)
+        assert.strictEqual(blocks.get(key(stair.x, y + 1, stair.z)), 'air', `headroom above stair cell at y=${y} must be clear`)
+      }
+
+      // Protected footprint refuses before digging
+      qBot._agent = { state: { protectedZones: [{ name: 'spawn', dimension: 'overworld', min: { x: -10, y: 0, z: -10 }, max: { x: 10, y: 120, z: 10 } }] } }
+      const protRes = await digQuarry({ bot: qBot }, { width: 5, length: 5, x: 0, y: 71, z: 0, targetY: 68 })
+      assert.strictEqual(protRes.ok, false)
+      assert.strictEqual(protRes.stoppedReason, 'protected_zone')
+
+      // goToPlayer polls briefly for fresh-join locator packets instead of failing immediately
+      let locChecks = 0
+      const waitBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(100, 70, 100), yaw: 0 },
+        players: {},
+        entities: {},
+        blockAt: (p) => ({ name: p.y < 70 ? 'stone' : 'air', position: p, boundingBox: p.y < 70 ? 'block' : 'empty' }),
+        _playerLocator: {
+          getLocation: () => {
+            locChecks++
+            return locChecks >= 2 ? { x: 105, y: 70, z: 100, dimension: 'overworld', source: 'locator_bar' } : null
+          }
+        }
+      }
+      const goRes = await goToPlayer({ bot: waitBot }, { username: 'vinifishy' })
+      assert.strictEqual(goRes.reached, true)
+      assert.strictEqual(goRes.via, 'locator_bar')
+      assert.ok(locChecks >= 2)
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+      digMod.digBlock = origDigBlock
+      invMod.makeRoom = origMakeRoom
+    }
+  })
 })

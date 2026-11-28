@@ -25,6 +25,7 @@ const {
   ensureTaskSupplies,
   pullMaterialsForObtain,
   terraformArea,
+  digQuarry,
   tendAnimals,
   resolveOreStripSpec,
   stripMine,
@@ -813,6 +814,9 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       })
     case 'terraform_area': {
       const tfMode = String(args.mode || 'flatten').trim().toLowerCase()
+      if (['quarry', 'pit', 'shaft'].includes(tfMode)) {
+        return executeTool(brain, 'dig_quarry', args, { sender, signal })
+      }
       const needTools = tfMode === 'fill'
         ? []
         : tfMode === 'tunnel'
@@ -844,6 +848,113 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         sender,
         signal
       })
+    }
+    case 'dig_quarry': {
+      const pos = bot?.entity?.position
+      const rawX = Number(args.x)
+      const rawY = Number(args.y)
+      const rawZ = Number(args.z)
+      const origin = {
+        x: Number.isFinite(rawX) ? Math.floor(rawX) : Math.floor(pos?.x ?? 0),
+        y: Number.isFinite(rawY) ? Math.floor(rawY) : Math.floor(pos?.y ?? 64),
+        z: Number.isFinite(rawZ) ? Math.floor(rawZ) : Math.floor(pos?.z ?? 0)
+      }
+      const width = Math.max(3, Math.min(16, Math.round(Number(args.width) || 9)))
+      const length = Math.max(3, Math.min(16, Math.round(Number(args.length) || width)))
+      const topY = origin.y - 1
+      const parsedTargetY = (args.targetY !== undefined && args.targetY !== null && args.targetY !== '' && Number.isFinite(Number(args.targetY)))
+        ? Math.max(-59, Math.min(topY, Math.round(Number(args.targetY))))
+        : (Number.isFinite(Number(args.depth))
+            ? Math.max(-59, topY - Math.max(1, Math.min(200, Math.round(Number(args.depth)))) + 1)
+            : Math.max(-59, Math.min(topY, -58)))
+      const staircase = args.staircase !== false
+      const supplyChest = brain.soak ? null : brain.getMineSupplyChest?.()
+      const homeChest = brain.getHomeChest?.()
+      await ensureTaskSupplies(agent, {
+        needTools: ['pickaxe', 'shovel'],
+        minPickaxes: 2,
+        needTorches: 16,
+        needFood: 6,
+        needWood: 8,
+        memory: brain.memory,
+        homeChest,
+        supplyChest,
+        signal
+      }).catch(() => {})
+
+      let depositChest = null
+      const nearby = discoverStorageContainers(bot, { radius: 20 })
+      if (nearby.length) {
+        const np = nearby[0].primaryPos || nearby[0].pos
+        if (np) depositChest = { x: Math.round(np.x), y: Math.round(np.y), z: Math.round(np.z) }
+      } else if (supplyChest) {
+        depositChest = { x: supplyChest.x, y: supplyChest.y, z: supplyChest.z }
+      } else if (homeChest) {
+        depositChest = { x: homeChest.x, y: homeChest.y, z: homeChest.z }
+      }
+
+      if (!brain.soak && brain.memory?.saveLandmark && pos) {
+        brain.memory.saveLandmark(`quarry_${origin.x}_${origin.z}`, {
+          x: origin.x,
+          y: origin.y,
+          z: origin.z,
+          dimension: bot.game?.dimension || 'overworld',
+          kind: 'quarry'
+        })
+      }
+
+      const res = await digQuarry(agent, {
+        width,
+        length,
+        x: origin.x,
+        y: origin.y,
+        z: origin.z,
+        topY,
+        currentY: topY,
+        targetY: parsedTargetY,
+        staircase,
+        maxBlocks: 96,
+        signal
+      })
+
+      if (!res.ok && ['protected_zone', 'pickaxe_depleted'].includes(res.stoppedReason)) {
+        return res
+      }
+
+      if (!res.completed && !signal?.aborted) {
+        const totalLayers = Math.max(1, topY - parsedTargetY + 1)
+        const nextOrder = {
+          item: 'quarry',
+          ore: null,
+          mode: 'quarry',
+          targetCount: totalLayers,
+          targetY: parsedTargetY,
+          depositThreshold: 32,
+          depositSurplus: true,
+          depositChest,
+          owner: sender || null,
+          totalDeposited: res.layersCleared || 0,
+          startedAt: Date.now(),
+          quarry: {
+            origin,
+            width: res.width,
+            length: res.length,
+            topY,
+            currentY: res.currentY,
+            targetY: parsedTargetY,
+            staircase,
+            dimension: bot.game?.dimension || 'overworld',
+            layersCompleted: res.layersCleared || 0,
+            totalBlocksDug: res.dug || 0
+          }
+        }
+        if (typeof brain.setActiveOrder === 'function') brain.setActiveOrder(nextOrder)
+        else brain.activeOrder = nextOrder
+        brain._idlePausedUntil = 0
+        brain._lastCommandAt = 0
+        return { ...res, persistentOrder: true, totalLayers }
+      }
+      return res
     }
     case 'tend_animals':
       return tendAnimals(agent, {

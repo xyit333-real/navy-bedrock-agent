@@ -74,9 +74,9 @@ function checkSocialAck (commandText, { username = 'player' } = {}) {
 
 const STATUS_COORD_RE = /\b(?:what(?:'s| is| are)?\s+(?:your\s+)?(?:current\s+)?(?:coords?|coordinates?|position|location)|where\s+are\s+you)\b/i
 const STATUS_PROGRESS_RE = /\b(?:making\s+progress|are\s+you\s+(?:on\s+your\s+way|heading|coming|close|nearly\s+here)|what\s+are\s+you\s+doing|how\s+far\s+(?:away\s+)?are\s+you)\b/i
-const STATUS_ACTION_RE = /\b(?:come|head|go|follow|mine|dig|gather|chop|farm|plant|harvest|drop|give|toss|bring|fetch|sort|organize|tidy|dump|empty|clear|flatten|tunnel|breed|feed|shear|milk|torch|light|place|put|stay|stop|halt|wait|pause|resume|build|sleep|craft|smelt|fish|hunt|explore|guard|protect|boat|board|dismount|remember)\b/i
+const STATUS_ACTION_RE = /\b(?:come|head|go|follow|mine|dig|quarry|gather|chop|farm|plant|harvest|drop|give|toss|bring|fetch|sort|organize|tidy|dump|empty|clear|flatten|tunnel|breed|feed|shear|milk|torch|light|place|put|stay|stop|halt|wait|pause|resume|build|sleep|craft|smelt|fish|hunt|explore|guard|protect|boat|board|dismount|remember)\b/i
 const SITREP_RE = /\b(?:how(?:'s|\s+is|\s+are)\s+(?:it\s+going|things|you(?:\s+doing)?)|how\s+you\s+doing|what(?:'s|\s+is)\s+the\s+sitrep|\bsitrep\b|status\s+report|situation\s+report|report\s+in|what(?:'s|\s+is)\s+around\s+you|what\s+biome(?:\s+(?:are\s+(?:we|you)|is\s+this))?|any\s+(?:creatures?|animals?|mobs?|hostiles?)\s+(?:around|nearby))\b/i
-const SITREP_BLOCKING_ACTION_RE = /\b(?:come|head|go|follow|mine|dig|gather|chop|farm|plant|harvest|drop|toss|bring|deliver|fetch|sort|dump|clear|flatten|tunnel|build|sleep|craft|smelt|fish|hunt|explore|guard|protect|stop|halt|wait|pause|resume)\b/i
+const SITREP_BLOCKING_ACTION_RE = /\b(?:come|head|go|follow|mine|dig|quarry|gather|chop|farm|plant|harvest|drop|toss|bring|deliver|fetch|sort|dump|clear|flatten|tunnel|build|sleep|craft|smelt|fish|hunt|explore|guard|protect|stop|halt|wait|pause|resume)\b/i
 
 const OFFER_ACCEPT_RE = /^(?:yes(?:\s+(?:please|sir|do\s+it|go\s+ahead))?|yeah(?:\s+please)?|yep|yup|sure(?:\s+thing)?|please(?:\s+do)?|ok(?:ay)?|alright|sounds\s+good|go\s+(?:ahead|for\s+it|mine(?:\s+it)?|get(?:\s+it)?)|do\s+it|mine\s+it|gather\s+it|aff(?:irmative)?|bet)$/i
 const OFFER_DECLINE_RE = /^(?:no(?:\s+(?:thanks|thank\s+you|need))?|nah|nope|never\s*mind|don'?t\s+(?:worry|bother)|skip(?:\s+it)?|cancel(?:\s+that)?|i'?m\s+good|all\s+good|i'?ll\s+(?:get|do)\s+it(?:\s+myself)?)$/i
@@ -134,6 +134,7 @@ function isReadOnlyQuery (commandText) {
  */
 function formatCommandError (err) {
   const msg = String(err?.message || err || 'unknown error')
+  if (/LLM HTTP 404/i.test(msg)) return 'My cognitive relay hit a retired model endpoint (HTTP 404). Please retry.'
   if (/LLM HTTP 503/i.test(msg)) return 'My cognitive relay is temporarily overloaded (HTTP 503). Please repeat shortly.'
   if (/LLM HTTP 429/i.test(msg)) return 'My cognitive relay hit a rate limit (HTTP 429). Please wait a moment.'
   if (/TimeoutError|timed out/i.test(msg)) return 'My cognitive relay timed out. Please try again.'
@@ -185,6 +186,12 @@ function summarizeFallbackResult (name, res) {
     if (res?.itemsMoved !== undefined) return `Sorted ${res.chestsScanned} chests; moved ${res.itemsMoved} items.`
     if (res?.moved !== undefined) return `Filed ${res.moved} items from dump chest.`
     if (res?.chestsScanned !== undefined) return `Scanned ${res.chestsScanned} chests.`
+  }
+  if (name === 'dig_quarry') {
+    const dims = `${res?.width || 9}x${res?.length || 9}`
+    if (res?.completed) return `Quarry complete: excavated ${dims} (${res?.dug ?? 0} blocks) down to Y=${res?.targetY ?? -58}.`
+    if (res?.persistentOrder) return `Quarry started: ${dims} toward Y=${res?.targetY ?? -58} with spiral stairs (${res?.dug ?? 0} blocks cleared so far).`
+    return `Excavated ${dims} quarry (${res?.dug ?? 0} blocks) down to Y=${res?.currentY ?? -58}.`
   }
   if (name === 'find_spawner') {
     if (res?.found && res.spawner?.pos) {
@@ -523,6 +530,30 @@ function parseFallbackCommand (text, sender, bot) {
   if (/\bmilk\b/.test(lower)) {
     const target = /\bgoat\b/.test(lower) ? 'goat' : /\bmooshroom\b/.test(lower) ? 'mooshroom' : 'cow'
     return { name: 'tend_animals', args: { action: 'milk', animal: target } }
+  }
+  const isQuarryCmd = /\b(?:quarry|pit\s*mine|open[\s-]?pit|vertical\s+shaft)\b/.test(lower) ||
+    (/\b(?:dig|excavate|mine|build|make)\b/.test(lower) && /\b(?:straight\s+down|down\s+to\s+(?:bedrock|y\s*[:=]?\s*-?\d+)|\d{1,2}\s*[x×]\s*\d{1,2}\s*(?:pit|shaft|hole|tunnel\s+(?:straight\s+)?down))\b/.test(lower))
+  if (isQuarryCmd) {
+    const dimMatch = lower.match(/\b(\d{1,2})\s*[x×]\s*(\d{1,2})\b/)
+    const defaultSize = /\b(?:giant|huge|massive|big|large)\b/.test(lower) ? 12 : 9
+    const width = dimMatch ? Math.max(3, Math.min(16, Number(dimMatch[1]))) : defaultSize
+    const length = dimMatch ? Math.max(3, Math.min(16, Number(dimMatch[2]))) : defaultSize
+    const yMatch = lower.match(/\by\s*[:=]?\s*(-?\d{1,3})\b/)
+    const depthMatch = lower.match(/\b(\d{1,3})\s*(?:blocks?|layers?)\s*deep\b/)
+    const targetY = yMatch ? Math.max(-59, Math.min(310, Number(yMatch[1]))) : (/\bbedrock\b/.test(lower) || !depthMatch ? -58 : null)
+    const depth = (!yMatch && depthMatch) ? Math.max(1, Math.min(200, Number(depthMatch[1]))) : null
+    const c = extractCoordsFromText(text)
+    return {
+      name: 'dig_quarry',
+      args: {
+        width,
+        length,
+        ...(targetY !== null ? { targetY } : {}),
+        ...(depth !== null ? { depth } : {}),
+        ...(c ? { x: c.x, y: c.y, z: c.z } : {}),
+        staircase: true
+      }
+    }
   }
   if (/\bdig\b.*\btunnel\b|\btunnel\b/.test(lower)) return { name: 'terraform_area', args: { mode: 'tunnel', width: 2, height: 3, length: 8 } }
   if (/\b(?:flatten|terraform|level)\b/.test(lower)) return { name: 'terraform_area', args: { mode: 'flatten', width: 5, length: 5, height: 3 } }

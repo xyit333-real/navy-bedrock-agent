@@ -278,7 +278,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'terraform_area',
-    description: 'Flatten, clear, dig a tunnel, or fill terrain while skipping protected/structure blocks.',
+    description: 'Flatten, clear, dig a horizontal tunnel, or fill terrain while skipping protected/structure blocks. Use dig_quarry for downward pit mines, shafts, or quarries.',
     parameters: {
       type: 'object',
       properties: {
@@ -291,6 +291,23 @@ const TOOL_DEFINITIONS = [
         y: { type: 'number', description: 'Optional anchor Y' },
         z: { type: 'number', description: 'Optional anchor Z' },
         block: { type: 'string', description: 'Optional filler block' }
+      }
+    }
+  },
+  {
+    name: 'dig_quarry',
+    description: 'Dig a downward open-pit mine / quarry (width x length) layer by layer down to targetY (default -58 / bedrock) with a walkable perimeter spiral staircase. Automatically continues as a persistent multi-trip work order with chest deposits and pickaxe restocking until finished or stopped.',
+    parameters: {
+      type: 'object',
+      properties: {
+        width: { type: 'integer', description: 'Quarry width in blocks (3-16, default 9)' },
+        length: { type: 'integer', description: 'Quarry length in blocks (3-16, default width)' },
+        targetY: { type: 'integer', description: 'Destination bottom Y-level (-59 to 310, default -58 for bedrock)' },
+        depth: { type: 'integer', description: 'Optional depth in layers downward instead of targetY (1-200)' },
+        staircase: { type: 'boolean', description: 'Leave a walkable perimeter spiral staircase (default true)' },
+        x: { type: 'number', description: 'Optional rim center X' },
+        y: { type: 'number', description: 'Optional rim center Y' },
+        z: { type: 'number', description: 'Optional rim center Z' }
       }
     }
   },

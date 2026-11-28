@@ -142,6 +142,56 @@ function cleanDeliveryTarget (dt) {
   }
 }
 
+function cleanQuarryState (q) {
+  if (!q || typeof q !== 'object' || !q.origin || !Number.isFinite(Number(q.origin.x))) return null
+  return {
+    origin: {
+      x: Math.round(Number(q.origin.x)),
+      y: Math.round(Number(q.origin.y ?? 64)),
+      z: Math.round(Number(q.origin.z))
+    },
+    width: Math.max(3, Math.min(16, Math.round(Number(q.width) || 9))),
+    length: Math.max(3, Math.min(16, Math.round(Number(q.length) || 9))),
+    topY: Math.round(Number(q.topY ?? 63)),
+    currentY: Math.round(Number(q.currentY ?? q.topY ?? 63)),
+    targetY: Math.round(Number(q.targetY ?? -58)),
+    staircase: q.staircase !== false,
+    dimension: String(q.dimension || 'overworld'),
+    layersCompleted: Math.max(0, Math.round(Number(q.layersCompleted) || 0)),
+    totalBlocksDug: Math.max(0, Math.round(Number(q.totalBlocksDug) || 0))
+  }
+}
+
+function cleanActiveOrder (order, { now = Date.now(), preserveUpdatedAt = false } = {}) {
+  if (!order || typeof order !== 'object' || !order.item || !Number.isFinite(Number(order.targetCount))) return null
+  const updatedAt = Number(order.updatedAt) || now
+  if (preserveUpdatedAt && order.updatedAt && (now - Number(order.updatedAt) >= 24 * 60 * 60 * 1000)) return null
+  const mode = order.mode === 'mine_blocks'
+    ? 'mine_blocks'
+    : (order.mode === 'gather_blocks'
+        ? 'gather_blocks'
+        : (order.mode === 'quarry' ? 'quarry' : 'strip_mine'))
+  const quarry = cleanQuarryState(order.quarry)
+  return {
+    item: String(order.item),
+    ore: order.ore ? String(order.ore) : null,
+    mode,
+    targetCount: Math.max(1, Math.min(1024, Math.round(Number(order.targetCount)))),
+    targetY: (order.targetY !== null && order.targetY !== undefined && Number.isFinite(Number(order.targetY))) ? Math.round(Number(order.targetY)) : null,
+    depositThreshold: Number.isFinite(Number(order.depositThreshold)) ? Math.max(1, Math.min(64, Math.round(Number(order.depositThreshold)))) : 16,
+    depositSurplus: order.depositSurplus !== false,
+    depositChest: (order.depositChest && Number.isFinite(Number(order.depositChest.x)))
+      ? { x: Math.round(Number(order.depositChest.x)), y: Math.round(Number(order.depositChest.y ?? 64)), z: Math.round(Number(order.depositChest.z)) }
+      : null,
+    deliveryTarget: cleanDeliveryTarget(order.deliveryTarget),
+    ...(quarry ? { quarry } : {}),
+    owner: order.owner ? String(order.owner) : null,
+    totalDeposited: Math.max(0, Math.round(Number(order.totalDeposited) || 0)),
+    startedAt: Number(order.startedAt) || now,
+    updatedAt: preserveUpdatedAt ? updatedAt : now
+  }
+}
+
 function cloneLandmarks (l = {}) {
   const out = {}
   for (const [k, v] of Object.entries(l || {})) {
@@ -290,25 +340,7 @@ class MemoryStore {
         ),
         storage: cloneStorage(parsed.storage || DEFAULT_STORAGE),
         waypoints: cloneWaypoints(parsed.waypoints || DEFAULT_WAYPOINTS),
-        activeOrder: (parsed.activeOrder && typeof parsed.activeOrder === 'object' && parsed.activeOrder.item && Number.isFinite(Number(parsed.activeOrder.targetCount)) && (!parsed.activeOrder.updatedAt || Date.now() - Number(parsed.activeOrder.updatedAt) < 24 * 60 * 60 * 1000))
-          ? {
-              item: String(parsed.activeOrder.item),
-              ore: parsed.activeOrder.ore ? String(parsed.activeOrder.ore) : null,
-              mode: parsed.activeOrder.mode === 'mine_blocks' ? 'mine_blocks' : (parsed.activeOrder.mode === 'gather_blocks' ? 'gather_blocks' : 'strip_mine'),
-              targetCount: Math.max(1, Math.min(1024, Math.round(Number(parsed.activeOrder.targetCount)))),
-              targetY: Number.isFinite(Number(parsed.activeOrder.targetY)) ? Math.round(Number(parsed.activeOrder.targetY)) : null,
-              depositThreshold: Number.isFinite(Number(parsed.activeOrder.depositThreshold)) ? Math.max(1, Math.min(64, Math.round(Number(parsed.activeOrder.depositThreshold)))) : 16,
-              depositSurplus: parsed.activeOrder.depositSurplus !== false,
-              depositChest: (parsed.activeOrder.depositChest && Number.isFinite(Number(parsed.activeOrder.depositChest.x)))
-                ? { x: Math.round(Number(parsed.activeOrder.depositChest.x)), y: Math.round(Number(parsed.activeOrder.depositChest.y ?? 64)), z: Math.round(Number(parsed.activeOrder.depositChest.z)) }
-                : null,
-              deliveryTarget: cleanDeliveryTarget(parsed.activeOrder.deliveryTarget),
-              owner: parsed.activeOrder.owner ? String(parsed.activeOrder.owner) : null,
-              totalDeposited: Math.max(0, Math.round(Number(parsed.activeOrder.totalDeposited) || 0)),
-              startedAt: Number(parsed.activeOrder.startedAt) || Date.now(),
-              updatedAt: Number(parsed.activeOrder.updatedAt) || Date.now()
-            }
-          : null
+        activeOrder: cleanActiveOrder(parsed.activeOrder, { preserveUpdatedAt: true })
       }
       this._seedWaypointsFromHubs()
       if (!hadRules) this.save()
@@ -1255,38 +1287,20 @@ class MemoryStore {
   }
 
   setActiveOrder (order) {
-    if (!order || !order.item || !Number.isFinite(Number(order.targetCount))) {
+    const clean = cleanActiveOrder(order)
+    if (!clean) {
       if (this.data.activeOrder !== null) {
         this.data.activeOrder = null
         this.save()
       }
       return null
     }
-    const mode = order.mode === 'mine_blocks'
-      ? 'mine_blocks'
-      : (order.mode === 'gather_blocks' ? 'gather_blocks' : 'strip_mine')
-    const clean = {
-      item: String(order.item),
-      ore: order.ore ? String(order.ore) : null,
-      mode,
-      targetCount: Math.max(1, Math.min(1024, Math.round(Number(order.targetCount)))),
-      targetY: (order.targetY !== null && order.targetY !== undefined && Number.isFinite(Number(order.targetY))) ? Math.round(Number(order.targetY)) : null,
-      depositThreshold: Number.isFinite(Number(order.depositThreshold)) ? Math.max(1, Math.min(64, Math.round(Number(order.depositThreshold)))) : 16,
-      depositSurplus: order.depositSurplus !== false,
-      depositChest: (order.depositChest && Number.isFinite(Number(order.depositChest.x)))
-        ? { x: Math.round(Number(order.depositChest.x)), y: Math.round(Number(order.depositChest.y ?? 64)), z: Math.round(Number(order.depositChest.z)) }
-        : null,
-      deliveryTarget: cleanDeliveryTarget(order.deliveryTarget),
-      owner: order.owner ? String(order.owner) : null,
-      totalDeposited: Math.max(0, Math.round(Number(order.totalDeposited) || 0)),
-      startedAt: Number(order.startedAt) || Date.now(),
-      updatedAt: Date.now()
-    }
     this.data.activeOrder = clean
     this.save()
     return {
       ...clean,
       ...(clean.depositChest ? { depositChest: { ...clean.depositChest } } : {}),
+      ...(clean.quarry ? { quarry: { ...clean.quarry, origin: { ...clean.quarry.origin } } } : {}),
       ...(clean.deliveryTarget ? {
         deliveryTarget: {
           ...clean.deliveryTarget,
@@ -1303,6 +1317,7 @@ class MemoryStore {
     return {
       ...o,
       ...(o.depositChest ? { depositChest: { ...o.depositChest } } : {}),
+      ...(o.quarry ? { quarry: { ...o.quarry, ...(o.quarry.origin ? { origin: { ...o.quarry.origin } } : {}) } } : {}),
       ...(o.deliveryTarget ? {
         deliveryTarget: {
           ...o.deliveryTarget,

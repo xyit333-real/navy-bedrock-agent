@@ -990,38 +990,49 @@ async function goToPlayer (agent, { username, range = 2, signal }) {
   let player = findPlayer(bot, username)
   if (!player?.entity) {
     let loc = bot._playerLocator?.getLocation?.(username)
-    if (!loc) {
-      return { ok: false, needsCoordinates: true, error: `Player "${username}" is not currently visible or tracked. Please share your coordinates (X, Y, Z) so I can head there.` }
-    }
-    const myDim = bot.game?.dimension || 'overworld'
-    if (loc.dimension && loc.dimension !== myDim) {
-      return { ok: false, error: `Player "${username}" is in ${loc.dimension} (I am in ${myDim}).` }
-    }
-    await surfaceIfNeededFor(agent, loc, signal)
-    const dist = bot.entity?.position ? Math.hypot(loc.x - bot.entity.position.x, loc.z - bot.entity.position.z) : 0
-    const navTimeout = Math.min(480000, Math.max(120000, Math.round(dist * 550)))
-    await walkToPosition(agent, { x: loc.x, y: loc.y, z: loc.z }, { range: Math.max(range, 3), goal: 'near', timeout: navTimeout, signal })
-    player = findPlayer(bot, username)
-    if (!player?.entity) {
-      // If the player kept moving while Navy walked a long distance, refresh once from locator
-      const updatedLoc = bot._playerLocator?.getLocation?.(username)
-      if (updatedLoc && (!updatedLoc.dimension || updatedLoc.dimension === (bot.game?.dimension || 'overworld'))) {
-        const shifted = Math.hypot(updatedLoc.x - loc.x, updatedLoc.z - loc.z)
-        if (shifted > 16) {
-          const d2 = bot.entity?.position ? Math.hypot(updatedLoc.x - bot.entity.position.x, updatedLoc.z - bot.entity.position.z) : shifted
-          await walkToPosition(agent, { x: updatedLoc.x, y: updatedLoc.y, z: updatedLoc.z }, { range: Math.max(range, 3), goal: 'near', timeout: Math.min(240000, Math.max(60000, Math.round(d2 * 550))), signal })
-          loc = updatedLoc
-          player = findPlayer(bot, username)
-        }
+    if (!loc && bot._playerLocator) {
+      for (let attempt = 0; attempt < 6 && !signal?.aborted; attempt++) {
+        await sleep(250, signal)
+        player = findPlayer(bot, username)
+        if (player?.entity) break
+        loc = bot._playerLocator?.getLocation?.(username, { maxAgeMs: 15 * 60 * 1000 })
+        if (loc) break
       }
     }
-    if (!player?.entity) {
-      const p = bot.entity.position
-      return { reached: true, via: loc.source, note: `Reached ${loc.source} coordinates for ${username}.`, position: { x: p.x, y: p.y, z: p.z } }
+    if (!player?.entity && !loc) {
+      return { ok: false, needsCoordinates: true, error: `Player "${username}" is not currently visible or tracked. Please share your coordinates (X, Y, Z) so I can head there.` }
     }
-    if (player.entity.position.distanceTo(bot.entity.position) <= range + 1.5) {
-      const p = bot.entity.position
-      return { reached: true, via: loc.source, position: { x: p.x, y: p.y, z: p.z } }
+    if (!player?.entity && loc) {
+      const myDim = bot.game?.dimension || 'overworld'
+      if (loc.dimension && loc.dimension !== myDim) {
+        return { ok: false, error: `Player "${username}" is in ${loc.dimension} (I am in ${myDim}).` }
+      }
+      await surfaceIfNeededFor(agent, loc, signal)
+      const dist = bot.entity?.position ? Math.hypot(loc.x - bot.entity.position.x, loc.z - bot.entity.position.z) : 0
+      const navTimeout = Math.min(480000, Math.max(120000, Math.round(dist * 550)))
+      await walkToPosition(agent, { x: loc.x, y: loc.y, z: loc.z }, { range: Math.max(range, 3), goal: 'near', timeout: navTimeout, signal })
+      player = findPlayer(bot, username)
+      if (!player?.entity) {
+        // If the player kept moving while Navy walked a long distance, refresh once from locator
+        const updatedLoc = bot._playerLocator?.getLocation?.(username)
+        if (updatedLoc && (!updatedLoc.dimension || updatedLoc.dimension === (bot.game?.dimension || 'overworld'))) {
+          const shifted = Math.hypot(updatedLoc.x - loc.x, updatedLoc.z - loc.z)
+          if (shifted > 16) {
+            const d2 = bot.entity?.position ? Math.hypot(updatedLoc.x - bot.entity.position.x, updatedLoc.z - bot.entity.position.z) : shifted
+            await walkToPosition(agent, { x: updatedLoc.x, y: updatedLoc.y, z: updatedLoc.z }, { range: Math.max(range, 3), goal: 'near', timeout: Math.min(240000, Math.max(60000, Math.round(d2 * 550))), signal })
+            loc = updatedLoc
+            player = findPlayer(bot, username)
+          }
+        }
+      }
+      if (!player?.entity) {
+        const p = bot.entity.position
+        return { reached: true, via: loc.source, note: `Reached ${loc.source} coordinates for ${username}.`, position: { x: p.x, y: p.y, z: p.z } }
+      }
+      if (player.entity.position.distanceTo(bot.entity.position) <= range + 1.5) {
+        const p = bot.entity.position
+        return { reached: true, via: loc.source, position: { x: p.x, y: p.y, z: p.z } }
+      }
     }
   }
   await surfaceIfNeededFor(agent, player.entity.position, signal)
