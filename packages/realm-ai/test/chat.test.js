@@ -1002,4 +1002,86 @@ describe('@bedboo/realm-ai chat, config & LLM', () => {
     )
     assert.ok(TOOL_DEFINITIONS.some(t => t.name === 'find_spawner'), 'TOOL_DEFINITIONS must include find_spawner')
   })
+
+  it('routes continuous and large-quota Y-level mining commands to work_order with targetY, persists custom rules, and blocks bare-handed underground stone digging', async () => {
+    const { Vec3 } = require('vec3')
+    const { executeTool } = require('../src/tool_executor')
+
+    assert.deepStrictEqual(
+      parseFallbackCommand('strip mine at y 16 until commanded to do something else', 'vinifishy'),
+      { name: 'work_order', args: { action: 'start', item: 'any', targetCount: 512, targetY: 16, depositSurplus: true } }
+    )
+    assert.deepStrictEqual(
+      parseFallbackCommand('strip mine for iron at y 16 until you have a total of 140 iron ore. deposit every 16 ore.', 'vinifishy'),
+      { name: 'work_order', args: { action: 'start', item: 'iron', targetCount: 140, targetY: 16, depositThreshold: 16, depositSurplus: true } }
+    )
+
+    const memPath = path.join(os.tmpdir(), `realm-ai-v130-rules-${Date.now()}.json`)
+    try {
+      const mem = new MemoryStore(memPath)
+      mem.setMineSupplyChest({ x: 1527, y: -59, z: 1779, dimension: 'overworld', label: 'Deep Supply' })
+      mem.setMineSupplyChest({ x: 1611, y: 16, z: 1788, dimension: 'overworld', label: 'Y16 Supply' })
+
+      // Persist rules & reload
+      mem.setRule('deposit_stone', 'false')
+      mem.setRule('torch_wall', 'always place torches on the left wall')
+      const reloaded = new MemoryStore(memPath)
+      assert.strictEqual(reloaded.getRules().depositStone, false)
+      assert.strictEqual(reloaded.getRules().noHandMining, true)
+      assert.strictEqual(reloaded.getRules().custom.torch_wall, 'always place torches on the left wall')
+      reloaded.setRule('mine_with_hands', 'true')
+      assert.strictEqual(reloaded.getRules().noHandMining, false)
+      reloaded.setRule('no_hand_mining', 'true')
+      assert.strictEqual(reloaded.getRules().noHandMining, true)
+
+      const bot = Object.assign(new EventEmitter(), {
+        username: 'NavyBench6484',
+        health: 20,
+        food: 20,
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(1612, 74, 1788) },
+        entities: {},
+        players: {},
+        inventory: { items: () => [], slots: [], emptySlotCount: () => 36 },
+        registry: { blocksByName: {} },
+        findBlocks: () => [],
+        blockAt: () => ({ name: 'stone', boundingBox: 'block' }),
+        pathfinder: { setGoal: () => {} },
+        clearControlStates: () => {},
+        chat: () => {}
+      })
+      const brain = new RealmBrain({
+        agent: { bot, _abortTask: () => {} },
+        llm: { configured: false },
+        memory: reloaded,
+        config: { autonomousPlay: false, joinGreeting: false },
+        log: () => {}
+      })
+
+      // Starting work_order at targetY=16 from Y=74 picks the Y=16 supply chest and stores targetY=16
+      const woRes = await executeTool(brain, 'work_order', {
+        action: 'start',
+        item: 'any',
+        targetCount: 512,
+        targetY: 16,
+        depositThreshold: 16
+      }, { sender: 'vinifishy' })
+      assert.strictEqual(woRes.ok, true)
+      assert.strictEqual(brain.activeOrder.targetY, 16)
+      assert.strictEqual(brain.activeOrder.depositThreshold, 16)
+      assert.deepStrictEqual(brain.activeOrder.depositChest, { x: 1611, y: 16, z: 1788 })
+
+      // Stranded underground at Y=10 under solid stone with 0 pickaxes, 0 wood, and no reachable chests -> refuses bare-handed digging
+      bot.entity.position = new Vec3(1540, 10, 1750)
+      const mineFail = await executeTool(brain, 'mine_blocks', { item: 'stone', count: 4 }, { sender: 'vinifishy' })
+      assert.strictEqual(mineFail.ok, false)
+      assert.match(mineFail.error, /0 pickaxes/i)
+
+      const surfFail = await executeTool(brain, 'surface', {}, { sender: 'vinifishy' })
+      assert.strictEqual(surfFail.ok, false)
+      assert.match(surfFail.error, /0 pickaxes/i)
+    } finally {
+      fs.rmSync(memPath, { force: true })
+    }
+  })
 })

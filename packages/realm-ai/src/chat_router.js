@@ -240,14 +240,31 @@ function parseFallbackCommand (text, sender, bot) {
   if (/\b(?:strip\s*mine|branch\s*mine)\b/.test(lower)) {
     const yMatch = lower.match(/\b(?:at\s+)?y(?:[\s-]*level)?\s*[:=]?\s*(-?\d{1,3})\b/)
     const depMatch = lower.match(/\bevery\s+(\d{1,3})\s*(?:items?|ores?|blocks?)?\b/)
-    const oreMatch = lower.match(/\b(?:for|mine)\s+(?:(\d+)\s+)?(iron|diamond|diamonds|coal|copper|gold|redstone|lapis|emerald|quartz|debris|ancient_debris)\b/)
-    const spec = oreMatch ? resolveOreStripSpec(oreMatch[2]) : null
+    const totalMatch = lower.match(/\b(?:total\s+of|until\s+you\s+have(?:\s+a\s+total\s+of)?|quota\s+of|need)\s+(\d{1,4})\b/)
+    const untilStopped = /\buntil\s+(?:commanded|told|asked|ordered|instructed|stopped|i\s+say)\b|\bkeep\s+strip\s*mining\b/.test(lower)
+    const oreMatch = lower.match(/\b(?:for|mine)\s+(?:(\d{1,4})\s+)?(all\s+ores?|any|iron|diamond|diamonds|coal|copper|gold|redstone|lapis|emerald|quartz|debris|ancient_debris)\b/)
+    const rawOre = oreMatch ? oreMatch[2].replace(/^all\s+ores?$/, 'any') : null
+    const spec = rawOre ? resolveOreStripSpec(rawOre) : null
+    const explicitQty = totalMatch ? Number(totalMatch[1]) : (oreMatch?.[1] ? Number(oreMatch[1]) : null)
+    if (untilStopped || (explicitQty && explicitQty > 32)) {
+      return {
+        name: 'work_order',
+        args: {
+          action: 'start',
+          item: spec ? (spec.key === 'any' ? 'any' : spec.key) : 'any',
+          targetCount: untilStopped ? 512 : explicitQty,
+          depositSurplus: true,
+          ...(yMatch ? { targetY: Number(yMatch[1]) } : {}),
+          ...(depMatch ? { depositThreshold: Math.max(1, Number(depMatch[1])) } : {})
+        }
+      }
+    }
     if (yMatch || depMatch || spec) {
       return {
         name: 'strip_mine',
         args: {
           ore: spec ? spec.key : 'any',
-          ...(oreMatch?.[1] ? { count: Number(oreMatch[1]) } : {}),
+          ...(explicitQty ? { count: explicitQty } : {}),
           ...(yMatch ? { targetY: Number(yMatch[1]) } : {}),
           ...(depMatch ? { depositThreshold: Math.max(1, Number(depMatch[1])) } : {})
         }

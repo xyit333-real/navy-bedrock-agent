@@ -50,6 +50,11 @@ const MINED_VALUABLE_ITEMS = new Set([
   'quartz', 'gold_nugget', 'ancient_debris', 'amethyst_shard'
 ])
 
+const MINED_STONE_ITEMS = new Set([
+  'cobblestone', 'cobbled_deepslate', 'stone', 'deepslate',
+  'granite', 'diorite', 'andesite', 'tuff', 'calcite', 'blackstone'
+])
+
 const READY_FOOD_ITEMS = [
   'cooked_beef', 'cooked_porkchop', 'golden_carrot', 'cooked_mutton',
   'cooked_chicken', 'cooked_salmon', 'cooked_cod', 'cooked_rabbit',
@@ -241,6 +246,7 @@ module.exports = {
   CONTAINER_BLOCKS,
   SURPLUS_KEEP_RE,
   MINED_VALUABLE_ITEMS,
+  MINED_STONE_ITEMS,
   READY_FOOD_ITEMS,
   READY_FOOD_SET,
   TORCH_RE,

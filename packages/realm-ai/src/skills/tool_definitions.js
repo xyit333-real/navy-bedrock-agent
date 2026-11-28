@@ -371,14 +371,16 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'work_order',
-    description: 'Start, check, or cancel a persistent multi-trip resource quota with supply-chest restock & ore/gem deposits.',
+    description: 'Start, check, or cancel a persistent multi-trip resource quota (or continuous mining) with supply-chest restock, ore/gem deposits, and stone saving.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', description: '"start", "status", or "cancel"' },
-        item: { type: 'string', description: 'Resource/ore for start ("any" for general strip mining, iron, diamond, coal, copper, gold, redstone, lapis, log)' },
-        targetCount: { type: 'integer', description: 'Total quota (default 64, or 128 for any)' },
-        depositSurplus: { type: 'boolean', description: 'Deposit mined ores/surplus between trips (default true)' }
+        item: { type: 'string', description: 'Resource/ore for start ("any" for all ores/gems, iron, diamond, coal, copper, gold, redstone, lapis, log)' },
+        targetCount: { type: 'integer', description: 'Total quota (default 64, 128 for any, or 512 for continuous "until stopped")' },
+        targetY: { type: 'integer', description: 'Optional Y-level override for strip mining (e.g. 16 or -59)' },
+        depositThreshold: { type: 'integer', description: 'Optional ore/gem batch size before supply-chest deposit (default 16)' },
+        depositSurplus: { type: 'boolean', description: 'Deposit mined ores/stone/surplus between trips (default true)' }
       },
       required: ['action']
     }

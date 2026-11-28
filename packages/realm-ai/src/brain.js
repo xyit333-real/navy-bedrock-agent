@@ -441,6 +441,7 @@ class RealmBrain {
         this._respawnTimer = null
       }
       this.soak?.recordDeath()
+      this._lastDeathAt = Date.now()
       const p = bot.entity?.position
       const coords = p ? `(${Math.round(p.x)}, ${Math.round(p.y)}, ${Math.round(p.z)})` : 'unknown coordinates'
       if (this.soak) {
@@ -1408,7 +1409,10 @@ class RealmBrain {
         try {
           let res = null
           if (order.mode === 'strip_mine' && order.ore) {
-            const supplyChest = !this.soak ? this.getMineSupplyChest() : null
+            const orderPosHint = (order.targetY !== null && order.targetY !== undefined && bot.entity?.position)
+              ? { x: bot.entity.position.x, y: order.targetY, z: bot.entity.position.z }
+              : null
+            const supplyChest = !this.soak ? this.getMineSupplyChest(orderPosHint) : null
             await ensureTaskSupplies(this.agent, {
               needTools: ['pickaxe'],
               minPickaxes: 2,
@@ -1424,9 +1428,11 @@ class RealmBrain {
               ore: order.ore,
               count: Math.min(order.item === 'any' ? 32 : 16, remaining),
               maxLength: 40,
+              targetY: order.targetY ?? undefined,
               mineEntrance: this.soak ? null : this.memory?.getMineEntrance?.(),
               supplyChest,
-              depositThreshold: 16,
+              depositThreshold: order.depositThreshold ?? 16,
+              depositStone: this.memory?.getRules?.()?.depositStone !== false,
               say: (msg) => this.saySafe(msg),
               signal
             })

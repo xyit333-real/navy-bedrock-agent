@@ -4,7 +4,7 @@ const dig = require('@bedboo/agent/src/dig')
 const restSkill = require('@bedboo/agent/src/skills/rest')
 const { isNight } = restSkill
 const { extractCoordsFromText } = require('./locator')
-const { hasCarriedBed } = require('./skills/common')
+const { hasCarriedBed, countSupplyItems } = require('./skills/common')
 const { countOrderItem, resolveBedCraftItem } = require('./survival_planner')
 const {
   claimNearbyBed,
@@ -18,6 +18,7 @@ const {
   compostItems,
   containerAction,
   boatAction,
+  underOpenSkyIgnoringTrees,
   placeTorches,
   ensureTaskSupplies,
   terraformArea,
@@ -38,6 +39,19 @@ const {
   labelStorageSigns,
   unloadToStorageRoom
 } = require('./storage')
+
+const NO_HAND_MINING_MSG = 'Cannot dig stone underground with 0 pickaxes and no wood or reachable supply chests (bare-handed stone mining is disabled).'
+
+function isStrandedBareHandedUnderground (brain, bot) {
+  if (!bot?.entity?.position || typeof bot.blockAt !== 'function') return false
+  if (brain.memory?.getRules?.()?.noHandMining === false) return false
+  if (bot.entity.position.y >= 48) return false
+  if (underOpenSkyIgnoringTrees(bot)) return false
+  if (dig.hasAnyPickaxe(bot)) return false
+  const sup = countSupplyItems(bot)
+  if (sup.wood >= 5) return false
+  return true
+}
 
 /**
  * Dispatch a tool invocation from the LLM or deterministic fallback parser against the RealmBrain instance.
@@ -66,7 +80,10 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       brain._idlePausedUntil = Date.now() + 120000
       return { ok: true, status: 'stopped', holdPosition: true, pausedAutonomousSeconds: 120 }
     case 'strip_mine': {
-      const supplyChest = brain.soak ? null : brain.getMineSupplyChest()
+      const targetYHint = (args.targetY !== undefined && args.targetY !== null && Number.isFinite(Number(args.targetY)) && bot?.entity?.position)
+        ? { x: bot.entity.position.x, y: Number(args.targetY), z: bot.entity.position.z }
+        : null
+      const supplyChest = brain.soak ? null : brain.getMineSupplyChest(targetYHint)
       await ensureTaskSupplies(agent, {
         needTools: ['pickaxe'],
         minPickaxes: 2,
@@ -87,6 +104,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         mineEntrance: brain.soak ? null : brain.memory?.getMineEntrance?.(),
         supplyChest,
         depositThreshold: args.depositThreshold ?? 16,
+        depositStone: brain.memory?.getRules?.()?.depositStone !== false,
         say: (msg) => brain.saySafe(msg),
         signal
       })
@@ -143,9 +161,18 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         const item = spec ? spec.item : (['wood', 'logs', 'trees'].includes(rawItem) ? 'log' : rawItem)
         const targetCount = Math.max(1, Math.min(512, Math.round(Number(args.targetCount) || (item === 'any' ? 128 : 64))))
         const depositSurplus = args.depositSurplus !== false
+        const parsedTargetY = (args.targetY !== undefined && args.targetY !== null && args.targetY !== '' && Number.isFinite(Number(args.targetY)))
+          ? Math.round(Number(args.targetY))
+          : null
+        const depositThreshold = (args.depositThreshold !== undefined && args.depositThreshold !== null && Number.isFinite(Number(args.depositThreshold)))
+          ? Math.max(1, Math.min(64, Math.round(Number(args.depositThreshold))))
+          : 16
+        const nearPosForSupply = (parsedTargetY !== null && bot?.entity?.position)
+          ? { x: bot.entity.position.x, y: parsedTargetY, z: bot.entity.position.z }
+          : null
         let depositChest = null
         if (depositSurplus) {
-          const supplyChest = spec ? brain.getMineSupplyChest() : null
+          const supplyChest = spec ? brain.getMineSupplyChest(nearPosForSupply) : null
           const homeChest = brain.getHomeChest()
           const nearby = discoverStorageContainers(bot, { radius: 16 })
           if (supplyChest) {
@@ -165,6 +192,8 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           ore: spec ? spec.key : null,
           mode: spec ? 'strip_mine' : 'gather_blocks',
           targetCount,
+          targetY: parsedTargetY,
+          depositThreshold,
           depositSurplus,
           depositChest,
           owner: sender || null,
@@ -194,6 +223,21 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           return runAgentSkill(agent, 'craft', { item: 'torch', count: craftable }, { signal, timeout: 60000 })
         }
       }
+      const pureWoodCraft = ['stick', 'sticks', 'torch', 'torches', 'crafting_table'].includes(req) || /_planks$/.test(req)
+      if (!pureWoodCraft && isStrandedBareHandedUnderground(brain, bot)) {
+        await ensureTaskSupplies(agent, {
+          needTools: ['pickaxe'],
+          minPickaxes: 1,
+          scanLiveChests: true,
+          memory: brain.memory,
+          homeChest: brain.getHomeChest(),
+          supplyChest: brain.soak ? null : brain.getMineSupplyChest(),
+          signal
+        }).catch(() => {})
+        if (isStrandedBareHandedUnderground(brain, bot)) {
+          return { ok: false, error: NO_HAND_MINING_MSG }
+        }
+      }
       return runAgentSkill(agent, 'obtain', { item: args.item, count: args.count ?? 1 }, { signal, timeout: 300000 })
     }
     case 'mine_blocks': {
@@ -201,8 +245,12 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         needTools: ['pickaxe'],
         memory: brain.memory,
         homeChest: brain.getHomeChest(),
+        supplyChest: brain.soak ? null : brain.getMineSupplyChest(),
         signal
       }).catch(() => {})
+      if (isStrandedBareHandedUnderground(brain, bot)) {
+        return { ok: false, error: NO_HAND_MINING_MSG }
+      }
       const entrance = !brain.soak ? brain.memory?.getMineEntrance?.() : null
       const curDim = bot?.game?.dimension || 'overworld'
       const here = bot?.entity?.position
@@ -341,8 +389,23 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       }
       return crafted
     }
-    case 'surface':
+    case 'surface': {
+      if (isStrandedBareHandedUnderground(brain, bot)) {
+        await ensureTaskSupplies(agent, {
+          needTools: ['pickaxe'],
+          minPickaxes: 1,
+          scanLiveChests: true,
+          memory: brain.memory,
+          homeChest: brain.getHomeChest(),
+          supplyChest: brain.soak ? null : brain.getMineSupplyChest(),
+          signal
+        }).catch(() => {})
+        if (isStrandedBareHandedUnderground(brain, bot)) {
+          return { ok: false, error: NO_HAND_MINING_MSG }
+        }
+      }
       return runAgentSkill(agent, 'surface', {}, { signal, timeout: 120000 })
+    }
     case 'drop_items':
       return brain.withSuppressedToolBreak(() => dropItems(agent, {
         item: args.item,

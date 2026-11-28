@@ -18,6 +18,7 @@ module.exports = {
   CONTAINER_BLOCKS: common.CONTAINER_BLOCKS,
   SURPLUS_KEEP_RE: common.SURPLUS_KEEP_RE,
   MINED_VALUABLE_ITEMS: common.MINED_VALUABLE_ITEMS,
+  MINED_STONE_ITEMS: common.MINED_STONE_ITEMS,
   sleep: common.sleep,
   hasCarriedBed: common.hasCarriedBed,
   BREED_FOODS: farming.BREED_FOODS,

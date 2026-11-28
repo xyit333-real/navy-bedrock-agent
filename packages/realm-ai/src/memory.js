@@ -5,7 +5,10 @@ const path = require('path')
 const DEFAULT_MEMORY_PATH = path.resolve(__dirname, '..', '.memory.json')
 const DEFAULT_RULES = {
   stayNearPlayers: true,
-  maxWanderRadius: 48
+  maxWanderRadius: 48,
+  depositStone: true,
+  noHandMining: true,
+  custom: {}
 }
 const DEFAULT_NOTES = {
   proximity_protocol: 'Stay within 48 blocks of players instead of wandering far on your own.'
@@ -88,11 +91,18 @@ class MemoryStore {
     }
     if (parsed && typeof parsed === 'object') {
       const hadRules = Boolean(parsed.rules && typeof parsed.rules === 'object')
-      const cleanRules = { ...DEFAULT_RULES }
+      const cleanRules = { ...DEFAULT_RULES, custom: {} }
       if (parsed.rules && typeof parsed.rules === 'object') {
         if (typeof parsed.rules.stayNearPlayers === 'boolean') cleanRules.stayNearPlayers = parsed.rules.stayNearPlayers
         if (Number.isFinite(Number(parsed.rules.maxWanderRadius)) && Number(parsed.rules.maxWanderRadius) >= 12) {
           cleanRules.maxWanderRadius = Math.round(Number(parsed.rules.maxWanderRadius))
+        }
+        if (typeof parsed.rules.depositStone === 'boolean') cleanRules.depositStone = parsed.rules.depositStone
+        if (typeof parsed.rules.noHandMining === 'boolean') cleanRules.noHandMining = parsed.rules.noHandMining
+        if (parsed.rules.custom && typeof parsed.rules.custom === 'object') {
+          for (const [ck, cv] of Object.entries(parsed.rules.custom)) {
+            if (ck) cleanRules.custom[String(ck).slice(0, 40)] = String(cv ?? '').slice(0, 140)
+          }
         }
       }
       this.data = {
@@ -414,20 +424,50 @@ class MemoryStore {
 
   setRule (key, value) {
     if (!key) return
-    if (key === 'stayNearPlayers') {
-      this.data.rules.stayNearPlayers = /^(1|true|yes|on)$/i.test(String(value).trim()) || value === true
+    const cleanKey = String(key).trim().slice(0, 40)
+    const lowerKey = cleanKey.toLowerCase().replace(/[\s-]+/g, '_')
+    const parseBoolVal = (v) => /^(1|true|yes|on|always|enable|enabled)$/i.test(String(v).trim()) || v === true
+    if (!this.data.rules || typeof this.data.rules !== 'object') {
+      this.data.rules = { ...DEFAULT_RULES, custom: {} }
+    }
+    if (!this.data.rules.custom || typeof this.data.rules.custom !== 'object') {
+      this.data.rules.custom = {}
+    }
+    if (key === 'stayNearPlayers' || lowerKey === 'stay_near_players') {
+      this.data.rules.stayNearPlayers = parseBoolVal(value)
       this.save()
-    } else if (key === 'maxWanderRadius') {
+    } else if (key === 'maxWanderRadius' || lowerKey === 'max_wander_radius') {
       const n = Number(value)
       if (Number.isFinite(n) && n >= 12) {
         this.data.rules.maxWanderRadius = Math.round(n)
         this.save()
       }
+    } else if (['depositstone', 'deposit_stone', 'deposit_stones', 'save_stone', 'keep_stone'].includes(lowerKey)) {
+      this.data.rules.depositStone = parseBoolVal(value)
+      this.save()
+    } else if (['mine_with_hands', 'hand_mining', 'dig_with_hands'].includes(lowerKey)) {
+      this.data.rules.noHandMining = !parseBoolVal(value)
+      this.save()
+    } else if (['nohandmining', 'no_hand_mining', 'never_mine_with_hands'].includes(lowerKey)) {
+      this.data.rules.noHandMining = parseBoolVal(value)
+      this.save()
+    } else {
+      const keys = Object.keys(this.data.rules.custom)
+      if (!Object.prototype.hasOwnProperty.call(this.data.rules.custom, cleanKey) && keys.length >= 24) {
+        delete this.data.rules.custom[keys[0]]
+      }
+      this.data.rules.custom[cleanKey] = String(value ?? '').trim().slice(0, 140)
+      this.save()
     }
   }
 
   getRules () {
-    return { ...DEFAULT_RULES, ...(this.data.rules || {}) }
+    const r = this.data.rules || {}
+    return {
+      ...DEFAULT_RULES,
+      ...r,
+      custom: { ...(r.custom || {}) }
+    }
   }
 
   getStorage () {

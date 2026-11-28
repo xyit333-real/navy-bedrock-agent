@@ -11,6 +11,7 @@ const {
   CONTAINER_BLOCKS,
   TOOL_TIER_ORDER,
   MINED_VALUABLE_ITEMS,
+  MINED_STONE_ITEMS,
   toolTierRank,
   sleep,
   createFarmMovements,
@@ -257,25 +258,25 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
           if (sh) desiredList.push({ stack: sh, want: 1 })
         }
         if (targetName === 'mining_kit') {
-          const isHighPick = (n) => /^(?:iron|diamond|netherite)_pickaxe$/.test(n || '')
-          let highPickCount = Object.entries(carriedCounts)
-            .filter(([k]) => isHighPick(k))
+          const isWorkPick = (n) => /^(?:copper|iron|diamond|netherite)_pickaxe$/.test(n || '')
+          let workPickCount = Object.entries(carriedCounts)
+            .filter(([k]) => isWorkPick(k))
             .reduce((s, [, v]) => s + v, 0) +
-            desiredList.filter(d => isHighPick(d.stack?.name)).reduce((s, d) => s + d.want, 0)
-          if (highPickCount < 2) {
+            desiredList.filter(d => isWorkPick(d.stack?.name)).reduce((s, d) => s + d.want, 0)
+          if (workPickCount < 2) {
             const extraPicks = contents
-              .filter(it => it && isHighPick(it.name))
+              .filter(it => it && isWorkPick(it.name))
               .sort((a, b) => toolTierRank(a.name) - toolTierRank(b.name))
             for (const st of extraPicks) {
-              if (highPickCount >= 2) break
+              if (workPickCount >= 2) break
               const alreadyQueued = desiredList.filter(d => d.stack === st).reduce((s, d) => s + d.want, 0)
               const avail = (st.count || 1) - alreadyQueued
               if (avail <= 0) continue
-              const take = Math.min(avail, 2 - highPickCount)
+              const take = Math.min(avail, 2 - workPickCount)
               for (let k = 0; k < take; k++) {
                 desiredList.push({ stack: st, want: 1 })
               }
-              highPickCount += take
+              workPickCount += take
             }
           }
         }
@@ -368,6 +369,18 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
         depositPlan = allCarried
           .filter(it => MINED_VALUABLE_ITEMS.has(it.name))
           .map(st => ({ stack: st, maxPut: st.count }))
+      } else if (targetName === 'mined_stone' || targetName === 'stones') {
+        let stoneReserve = 32
+        for (const st of allCarried) {
+          if (!MINED_STONE_ITEMS.has(st.name)) continue
+          let put = st.count || 0
+          if (stoneReserve > 0 && (st.name === 'cobblestone' || st.name === 'cobbled_deepslate')) {
+            const keep = Math.min(put, stoneReserve)
+            stoneReserve -= keep
+            put -= keep
+          }
+          if (put > 0) depositPlan.push({ stack: st, maxPut: put })
+        }
       } else if (targetName) {
         let matches = allCarried.filter(it => it.name.toLowerCase() === targetName)
         if (!matches.length) {

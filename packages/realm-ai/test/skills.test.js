@@ -45,7 +45,13 @@ describe('@bedboo/realm-ai skills & containers', () => {
       assert.deepStrictEqual(snap.nicknames, { jankboteko1153: 'Jank' })
       assert.strictEqual(snap.notes.base, '-10, 70, 6')
       assert.ok(snap.notes.proximity_protocol)
-      assert.deepStrictEqual(snap.rules, { stayNearPlayers: true, maxWanderRadius: 32 })
+      assert.deepStrictEqual(snap.rules, {
+        stayNearPlayers: true,
+        maxWanderRadius: 32,
+        depositStone: true,
+        noHandMining: true,
+        custom: {}
+      })
     } finally {
       fs.rmSync(tmpFile, { force: true })
     }
@@ -1679,9 +1685,210 @@ describe('@bedboo/realm-ai skills & containers', () => {
       // 10 minutes later -> announces again
       assert.ok(qm.checkSupplyStatus(alertBot, t0 + 100000 + 600000))
       assert.strictEqual(alertLines.length, 2)
+
+      // Suppressed during death / respawn / post-death recovery
+      assert.strictEqual(qm.checkSupplyStatus({ ...alertBot, health: 0 }, t0 + 2_000_000), null)
+      qm.brain._awaitingRespawn = true
+      assert.strictEqual(qm.checkSupplyStatus({ ...alertBot, health: 20 }, t0 + 2_000_000), null)
+      qm.brain._awaitingRespawn = false
+      qm.brain.activeTaskLabel = 'post-death recovery'
+      assert.strictEqual(qm.checkSupplyStatus({ ...alertBot, health: 20 }, t0 + 2_000_000), null)
+      qm.brain.activeTaskLabel = null
+      qm.brain._lastDeathAt = t0 + 1_990_000
+      assert.strictEqual(qm.checkSupplyStatus({ ...alertBot, health: 20 }, t0 + 2_000_000), null)
     } finally {
       navigateMod.movements = origMovements
       navigateMod.goto = origGoto
+    }
+  })
+
+  it('overflows surplus stone into adjacent chests, withdraws 2 copper pickaxes, focuses on requested ore, and rotates away from water pits', async () => {
+    const { Vec3 } = require('vec3')
+    const { stripMine } = require('../src/skills')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const digMod = require('@bedboo/agent/src/dig')
+    const combatMod = require('@bedboo/agent/src/skills/combat')
+    const agentInv = require('@bedboo/agent/src/inventory')
+
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    const origStepTo = navigateMod.stepTo
+    const origNearStr = digMod.nearStructure
+    const origDigBlock = digMod.digBlock
+    const origPickup = digMod.pickupNear
+    const origEquipCombat = combatMod.equipForCombat
+    const origMakeRoom = agentInv.makeRoom
+
+    try {
+      const supplyPos = new Vec3(1611, 16, 1788)
+      const overflowPos = new Vec3(1611, 16, 1790)
+
+      // Primary supply chest has 23 stacks occupied (only 4 free slots < 6) and holds copper pickaxes + supplies
+      const primaryStacks = [
+        { type: 901, name: 'copper_pickaxe', metadata: 0, count: 1 },
+        { type: 901, name: 'copper_pickaxe', metadata: 0, count: 1 },
+        { type: 901, name: 'copper_pickaxe', metadata: 0, count: 1 },
+        { type: 50, name: 'torch', metadata: 0, count: 32 },
+        { type: 364, name: 'cooked_beef', metadata: 0, count: 16 },
+        { type: 5, name: 'oak_planks', metadata: 0, count: 32 },
+        ...Array.from({ length: 17 }, (_, idx) => ({ type: 1000 + idx, name: `saved_ore_${idx}`, metadata: 0, count: 64 }))
+      ]
+      const overflowStacks = []
+      let makeRoomCalls = 0
+
+      // Start with 96 cobblestone + 20 diorite and only 2 free inventory slots
+      const botInv = [
+        { type: 4, name: 'cobblestone', metadata: 0, count: 64 },
+        { type: 4, name: 'cobblestone', metadata: 0, count: 32 },
+        { type: 1, name: 'diorite', metadata: 0, count: 20 }
+      ]
+      let forceLowFreeSlots = true
+
+      navigateMod.ensurePathfinder = () => {}
+      navigateMod.movements = () => ({ exclusionAreasBreak: [] })
+      navigateMod.goto = async (b, goal) => {
+        if (Number.isFinite(goal?.x) && Number.isFinite(goal?.z) && b?.entity) {
+          b.entity.position = new Vec3(goal.x + 0.5, goal.y ?? b.entity.position.y, goal.z + 0.5)
+        }
+        return { reached: true, ms: 1 }
+      }
+      const steppedPositions = []
+      navigateMod.stepTo = async (b, dest) => {
+        steppedPositions.push({ x: dest.x, y: dest.y, z: dest.z })
+        b.entity.position = new Vec3(dest.x + 0.5, dest.y, dest.z + 0.5)
+        return true
+      }
+      combatMod.equipForCombat = async () => {}
+      digMod.nearStructure = () => false
+      digMod.pickupNear = async () => {}
+      agentInv.makeRoom = async () => { makeRoomCalls++ }
+
+      const blockMap = new Map()
+      // Tunnel starts east from supplyPos (1611, 16, 1788) -> step 1 at (1612, 16, 1788):
+      // - Adjacent coal_ore at (1612, 16, 1787) should NOT be mined when ore='iron'
+      // - Adjacent iron_ore at (1612, 16, 1789) SHOULD be mined
+      // - Water pit floor at (1613, 15, 1788) with air above (1613, 16..17, 1788) -> must rotate instead of stepping onto (1613, 16, 1788)!
+      blockMap.set('1612,16,1787', 'coal_ore')
+      blockMap.set('1612,16,1789', 'iron_ore')
+      blockMap.set('1613,15,1788', 'water')
+      blockMap.set('1613,16,1788', 'air')
+      blockMap.set('1613,17,1788', 'air')
+
+      const dugBlocks = []
+      digMod.digBlock = async (_b, blk) => {
+        dugBlocks.push(blk.name)
+        blockMap.set(`${blk.position.x},${blk.position.y},${blk.position.z}`, 'air')
+        if (blk.name === 'iron_ore') {
+          botInv.push({ type: 18, name: 'raw_iron', metadata: 0, count: 4 })
+        }
+        return true
+      }
+
+      const makeWindowFor = (stacks) => ({
+        inventoryStart: 27,
+        containerItems: () => stacks.filter(s => s.count > 0),
+        withdraw: async (type, _meta, count, nbt) => {
+          const src = stacks.find(s => s.type === type && s.count > 0)
+          if (!src) return
+          const take = Math.min(src.count, count)
+          src.count -= take
+          if (src.name.endsWith('_pickaxe')) {
+            botInv.push({ type, name: src.name, metadata: 0, count: take, nbt })
+          } else {
+            const dst = botInv.find(i => i.name === src.name)
+            if (dst) dst.count += take
+            else botInv.push({ type, name: src.name, metadata: 0, count: take, nbt })
+          }
+        },
+        deposit: async (type, _meta, count, nbt) => {
+          const idx = botInv.findIndex(i => i.type === type && i.count > 0)
+          if (idx < 0) return
+          const item = botInv[idx]
+          const put = Math.min(item.count, count)
+          const dst = stacks.find(s => s.name === item.name && s.count + put <= 64)
+          if (dst) dst.count += put
+          else stacks.push({ type, name: item.name, metadata: 0, count: put, nbt })
+          item.count -= put
+          if (item.count <= 0) botInv.splice(idx, 1)
+          forceLowFreeSlots = false
+        },
+        close: async () => {}
+      })
+
+      const bot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(1620.5, 16, 1788.5), yaw: -Math.PI / 2 },
+        registry: { blocksByName: { chest: { id: 54 } }, itemsByName: {} },
+        findBlocks: ({ matching }) => (Array.isArray(matching) && matching.includes(54) ? [supplyPos, overflowPos] : []),
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if (f.equals(supplyPos) || f.equals(overflowPos)) {
+            return { name: 'chest', position: f, boundingBox: 'block', getProperties: () => ({}) }
+          }
+          const k = `${f.x},${f.y},${f.z}`
+          if (blockMap.has(k)) {
+            const nm = blockMap.get(k)
+            if (nm === 'water') return { name: 'water', position: f, boundingBox: 'empty', diggable: false }
+            if (nm === 'air') return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+            return { name: nm, position: f, boundingBox: 'block', diggable: true }
+          }
+          return { name: 'stone', position: f, boundingBox: 'block', diggable: true }
+        },
+        canDigBlock: () => true,
+        equip: async () => {},
+        placeBlock: async () => {},
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => (forceLowFreeSlots ? 2 : Math.max(8, 36 - botInv.length)),
+          items: () => botInv
+        },
+        openContainer: async (block) => {
+          if (block.position.equals(overflowPos)) return makeWindowFor(overflowStacks)
+          return makeWindowFor(primaryStacks)
+        }
+      }
+
+      const res = await stripMine({ bot }, {
+        ore: 'iron',
+        count: 16,
+        maxLength: 3,
+        direction: 'east',
+        // Distant deep mineEntrance at Y=-59 must NOT override Y=16!
+        mineEntrance: { x: 1527, y: -59, z: 1779, dimension: 'overworld' },
+        supplyChest: { x: 1611, y: 16, z: 1788, dimension: 'overworld' },
+        depositThreshold: 16
+      })
+
+      assert.strictEqual(res.ok, true)
+      assert.strictEqual(res.targetY, 16)
+      // 2 copper pickaxes withdrawn from supply chest
+      const copperPicks = botInv.filter(i => i.name === 'copper_pickaxe').reduce((s, i) => s + (i.count || 1), 0)
+      assert.strictEqual(copperPicks, 2, 'mining_kit should restock 2 copper_pickaxes')
+      // Surplus stone overflowed into adjacent chest while keeping 32 cobblestone reserve and 0 tosses
+      const keptCobble = botInv.filter(i => i.name === 'cobblestone').reduce((s, i) => s + i.count, 0)
+      assert.strictEqual(keptCobble, 32, 'should keep 32-block cobblestone reserve')
+      assert.strictEqual(overflowStacks.find(s => s.name === 'cobblestone')?.count, 64, '64 surplus cobblestone should overflow into adjacent chest')
+      assert.strictEqual(overflowStacks.find(s => s.name === 'diorite')?.count, 20, '20 diorite should overflow into adjacent chest')
+      assert.strictEqual(primaryStacks.some(s => s.name === 'cobblestone'), false, 'primary chest with <6 free slots must reserve space for ores/tools')
+      assert.strictEqual(makeRoomCalls, 0, 'must unload stone into chest instead of tossing')
+      // Focused on iron_ore, skipping coal_ore
+      assert.ok(dugBlocks.includes('iron_ore'), 'should mine adjacent iron_ore')
+      assert.strictEqual(dugBlocks.includes('coal_ore'), false, 'focused iron mining must skip adjacent coal_ore veins')
+      // Must NOT step onto (1613, 16, 1788) over water pit at (1613, 15, 1788)
+      assert.strictEqual(steppedPositions.some(p => p.x === 1613 && p.z === 1788), false, 'must rotate away from water pit instead of stepping over water')
+      assert.ok(res.turns >= 1, 'expected at least 1 turn away from water pit')
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+      navigateMod.stepTo = origStepTo
+      digMod.nearStructure = origNearStr
+      digMod.digBlock = origDigBlock
+      digMod.pickupNear = origPickup
+      combatMod.equipForCombat = origEquipCombat
+      agentInv.makeRoom = origMakeRoom
     }
   })
 })

@@ -8,8 +8,9 @@ const world = require('@bedboo/agent/src/world')
 const stations = require('@bedboo/agent/src/stations')
 const craftMod = require('@bedboo/agent/src/skills/craft')
 const { setPreserveOrePickaxe } = require('@bedboo/agent/src/skill')
-const { sleep, clampInt, MINED_VALUABLE_ITEMS, createWalkMovements, pickFillerItem, findPlacementRef } = require('./common')
+const { sleep, clampInt, MINED_VALUABLE_ITEMS, MINED_STONE_ITEMS, createWalkMovements, pickFillerItem, findPlacementRef } = require('./common')
 const { containerAction } = require('./containers')
+const { discoverStorageContainers, withContainer } = require('../storage')
 const { findPlayer, walkToPosition, goToPlayer } = require('./navigation')
 const { maybeAutoPlaceTorch } = require('./lighting')
 
@@ -480,10 +481,10 @@ const STRIP_CARDINALS = [
  * Field-craft replacement stone/iron pickaxes and torches mid-staircase or mid-tunnel from carried materials
  * so deep strip mines never run dark or punch deepslate bare-handed.
  */
-async function maintainStripMineKit (bot, { needRank = 1, preserveIronForOre = false, keepItem = null, signal } = {}) {
+async function maintainStripMineKit (bot, { needRank = 1, preserveIronForOre = false, keepItem = null, allowToss = true, signal } = {}) {
   if (signal?.aborted || !bot?.inventory) return
   const freeNow = typeof bot.inventory?.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : inventory.freeSlots(bot)
-  if (freeNow <= 2 && typeof bot.toss === 'function') {
+  if (allowToss && freeNow <= 2 && typeof bot.toss === 'function') {
     await inventory.makeRoom(bot, { min: 4, target: 6, keep: keepItem ? [keepItem, 'stone_pickaxe', 'copper_pickaxe'] : ['stone_pickaxe', 'copper_pickaxe'] }).catch(() => {})
   }
   if (typeof bot.recipesFor !== 'function') return
@@ -572,7 +573,7 @@ function findBlockingProtectedZone (agent, pos) {
 /**
  * Simple straight-line 1x2 strip-mining skill at the optimal Bedrock Y-level for any ore.
  */
-async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, direction = 'forward', targetY, mineEntrance = null, supplyChest = null, depositThreshold = 16, restockFromSupply = true, mineAllOres, onStep = null, say = null, signal } = {}) {
+async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, direction = 'forward', targetY, mineEntrance = null, supplyChest = null, depositThreshold = 16, depositStone = true, restockFromSupply = true, mineAllOres, onStep = null, say = null, signal } = {}) {
   const bot = agent.bot
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
 
@@ -586,7 +587,7 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
     return { ok: false, error: `${spec.key} spawns in ${spec.dimension} (currently in ${curDim}).` }
   }
 
-  const effectiveMineAll = mineAllOres ?? (spec.key === 'any' || Boolean(supplyChest))
+  const effectiveMineAll = mineAllOres ?? (spec.key === 'any')
   const needRank = PICKAXE_TIER_RANK[spec.minPickTier] || 1
   const want = clampInt(count, 1, 256, 16)
   const limit = clampInt(maxLength, 4, 128, 48)
@@ -607,7 +608,27 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
   }
   let startValuables = snapshotValuables()
   const depositedTotals = {}
+  const depositedStoneTotals = {}
+  let stoneStationFull = false
   let depositTrips = 0
+
+  const getSurplusStonePlan = () => {
+    if (!bot?.inventory || typeof bot.inventory.items !== 'function') return []
+    const allCarried = bot.inventory.items().filter(Boolean)
+    let stoneReserve = 32
+    const plan = []
+    for (const st of allCarried) {
+      if (!MINED_STONE_ITEMS.has(st.name)) continue
+      let put = st.count || 0
+      if (stoneReserve > 0 && (st.name === 'cobblestone' || st.name === 'cobbled_deepslate')) {
+        const keep = Math.min(put, stoneReserve)
+        stoneReserve -= keep
+        put -= keep
+      }
+      if (put > 0) plan.push({ stack: st, maxPut: put })
+    }
+    return plan
+  }
 
   const gainedNow = () => {
     if (spec.item === 'any') {
@@ -623,7 +644,13 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
   const needsSupplyRestock = () => {
     if (!bot?.inventory || typeof bot.inventory.items !== 'function') return false
     const items = bot.inventory.items().filter(Boolean)
-    const missingGoodPick = bestPickaxeTierRank(bot) < Math.max(needRank, 3)
+    const desiredPickRank = (validSupplyChest && Number.isFinite(validSupplyChest.y) && validSupplyChest.y >= 0)
+      ? Math.max(needRank, 2)
+      : Math.max(needRank, 3)
+    const goodPicks = items
+      .filter(i => /_pickaxe$/.test(i.name) && (PICKAXE_TIER_RANK[i.name.replace(/_pickaxe$/, '')] || 0) >= desiredPickRank)
+      .reduce((s, i) => s + (i.count || 1), 0)
+    const missingGoodPick = bestPickaxeTierRank(bot) < desiredPickRank || goodPicks < 1
     const torchCount = items.filter(i => /^(?:torch|soul_torch|copper_torch)$/.test(i.name)).reduce((s, i) => s + (i.count || 1), 0)
     const foodCount = items.filter(i => /^(?:cooked_.*|bread|baked_potato|golden_carrot|apple)$/.test(i.name)).reduce((s, i) => s + (i.count || 1), 0)
     const woodCount = items.filter(i => /_(?:log|planks)$/.test(i.name) || i.name === 'stick').reduce((s, i) => s + (i.count || 1), 0)
@@ -646,6 +673,91 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
         return true
       }
     }
+    return false
+  }
+
+  const depositSurplusStoneAtSupply = async () => {
+    if (!validSupplyChest || depositStone === false || signal?.aborted) return false
+    let plan = getSurplusStonePlan()
+    if (!plan.length) return false
+
+    let depositedCount = 0
+    const primaryVec = new Vec3(
+      Math.floor(validSupplyChest.x),
+      Math.floor(validSupplyChest.y ?? bot.entity.position.y),
+      Math.floor(validSupplyChest.z)
+    )
+    const primaryBlock = typeof bot.blockAt === 'function' ? bot.blockAt(primaryVec) : null
+    if (primaryBlock && typeof bot.openContainer === 'function') {
+      let win = null
+      try {
+        win = await bot.openContainer(primaryBlock)
+        const cap = Number.isFinite(win?.inventoryStart) ? win.inventoryStart : 27
+        const cStacks = (win?.containerItems?.() || []).filter(Boolean)
+        const usedSlots = Math.max(cStacks.length, Array.isArray(win?.slots) ? win.slots.slice(0, cap).filter(Boolean).length : 0)
+        const emptySlots = Math.max(0, cap - usedSlots)
+        if (emptySlots >= 6) {
+          let slotBudget = emptySlots - 5
+          for (const { stack, maxPut } of plan) {
+            if (signal?.aborted || slotBudget <= 0) break
+            const put = Math.min(stack.count || 0, maxPut, slotBudget * 64)
+            if (put <= 0) continue
+            const stackName = stack.name
+            try {
+              await win.deposit(stack.type, stack.metadata ?? null, put, stack.nbt)
+              depositedStoneTotals[stackName] = (depositedStoneTotals[stackName] || 0) + put
+              depositedCount += put
+              slotBudget -= Math.max(1, Math.ceil(put / 64))
+            } catch {
+              break
+            }
+          }
+        }
+      } catch {} finally {
+        try { await win?.close?.() } catch {}
+      }
+    }
+
+    plan = getSurplusStonePlan()
+    if (plan.length > 0 && !signal?.aborted) {
+      const adjContainers = discoverStorageContainers(bot, { origin: primaryVec, radius: 5, maxVertical: 3 })
+        .filter(c => !c.positions.some(p =>
+          Math.floor(p.x) === primaryVec.x &&
+          Math.floor(p.y) === primaryVec.y &&
+          Math.floor(p.z) === primaryVec.z
+        ))
+      for (const adj of adjContainers) {
+        plan = getSurplusStonePlan()
+        if (!plan.length || signal?.aborted) break
+        await withContainer(agent, adj, async (win) => {
+          const cap = Number.isFinite(win?.inventoryStart) ? win.inventoryStart : 27
+          const cStacks = (win?.containerItems?.() || []).filter(Boolean)
+          const usedSlots = Math.max(cStacks.length, Array.isArray(win?.slots) ? win.slots.slice(0, cap).filter(Boolean).length : 0)
+          let emptySlots = Math.max(0, cap - usedSlots)
+          if (emptySlots <= 0) return
+          for (const { stack, maxPut } of plan) {
+            if (signal?.aborted || emptySlots <= 0) break
+            const put = Math.min(stack.count || 0, maxPut, emptySlots * 64)
+            if (put <= 0) continue
+            const stackName = stack.name
+            try {
+              await win.deposit(stack.type, stack.metadata ?? null, put, stack.nbt)
+              depositedStoneTotals[stackName] = (depositedStoneTotals[stackName] || 0) + put
+              depositedCount += put
+              emptySlots -= Math.max(1, Math.ceil(put / 64))
+            } catch {
+              break
+            }
+          }
+        }, { signal }).catch(() => {})
+      }
+    }
+
+    if (depositedCount > 0) {
+      stoneStationFull = false
+      return true
+    }
+    stoneStationFull = true
     return false
   }
 
@@ -686,6 +798,13 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
         }
         startValuables = snapshotValuables()
       }
+      if (depositStone !== false && !signal?.aborted) {
+        const stoneMoved = await depositSurplusStoneAtSupply()
+        if (stoneMoved) {
+          touched = true
+          if (!depRes?.ok) depositTrips++
+        }
+      }
     }
     if (restock && restockFromSupply && !restockEmpty && !signal?.aborted && needsSupplyRestock()) {
       const prevCoal = inventory.count(bot, 'coal')
@@ -717,18 +836,30 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
     const supplySameLevel = !Number.isFinite(validSupplyChest.y) || Math.abs(here.y - validSupplyChest.y) <= 20
     const needDep = shouldDepositMined()
     if (supplySameLevel && (distSupply > 96 || needsSupplyRestock() || needDep)) {
-      await visitSupplyChest({ deposit: needDep, restock: true })
+      await visitSupplyChest({ deposit: needDep || (depositStone !== false && getSurplusStonePlan().length > 0), restock: true })
     }
   }
 
-  await maintainStripMineKit(bot, { needRank, preserveIronForOre, keepItem: spec.item === 'any' ? null : spec.item, signal }).catch(() => {})
+  await maintainStripMineKit(bot, {
+    needRank,
+    preserveIronForOre,
+    keepItem: spec.item === 'any' ? null : spec.item,
+    allowToss: !(depositStone !== false && validSupplyChest && !stoneStationFull),
+    signal
+  }).catch(() => {})
   if (bestPickaxeTierRank(bot) < needRank) {
     return { ok: false, error: `Mining ${spec.key} requires at least a ${spec.minPickTier}_pickaxe.` }
   }
 
-  const goalY = Number.isFinite(Number(targetY))
+  const sameLevelSupplyY = (validSupplyChest && Number.isFinite(validSupplyChest.y) && Math.abs(bot.entity.position.y - validSupplyChest.y) <= 16)
+    ? Math.round(validSupplyChest.y)
+    : null
+  const sameLevelEntranceY = (mineEntrance && Number.isFinite(mineEntrance.y) && Math.abs(bot.entity.position.y - mineEntrance.y) <= 20)
+    ? Math.round(mineEntrance.y)
+    : null
+  const goalY = (targetY !== undefined && targetY !== null && targetY !== '' && Number.isFinite(Number(targetY)))
     ? Math.round(Number(targetY))
-    : (spec.targetY ?? mineEntrance?.y ?? validSupplyChest?.y ?? Math.round(bot.entity.position.y))
+    : (spec.targetY ?? sameLevelSupplyY ?? sameLevelEntranceY ?? (bot.entity.position.y < 40 ? Math.round(bot.entity.position.y) : (mineEntrance?.y ?? validSupplyChest?.y ?? Math.round(bot.entity.position.y))))
 
   setPreserveOrePickaxe(bot, preserveIronForOre)
   try {
@@ -1001,6 +1132,8 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       }
     }
 
+    let lastSafeTunnelPos = bot.entity.position.floored()
+
     for (let i = 0; dugSteps < limit && airWalkSteps < maxAirWalk && i < limit + maxAirWalk && !signal?.aborted && Date.now() < deadline; i++) {
       if (bot.health <= 0 || !bot.entity) {
         stoppedReason = 'died'
@@ -1012,11 +1145,28 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
         stoppedReason = 'died'
         break
       }
-      if (bot.entity.isInWater) {
+      const curBlockAtFeet = typeof bot.blockAt === 'function' ? bot.blockAt(bot.entity.position.floored()) : null
+      if (bot.entity.isInWater || (curBlockAtFeet && world.isWater(curBlockAtFeet))) {
+        if (lastSafeTunnelPos && bot.entity.position.distanceTo(lastSafeTunnelPos) > 1.2) {
+          await walkToPosition(agent, lastSafeTunnelPos, { range: 1, timeout: 15000, signal, allowDigFallback: false }).catch(() => {})
+        }
         stoppedReason = 'water_hazard'
         break
       }
-      await maintainStripMineKit(bot, { needRank, preserveIronForOre, keepItem: spec.item === 'any' ? null : spec.item, signal }).catch(() => {})
+      const preferChestOverToss = Boolean(
+        depositStone !== false &&
+        validSupplyChest &&
+        !stoneStationFull &&
+        (!Number.isFinite(validSupplyChest.y) || Math.abs(bot.entity.position.y - validSupplyChest.y) <= 20) &&
+        Math.hypot(validSupplyChest.x - bot.entity.position.x, validSupplyChest.z - bot.entity.position.z) <= 64
+      )
+      await maintainStripMineKit(bot, {
+        needRank,
+        preserveIronForOre,
+        keepItem: spec.item === 'any' ? null : spec.item,
+        allowToss: !preferChestOverToss,
+        signal
+      }).catch(() => {})
       if (bestPickaxeTierRank(bot) < needRank || !dig.hasAnyPickaxe(bot)) {
         if (validSupplyChest && restockFromSupply && !restockEmpty) {
           const resumePos = bot.entity.position.floored()
@@ -1030,20 +1180,24 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
           break
         }
       }
-      if (i === 0 || i % 8 === 0) {
-        const keepArgs = [spec.item !== 'any' ? spec.item : null, 'stone_pickaxe', 'copper_pickaxe'].filter(Boolean)
-        await inventory.makeRoom(bot, { min: 4, target: 6, keep: keepArgs }).catch(() => {})
-      }
       const freeSlots = typeof bot.inventory?.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : inventory.freeSlots(bot)
-      if (freeSlots <= 2 && validSupplyChest) {
+      if (freeSlots <= 3 && validSupplyChest) {
+        const supplySameY = !Number.isFinite(validSupplyChest.y) || Math.abs(bot.entity.position.y - validSupplyChest.y) <= 20
+        const supplyHoriz = Math.hypot(validSupplyChest.x - bot.entity.position.x, validSupplyChest.z - bot.entity.position.z) <= 64
         const hasValuables = [...MINED_VALUABLE_ITEMS].some(n => inventory.count(bot, n) > 0)
-        if (hasValuables) {
+        const hasSurplusStone = depositStone !== false && !stoneStationFull && getSurplusStonePlan().length > 0
+        if (supplySameY && (hasValuables || (supplyHoriz && hasSurplusStone))) {
           const resumePos = bot.entity.position.floored()
           await visitSupplyChest({ deposit: true, restock: true })
           if (!signal?.aborted && gainedNow() < want && dugSteps + 1 < limit) {
             await walkToPosition(agent, resumePos, { range: 2, timeout: 120000, signal, allowDigFallback: false }).catch(() => {})
           }
         }
+      }
+      const freeBeforeToss = typeof bot.inventory?.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : inventory.freeSlots(bot)
+      if (freeBeforeToss <= 3 || ((i === 0 || i % 8 === 0) && !preferChestOverToss)) {
+        const keepArgs = [spec.item !== 'any' ? spec.item : null, 'stone_pickaxe', 'copper_pickaxe'].filter(Boolean)
+        await inventory.makeRoom(bot, { min: 4, target: 6, keep: keepArgs }).catch(() => {})
       }
       const freeAfter = typeof bot.inventory?.emptySlotCount === 'function' ? bot.inventory.emptySlotCount() : inventory.freeSlots(bot)
       if (freeAfter <= 1) {
@@ -1160,7 +1314,27 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
 
       const floorPos = nextFeet.offset(0, -1, 0)
       const floorBlk = bot.blockAt(floorPos)
-      if (!floorBlk || (world.isPassable(floorBlk) && !world.isLiquid(floorBlk))) {
+      if (floorBlk && world.isLava(floorBlk)) {
+        dirIdx = (dirIdx + 1) % 4
+        turns++
+        continue
+      }
+      if (floorBlk && world.isWater(floorBlk)) {
+        const filler = pickFillerItem(bot)
+        const pr = filler ? findPlacementRef(bot, floorPos) : null
+        let pluggedWater = false
+        if (filler && pr) {
+          await bot.equip(filler, 'hand').catch(() => {})
+          await bot.placeBlock(pr.ref, pr.face).catch(() => {})
+          const afterFloor = bot.blockAt(floorPos)
+          pluggedWater = Boolean(afterFloor && !world.isPassable(afterFloor) && !world.isLiquid(afterFloor))
+        }
+        if (!pluggedWater) {
+          dirIdx = (dirIdx + 1) % 4
+          turns++
+          continue
+        }
+      } else if (!floorBlk || world.isPassable(floorBlk)) {
         const filler = pickFillerItem(bot)
         const pr = filler ? findPlacementRef(bot, floorPos) : null
         if (filler && pr) {
@@ -1180,6 +1354,9 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       if (stepped) {
         steps++
         consecutiveStepFails = 0
+        if (!bot.entity.isInWater) {
+          lastSafeTunnelPos = bot.entity.position.floored()
+        }
       } else {
         consecutiveStepFails++
         if (consecutiveStepFails >= 4) {
@@ -1228,6 +1405,7 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       oresMined,
       turns,
       deposited: depositedTotals,
+      depositedStone: depositedStoneTotals,
       depositTrips,
       stoppedReason,
       ...(stoppedReason === 'died'

@@ -186,6 +186,16 @@ class QuirkMonitor {
 
   checkSupplyStatus (bot, now = Date.now()) {
     if (this.brain.soak || !this.supplyAlertIntervalMs) return null
+    if (typeof bot?.health === 'number' && bot.health <= 0) return null
+    if (
+      this.brain._awaitingRespawn ||
+      this.brain.activeTaskLabel === 'post-death recovery' ||
+      this.brain.agent?.isRecovering ||
+      this.brain.agent?._recovering ||
+      (this.brain._lastDeathAt && now - this.brain._lastDeathAt < 30000)
+    ) {
+      return null
+    }
     if (this._startedAt && now - this._startedAt < 90000) return null
     if (this._lastSupplyAlertAt && now - this._lastSupplyAlertAt < this.supplyAlertIntervalMs) return null
     const hasHumanOnline = Object.values(bot.players || {}).some(p => p?.username && p.username !== bot.username)
