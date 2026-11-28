@@ -29,6 +29,7 @@ module.exports = {
   runAgentSkill: common.runAgentSkill,
   createWalkMovements: common.createWalkMovements,
   walkToPosition: navigation.walkToPosition,
+  walkUpToSurfaceViaWaypoints: navigation.walkUpToSurfaceViaWaypoints,
   surfaceIfNeededFor: navigation.surfaceIfNeededFor,
   followPlayer: navigation.followPlayer,
   guardArea: navigation.guardArea,

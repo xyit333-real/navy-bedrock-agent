@@ -401,27 +401,49 @@ async function surface (bot, { signal, timeout = 240000 } = {}) {
         feet = bot.entity.position.floored()
       }
     }
-    try {
-      // staircase steps move the bot to other columns: aim again at the surface of the column it is in
-      for (let i = 0; i < 6 && !underOpenSky(bot) && spent() < timeout; i++) {
-        const f = bot.entity.position.floored()
-        const top = world.surfaceY(bot, f.x, f.z, { top: 319, bottom: f.y, ground: (b) => world.isSolid(b) && !/leaves/.test(b.name) })
-        progress(bot, 'surface', { from: f.y, to: top })
-        await climbUp(bot, { targetY: top ?? f.y + 64, signal, timeout: timeout - spent() })
+    let climbBlockedErr = null
+    const overheadProtected = columnProtected(bot, feet.x, feet.z, feet.y)
+    if (overheadProtected) {
+      log(bot, `surface: protected zone overhead at ${navigate.fmt(feet)}; refusing to dig vertical shaft`)
+      climbBlockedErr = new SkillError(`protected zone overhead at ${navigate.fmt(feet)}; refusing to dig vertical shaft`, { code: 'UNSAFE' })
+    } else {
+      try {
+        // staircase steps move the bot to other columns: aim again at the surface of the column it is in
+        for (let i = 0; i < 6 && !underOpenSky(bot) && spent() < timeout; i++) {
+          const f = bot.entity.position.floored()
+          if (columnProtected(bot, f.x, f.z, f.y)) {
+            climbBlockedErr = new SkillError(`protected zone overhead at ${navigate.fmt(f)}; refusing to dig vertical shaft`, { code: 'UNSAFE' })
+            break
+          }
+          const top = world.surfaceY(bot, f.x, f.z, { top: 319, bottom: f.y, ground: (b) => world.isSolid(b) && !/leaves/.test(b.name) })
+          const climbTarget = (top !== null && top > f.y) ? top : f.y + 64
+          progress(bot, 'surface', { from: f.y, to: climbTarget })
+          await climbUp(bot, { targetY: climbTarget, signal, timeout: timeout - spent() })
+        }
+      } catch (err) {
+        if (isAbort(err)) throw err
+        if (err.code === 'MISSING' || err.code === 'UNSAFE') climbBlockedErr = err
+        log(bot, `surface: ${err.message}`)
       }
-    } catch (err) {
-      if (isAbort(err)) throw err
-      log(bot, `surface: ${err.message}`)
     }
     if (!underOpenSky(bot)) {
-      log(bot, 'surface: climbing did not get out; pathfinder')
+      const walkOnly = Boolean(climbBlockedErr) || !hasAnyPickaxe(bot)
+      log(bot, walkOnly ? 'surface: trying walk-only pathfinder (no digging)' : 'surface: climbing did not get out; pathfinder')
       const { goals } = require('mineflayer-pathfinder')
-      for (let i = 0; i < 4 && !underOpenSky(bot) && spent() < timeout; i++) {
+      const moves = walkOnly ? navigate.movements(bot, { canDig: false, allow1by1towers: false, scafoldingBlocks: [] }) : undefined
+      const maxTries = walkOnly ? 2 : 4
+      for (let i = 0; i < maxTries && !underOpenSky(bot) && spent() < timeout; i++) {
         const f = bot.entity.position.floored()
         const t = world.surfaceY(bot, f.x, f.z, { top: 319, bottom: f.y, ground: (b) => world.isSolid(b) && !/leaves/.test(b.name) })
-        await navigate.goto(bot, new goals.GoalY(Math.min(t ?? f.y + 16, f.y + 24)), { signal, timeout: Math.min(90000, timeout - spent()), attempts: 2, escape: false })
-          .catch((e) => { if (isAbort(e)) throw e; log(bot, `surface: ${e.message}`) })
+        await navigate.goto(bot, new goals.GoalY(Math.min(t ?? f.y + 16, f.y + 24)), {
+          signal,
+          movements: moves,
+          timeout: Math.min(walkOnly ? 20000 : 90000, timeout - spent()),
+          attempts: walkOnly ? 1 : 2,
+          escape: false
+        }).catch((e) => { if (isAbort(e)) throw e; log(bot, `surface: ${e.message}`) })
       }
+      if (!underOpenSky(bot) && climbBlockedErr) throw climbBlockedErr
     }
   }
   if (!underOpenSky(bot)) throw new SkillError(`could not reach the surface from ${navigate.fmt(bot.entity.position)}`, { code: 'NO_PATH' })
@@ -439,6 +461,21 @@ function safetyMsSince (safety, since) {
   }
   if (safety.busy?.since >= since) ms += Date.now() - safety.busy.since
   return ms
+}
+
+/** whether a protected zone sits in the column above `y` (prevents pillaring straight up into a player base) */
+function columnProtected (bot, x, z, y) {
+  const maxY = Math.min(319, y + 96)
+  for (let yy = y; yy <= maxY; yy += 2) {
+    if (world.isProtected(bot, new Vec3(x, yy, z))) return true
+  }
+  return world.isProtected(bot, new Vec3(x, y + 1, z))
+}
+
+const PICKAXE_ROCK_RE = /(?:^|_)(?:stone|cobblestone|deepslate|cobbled_deepslate|andesite|diorite|granite|tuff|netherrack|blackstone|basalt|obsidian|ore)$/
+
+function hasAnyPickaxe (bot) {
+  return (bot?.inventory?.items?.() || []).some((i) => i && /_pickaxe$/.test(i.name || '') && (i.count ?? 1) > 0)
 }
 
 /** whether any liquid is in the column above `y` (up to the top of the world) */
@@ -514,9 +551,12 @@ async function climbUp (bot, { targetY, signal, timeout = 240000, maxSteps = 400
       await pillarStep(bot, signal)
     } catch (err) {
       if (isAbort(err)) throw err
-      if (err.code === 'MISSING' && !inventory.filler(bot)) {
-        if (!(await stairStepUp(bot, signal))) throw err
-        continue
+      if (err.code === 'MISSING') {
+        if (!inventory.filler(bot) && !/pickaxe/i.test(err.message)) {
+          if (!(await stairStepUp(bot, signal))) throw err
+          continue
+        }
+        throw err
       }
       // a fight in the middle of the jump (the sword in the hand now, the bot knocked aside): the same step again
       const safety = agentOf(bot)?.safety
@@ -611,6 +651,10 @@ async function clearCell (bot, pos, signal) {
     const lavaNear = world.FACES.some((f) => f.y !== -1 && world.isLava(bot.blockAt(pos.plus(f))))
     if (!b.diggable || world.isLava(b) || lavaNear || world.isProtected(bot, pos) || world.isProtectedBlock(b.name) || navigate.isStructureBlock(b.name)) {
       throw new SkillError(`unsafe to dig ${b.name} at ${navigate.fmt(pos)}`, { code: 'UNSAFE' })
+    }
+    const needsPick = Boolean(inventory.harvestToolNames(bot.registry, b)?.some((t) => t.endsWith('_pickaxe'))) || PICKAXE_ROCK_RE.test(b.name || '')
+    if (needsPick && !hasAnyPickaxe(bot)) {
+      throw new SkillError(`cannot dig ${b.name} at ${navigate.fmt(pos)} without a pickaxe`, { code: 'MISSING' })
     }
     await navigate.digSafe(bot, b, signal)
     await waitTicks(bot, 2, signal)
@@ -707,4 +751,4 @@ const surfaceSkill = defineSkill('surface', (bot, args) => surface(bot, args), {
 const fishSkill = defineSkill('fish', (bot, args) => fish(bot, args), { description: 'fish with a rod on a shore (bot.fish)' })
 const escapeSkill = defineSkill('escape', (bot, args) => escape(bot, args), { description: 'out of the water, up to the sky, away from a spot (last-resort unstick)' })
 
-module.exports = { skills: { food: foodSkill, surface: surfaceSkill, fish: fishSkill, escape: escapeSkill }, food, surface, escape, fish, fishingSpot, nearestBank, swimToBank, climbUp, pillarStep, stairStepUp, swimUp, inWater, foodPoints, foodItems, safetyMsSince, underOpenSky, dryColumn, nearestPrey, PREY, COOKED }
+module.exports = { skills: { food: foodSkill, surface: surfaceSkill, fish: fishSkill, escape: escapeSkill }, food, surface, escape, fish, fishingSpot, nearestBank, swimToBank, climbUp, pillarStep, stairStepUp, swimUp, inWater, foodPoints, foodItems, safetyMsSince, underOpenSky, columnProtected, dryColumn, nearestPrey, PREY, COOKED }

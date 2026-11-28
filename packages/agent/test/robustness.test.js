@@ -1090,4 +1090,55 @@ describe('Phase 4 lifecycle caps, cancellation, and WeakMap hooks', () => {
       digMod.collectBlocks = origCollect
     }
   })
+
+  it('survive.surface refuses bare-handed stone digging and refuses vertical shafts under overhead protected zones', async () => {
+    const surviveMod = require('../src/skills/survive')
+    const navigateMod = require('../src/skills/navigate')
+    const { setContext } = require('../src/skill')
+    const origGoto = navigateMod.goto
+    const origMoves = navigateMod.movements
+    let dugCount = 0
+    try {
+      navigateMod.movements = () => ({ canDig: false })
+      navigateMod.goto = async () => { throw new Error('NoPath') }
+
+      const makeCaveBot = (invItems, zones = []) => {
+        const b = {
+          game: { dimension: 'overworld' },
+          entity: { position: new Vec3(1613.5, 16, 1786.5), eyeHeight: 1.62, onGround: true, isInWater: false },
+          registry: { blocksByName: {}, itemsByName: {} },
+          inventory: { items: () => invItems, slots: [] },
+          blockAt: (p) => {
+            const f = p.floored()
+            if (f.y >= 75) return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+            if (f.x === 1613 && f.z === 1786 && (f.y === 16 || f.y === 17)) {
+              return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+            }
+            return { name: 'deepslate', position: f, boundingBox: 'block', diggable: true }
+          },
+          dig: async () => { dugCount++ },
+          setControlState: () => {},
+          clearControlStates: () => {},
+          waitForTicks: async () => {}
+        }
+        setContext(b, { agent: { state: { protectedZones: zones } }, log: () => {}, progress: () => {} })
+        return b
+      }
+
+      // 1. Bare-handed bot under deepslate: refuses to punch rock with fists (MISSING)
+      const bareBot = makeCaveBot([{ name: 'cobblestone', count: 32 }], [])
+      await assert.rejects(() => surviveMod.surface(bareBot, { timeout: 5000 }), (err) => err.code === 'MISSING' && /without a pickaxe/i.test(err.message))
+      assert.strictEqual(dugCount, 0, 'must not dig deepslate bare-handed')
+
+      // 2. Pickaxe-equipped bot at Y=16 directly under Yurt Civilization (Y=28..128): refuses vertical shaft (UNSAFE)
+      const zones = [{ name: 'Yurt Civilization', dimension: 'overworld', min: { x: 1558, y: 28, z: 1656 }, max: { x: 1814, y: 128, z: 1912 } }]
+      const pickBot = makeCaveBot([{ name: 'iron_pickaxe', count: 1 }, { name: 'cobblestone', count: 32 }], zones)
+      assert.strictEqual(surviveMod.columnProtected(pickBot, 1613, 1786, 16), true)
+      await assert.rejects(() => surviveMod.surface(pickBot, { timeout: 5000 }), (err) => err.code === 'UNSAFE' && /protected zone overhead/i.test(err.message))
+      assert.strictEqual(dugCount, 0, 'must not dig vertical shaft underneath a protected zone')
+    } finally {
+      navigateMod.goto = origGoto
+      navigateMod.movements = origMoves
+    }
+  })
 })

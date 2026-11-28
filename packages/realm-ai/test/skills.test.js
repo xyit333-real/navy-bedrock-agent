@@ -2414,4 +2414,156 @@ describe('@bedboo/realm-ai skills & containers', () => {
       fs.rmSync(tmpMemPath, { force: true })
     }
   })
+
+  it('v1.5.8 hotfix: chest_interact resupply stays in chest room instead of descending to Y=16 supply chest, and get_food uses storage/stairs/no-hand guard', async () => {
+    const { Vec3 } = require('vec3')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const combatMod = require('@bedboo/agent/src/skills/combat')
+    const { executeTool } = require('../src/tool_executor')
+    const { recordOpenedChest } = require('../src/storage')
+
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    const origEquipCombat = combatMod.equipForCombat
+    const tmpMemPath = path.join(os.tmpdir(), `realm-ai-v158-${Date.now()}.json`)
+    try {
+      let visitedY16 = false
+      navigateMod.ensurePathfinder = () => {}
+      navigateMod.movements = () => ({})
+      navigateMod.goto = async (b, goal) => {
+        if (b?.entity && Number.isFinite(goal?.x) && Number.isFinite(goal?.z)) {
+          const gy = goal.y ?? b.entity.position.y
+          if (gy <= 20) visitedY16 = true
+          b.entity.position = new Vec3(goal.x + 0.5, gy, goal.z + 0.5)
+        }
+        return { reached: true, ms: 1 }
+      }
+      combatMod.equipForCombat = async () => {}
+
+      const mem = new MemoryStore(tmpMemPath)
+      const y16SupplyPos = new Vec3(1611, 16, 1788)
+      const y74StoragePos = new Vec3(1670, 74, 1785)
+      const chests = {
+        '1611,16,1788': [{ type: 4, name: 'cobblestone', metadata: 0, count: 64 }],
+        '1670,74,1785': [
+          { type: 257, name: 'iron_pickaxe', metadata: 0, count: 1 },
+          { type: 50, name: 'torch', metadata: 0, count: 24 },
+          { type: 364, name: 'cooked_beef', metadata: 0, count: 12 },
+          { type: 5, name: 'oak_planks', metadata: 0, count: 16 }
+        ]
+      }
+      const inv = []
+      const ranSkills = []
+      const bot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        food: 6,
+        entity: { position: new Vec3(1667.5, 74, 1785.5), yaw: 0 },
+        entities: {},
+        players: {},
+        registry: { blocksByName: { chest: { id: 54 } }, itemsByName: {}, foodsByName: { cooked_beef: { foodPoints: 8 } } },
+        findBlocks: () => [],
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          const k = `${f.x},${f.y},${f.z}`
+          if (chests[k]) return { name: 'chest', position: f, boundingBox: 'block' }
+          if (bot.entity.position.y < 40 && f.y >= 20 && f.y <= 70) {
+            return { name: 'deepslate', position: f, boundingBox: 'block' }
+          }
+          return { name: f.y < 74 ? 'stone' : 'air', position: f, boundingBox: f.y < 74 ? 'block' : 'empty' }
+        },
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => Math.max(0, 36 - inv.length),
+          items: () => inv
+        },
+        openContainer: async (block) => {
+          const k = `${block.position.x},${block.position.y},${block.position.z}`
+          const stacks = chests[k] || []
+          return {
+            inventoryStart: 27,
+            slots: new Array(63).fill(null),
+            containerItems: () => stacks.filter(s => s.count > 0),
+            withdraw: async (type, _meta, count) => {
+              const st = stacks.find(s => s.type === type && s.count > 0)
+              if (!st) throw new Error('missing')
+              const take = Math.min(st.count, count)
+              st.count -= take
+              const ex = inv.find(i => i.name === st.name)
+              if (ex) ex.count += take
+              else inv.push({ type: st.type, name: st.name, metadata: 0, count: take })
+            },
+            close: async () => {}
+          }
+        }
+      }
+      const agent = {
+        bot,
+        _memory: mem,
+        run: async (skill, args) => {
+          ranSkills.push({ skill, args })
+          return { ok: true, skill, args }
+        }
+      }
+      const brain = {
+        agent,
+        memory: mem,
+        soak: null,
+        getMineSupplyChest: () => ({ x: y16SupplyPos.x, y: y16SupplyPos.y, z: y16SupplyPos.z, dimension: 'overworld' }),
+        getHomeChest: () => null,
+        getProximitySettings: () => ({ stayNearPlayers: false, maxWanderRadius: 48 }),
+        findNearestPlayer: () => null,
+        withSuppressedToolBreak: (fn) => fn(),
+        executeTool: (n, a, o) => executeTool(brain, n, a, o)
+      }
+
+      recordOpenedChest(mem, bot, { name: 'chest', position: y74StoragePos }, chests['1670,74,1785'])
+
+      // 1. Standing at Y=74 chest room: resupply("supply") MUST NOT march down to Y=16 mine chest
+      const resupply = await executeTool(brain, 'chest_interact', { chest: 'supply', item: 'essentials', action: 'withdraw' })
+      assert.strictEqual(resupply.ok, true)
+      assert.strictEqual(resupply.restockedFromStorage, true)
+      assert.strictEqual(visitedY16, false, 'must stay in Y=74 chest room instead of walking 58m down to Y=16 mine chest')
+      assert.ok(inv.some(i => i.name === 'iron_pickaxe'))
+      assert.ok(inv.some(i => i.name === 'cooked_beef'))
+
+      // 2. get_food at Y=16 with food in indexed storage withdraws from storage instead of calling food/surface
+      inv.length = 0
+      chests['1670,74,1785'] = [{ type: 364, name: 'cooked_beef', metadata: 0, count: 10 }]
+      recordOpenedChest(mem, bot, { name: 'chest', position: y74StoragePos }, chests['1670,74,1785'])
+      bot.entity.position = new Vec3(1613.5, 16, 1786.5)
+      const foodFromStorage = await executeTool(brain, 'get_food', { min: 16 })
+      assert.strictEqual(foodFromStorage.ok, true)
+      assert.strictEqual(foodFromStorage.via, 'storage')
+      assert.strictEqual(ranSkills.length, 0, 'get_food satisfied from storage must not invoke food skill')
+
+      // 3. get_food at Y=16 with 0 pickaxes, 0 food in storage, and no waypoint stairs refuses bare-handed underground surfacing
+      inv.length = 0
+      chests['1670,74,1785'] = []
+      recordOpenedChest(mem, bot, { name: 'chest', position: y74StoragePos }, [])
+      bot.entity.position = new Vec3(1613.5, 16, 1786.5)
+      const bareFood = await executeTool(brain, 'get_food', { min: 16 })
+      assert.strictEqual(bareFood.ok, false)
+      assert.match(bareFood.error, /bare-handed stone mining is disabled/i)
+      assert.strictEqual(ranSkills.length, 0, 'must not let food skill call bare-handed survive.surface')
+
+      // 4. With connected 3D staircase waypoints from Y=16 -> Y=74, surface tool climbs stairs instead of digging!
+      const wBottom = mem.recordWaypoint({ x: 1613, y: 16, z: 1786, dimension: 'overworld', kind: 'stair' })
+      const wMid = mem.recordWaypoint({ x: 1640, y: 45, z: 1786, dimension: 'overworld', kind: 'stair', connectFromId: wBottom.id })
+      mem.recordWaypoint({ x: 1667, y: 74, z: 1786, dimension: 'overworld', kind: 'home', label: 'chest_room', connectFromId: wMid.id })
+      bot.entity.position = new Vec3(1613.5, 16, 1786.5)
+      const stairSurf = await executeTool(brain, 'surface', {})
+      assert.strictEqual(stairSurf.ok, true)
+      assert.strictEqual(stairSurf.via, 'waypoints')
+      assert.ok(bot.entity.position.y >= 70, 'expected waypoint stairs to bring bot to Y=74 surface')
+      assert.strictEqual(ranSkills.length, 0, 'surface via waypoint stairs must not dig a vertical shaft')
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+      combatMod.equipForCombat = origEquipCombat
+      fs.rmSync(tmpMemPath, { force: true })
+    }
+  })
 })

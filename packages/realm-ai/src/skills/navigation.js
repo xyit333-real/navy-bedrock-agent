@@ -723,6 +723,57 @@ async function guardArea (agent, { username, radius = 14, signal }) {
   return { status: 'stopped', guarding: username || 'area' }
 }
 
+/**
+ * When underground, try walking up a learned 3D waypoint staircase (e.g. mine stairs -> chest room / home bed)
+ * before resorting to vertical digging via `survive.surface`.
+ */
+async function walkUpToSurfaceViaWaypoints (agent, { memory = null, signal } = {}) {
+  const bot = agent?.bot
+  const mem = memory || agent?._memory || null
+  if (!bot?.entity?.position || !mem || typeof mem.findWaypointPath !== 'function') return false
+  if (survive.underOpenSky(bot)) return true
+  const here = bot.entity.position
+  const dim = bot.game?.dimension || 'overworld'
+  const candidates = []
+  const pushCand = (p) => {
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return
+    if (p.dimension && p.dimension !== dim) return
+    if (p.y < 55 || p.y <= here.y + 8) return
+    candidates.push({ x: p.x, y: p.y, z: p.z })
+  }
+  pushCand(mem.getStorage?.()?.roomCenter)
+  pushCand(mem.getLastBed?.())
+  for (const n of (mem.getWaypoints?.(dim)?.nodes || [])) {
+    pushCand(n)
+  }
+  let bestTarget = null
+  let bestCost = Infinity
+  for (const cand of candidates) {
+    const hops = mem.findWaypointPath(here, cand, { dimension: dim })
+    if (!hops.length) continue
+    const cost = hops.length * 10 + Math.hypot(cand.x - here.x, cand.z - here.z)
+    if (cost < bestCost) {
+      bestCost = cost
+      bestTarget = cand
+    }
+  }
+  if (!bestTarget) return false
+  try {
+    await walkToPosition(agent, bestTarget, {
+      range: 3,
+      goal: 'near',
+      timeout: 120000,
+      signal,
+      allowDigFallback: false,
+      memory: mem
+    })
+  } catch (err) {
+    if (signal?.aborted || err?.code === 'ABORTED' || /preempted|aborted/i.test(err?.message || '')) throw err
+  }
+  const afterY = bot.entity?.position?.y ?? here.y
+  return survive.underOpenSky(bot) || afterY >= 55
+}
+
 async function surfaceIfNeededFor (agent, targetPos, signal) {
   const bot = agent.bot
   if (!bot?.entity || !targetPos) return
@@ -737,6 +788,8 @@ async function surfaceIfNeededFor (agent, targetPos, signal) {
     if (knownHops.length > 0) return
   }
   if (((hasTargetY && targetPos.y - myY > 10) || (distXZ > 48 && (!hasTargetY || targetPos.y >= 40))) && !survive.underOpenSky(bot)) {
+    const climbedStairs = await walkUpToSurfaceViaWaypoints(agent, { memory: mem, signal }).catch(() => false)
+    if (climbedStairs || survive.underOpenSky(bot)) return
     await runAgentSkill(agent, 'surface', {}, { signal, timeout: 120000 }).catch(() => {})
   }
 }
@@ -948,6 +1001,7 @@ module.exports = {
   findThreatNearEscort,
   claimNearbyBed,
   walkToPosition,
+  walkUpToSurfaceViaWaypoints,
   followPlayer,
   guardArea,
   surfaceIfNeededFor,

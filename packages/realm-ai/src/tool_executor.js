@@ -4,12 +4,13 @@ const dig = require('@bedboo/agent/src/dig')
 const restSkill = require('@bedboo/agent/src/skills/rest')
 const { isNight } = restSkill
 const { extractCoordsFromText } = require('./locator')
-const { hasCarriedBed, countSupplyItems, isLogItemName } = require('./skills/common')
+const { hasCarriedBed, countSupplyItems, isLogItemName, carriedEdibleFoodPoints } = require('./skills/common')
 const { countOrderItem, resolveBedCraftItem } = require('./survival_planner')
 const {
   claimNearbyBed,
   runAgentSkill,
   walkToPosition,
+  walkUpToSurfaceViaWaypoints,
   surfaceIfNeededFor,
   followPlayer,
   guardArea,
@@ -361,6 +362,30 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       return res
     }
     case 'get_food': {
+      const minFoodPts = args.min ?? 12
+      if (!brain.soak && brain.memory && Object.keys(brain.memory.getStorage?.()?.chests || {}).length > 0) {
+        await ensureTaskSupplies(agent, {
+          needFood: Math.max(8, Math.ceil(minFoodPts / 4)),
+          allowCraft: false,
+          scanLiveChests: false,
+          maxChestDistance: 96,
+          maxChestVertical: 96,
+          memory: brain.memory,
+          homeChest: brain.getHomeChest(),
+          supplyChest: null,
+          signal
+        }).catch(() => null)
+        const storedPts = carriedEdibleFoodPoints(bot)
+        if (storedPts >= minFoodPts) {
+          return { ok: true, via: 'storage', foodPoints: storedPts }
+        }
+      }
+      if (!underOpenSkyIgnoringTrees(bot)) {
+        await walkUpToSurfaceViaWaypoints(agent, { memory: brain.memory, signal }).catch(() => false)
+        if (isStrandedBareHandedUnderground(brain, bot)) {
+          return { ok: false, error: NO_HAND_MINING_MSG }
+        }
+      }
       const { stayNearPlayers, maxWanderRadius } = brain.getProximitySettings()
       const nearest = brain.findNearestPlayer()
       const boundedDist = brain.soak
@@ -370,15 +395,35 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       return runAgentSkill(
         agent,
         'food',
-        { min: args.min ?? 12, stock: true, radius: boundedRadius, exploreDistance: boundedDist },
+        { min: minFoodPts, stock: true, radius: boundedRadius, exploreDistance: boundedDist },
         { signal, timeout: 150000 }
       )
     }
-    case 'hunt_mobs':
+    case 'hunt_mobs': {
+      if (!underOpenSkyIgnoringTrees(bot)) {
+        await walkUpToSurfaceViaWaypoints(agent, { memory: brain.memory, signal }).catch(() => false)
+        if (isStrandedBareHandedUnderground(brain, bot)) {
+          return { ok: false, error: NO_HAND_MINING_MSG }
+        }
+      }
       return runAgentSkill(agent, 'hunt', { item: args.item, count: args.count ?? 3 }, { signal, timeout: 150000 })
-    case 'fish':
+    }
+    case 'fish': {
+      if (!underOpenSkyIgnoringTrees(bot)) {
+        await walkUpToSurfaceViaWaypoints(agent, { memory: brain.memory, signal }).catch(() => false)
+        if (isStrandedBareHandedUnderground(brain, bot)) {
+          return { ok: false, error: NO_HAND_MINING_MSG }
+        }
+      }
       return runAgentSkill(agent, 'fish', { count: args.count ?? 2, obtainRod: true }, { signal, timeout: 150000 })
+    }
     case 'explore': {
+      if (!underOpenSkyIgnoringTrees(bot)) {
+        await walkUpToSurfaceViaWaypoints(agent, { memory: brain.memory, signal }).catch(() => false)
+        if (isStrandedBareHandedUnderground(brain, bot)) {
+          return { ok: false, error: NO_HAND_MINING_MSG }
+        }
+      }
       const { stayNearPlayers, maxWanderRadius } = brain.getProximitySettings()
       const nearest = brain.findNearestPlayer()
       const maxDist = stayNearPlayers && nearest
@@ -438,6 +483,11 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       return crafted
     }
     case 'surface': {
+      const climbedStairs = await walkUpToSurfaceViaWaypoints(agent, { memory: brain.memory, signal }).catch(() => false)
+      if (climbedStairs && bot?.entity?.position) {
+        const p = bot.entity.position
+        return { ok: true, via: 'waypoints', position: { x: p.x, y: p.y, z: p.z } }
+      }
       if (isStrandedBareHandedUnderground(brain, bot)) {
         await ensureTaskSupplies(agent, {
           needTools: ['pickaxe'],
@@ -542,19 +592,40 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         const itemLower = String(args.item ?? 'all').toLowerCase().trim()
         const isResupplyMode = actLower === 'withdraw' && ['essentials', 'essential', 'basic', 'basics', 'kit', 'gear', 'tools', 'supplies', 'mining_kit', 'food', 'rations'].includes(itemLower)
         const invBefore = isResupplyMode ? inventory.counts(bot) : null
-        let res = await containerAction(agent, {
-          action: args.action ?? 'inspect',
-          item: args.item ?? 'all',
-          count: args.count,
-          x: tx,
-          y: ty,
-          z: tz,
-          memory: brain.memory,
-          signal
-        })
+
+        // If resupplying right inside the main chest room (same-level indexed chests nearby) while the remembered
+        // mine supply chest is on a different Y-level (e.g. Y=16 underground when standing at Y=74), restock directly
+        // from the same-level storage room instead of marching 58 blocks down into the mine first!
+        const curPos = bot?.entity?.position
+        const curDim = bot?.game?.dimension || 'overworld'
+        const allIndexed = Object.values(brain.memory?.getStorage?.()?.chests || {})
+        const hasSameLevelIndexed = Boolean(curPos && allIndexed.some(c =>
+          c?.at && (c.dimension || 'overworld') === curDim &&
+          Math.hypot(c.at.x - curPos.x, c.at.z - curPos.z) <= 48 &&
+          Math.abs((c.at.y ?? curPos.y) - curPos.y) <= 16
+        ))
+        const targetOnDifferentLevel = Boolean(
+          curPos && Number.isFinite(ty) && Math.abs(ty - curPos.y) > 16
+        )
+        const skipFarSupplyDetour = Boolean(
+          isResupplyMode && !Number.isFinite(args.x) && hasSameLevelIndexed && targetOnDifferentLevel
+        )
+
+        let res = skipFarSupplyDetour
+          ? { ok: false, action: 'withdraw', mode: itemLower, withdrew: {} }
+          : await containerAction(agent, {
+            action: args.action ?? 'inspect',
+            item: args.item ?? 'all',
+            count: args.count,
+            x: tx,
+            y: ty,
+            z: tz,
+            memory: brain.memory,
+            signal
+          })
         // When resupplying (essentials / mining_kit / food), top up any remaining gaps from ALL indexed storage chests
         if (isResupplyMode && brain.memory && !signal?.aborted) {
-          const indexedChests = Object.keys(brain.memory.getStorage?.()?.chests || {}).length
+          const indexedChests = allIndexed.length
           const isFoodOnly = ['food', 'rations'].includes(itemLower)
           const curSup = countSupplyItems(bot)
           const needsTopUp = isFoodOnly
@@ -570,7 +641,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
               allowCraft: false,
               scanLiveChests: false,
               maxChestDistance: 96,
-              maxChestVertical: 32,
+              maxChestVertical: skipFarSupplyDetour ? 20 : 96,
               memory: brain.memory,
               homeChest: chestHint === 'home' ? null : homeChest,
               supplyChest: null,
@@ -591,6 +662,18 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
               }
               delete res.error
             }
+          }
+          if (skipFarSupplyDetour && !res.ok && Number.isFinite(tx)) {
+            res = await containerAction(agent, {
+              action: args.action ?? 'inspect',
+              item: args.item ?? 'all',
+              count: args.count,
+              x: tx,
+              y: ty,
+              z: tz,
+              memory: brain.memory,
+              signal
+            })
           }
         }
         if (sender && res?.ok !== false && bot?.entity?.position) brain.soak?.setAnchor(bot.entity.position, 'chest_interact')
