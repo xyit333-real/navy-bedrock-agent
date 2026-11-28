@@ -22,6 +22,45 @@ const DEFAULT_STORAGE = {
   chests: {},
   updatedAt: null
 }
+const DEFAULT_WAYPOINTS = { nodes: [], edges: [] }
+const MAX_WAYPOINT_NODES = 64
+const MAX_WAYPOINT_EDGES = 192
+
+function cloneWaypoints (w = {}) {
+  const nodes = Array.isArray(w?.nodes)
+    ? w.nodes
+      .filter(n => n && n.id && Number.isFinite(Number(n.x)) && Number.isFinite(Number(n.y)) && Number.isFinite(Number(n.z)))
+      .slice(-MAX_WAYPOINT_NODES)
+      .map(n => ({
+        id: String(n.id),
+        x: Math.round(Number(n.x)),
+        y: Math.round(Number(n.y)),
+        z: Math.round(Number(n.z)),
+        dimension: n.dimension || 'overworld',
+        kind: n.kind || 'crumb',
+        label: String(n.label || '').slice(0, 48),
+        updatedAt: Number(n.updatedAt) || 0
+      }))
+    : []
+  const nodeIds = new Set(nodes.map(n => n.id))
+  const seenEdges = new Set()
+  const edges = []
+  if (Array.isArray(w?.edges)) {
+    for (const pair of w.edges) {
+      if (!Array.isArray(pair) || pair.length !== 2) continue
+      const a = String(pair[0])
+      const b = String(pair[1])
+      if (a === b || !nodeIds.has(a) || !nodeIds.has(b)) continue
+      const edge = a < b ? [a, b] : [b, a]
+      const k = `${edge[0]}|${edge[1]}`
+      if (seenEdges.has(k)) continue
+      seenEdges.add(k)
+      edges.push(edge)
+      if (edges.length >= MAX_WAYPOINT_EDGES) break
+    }
+  }
+  return { nodes, edges }
+}
 
 function cloneStorage (s = {}) {
   return {
@@ -48,6 +87,7 @@ class MemoryStore {
     this._saveTimer = null
     this._dirty = false
     this._lastLocSaveAt = 0
+    this._lastCrumbSaveAt = 0
     this.data = {
       nicknames: {},
       notes: { ...DEFAULT_NOTES },
@@ -58,7 +98,8 @@ class MemoryStore {
       mineSupplyChest: null,
       mineSupplyChests: [],
       protectedZones: [],
-      storage: cloneStorage(DEFAULT_STORAGE)
+      storage: cloneStorage(DEFAULT_STORAGE),
+      waypoints: cloneWaypoints(DEFAULT_WAYPOINTS)
     }
     this.load()
   }
@@ -119,7 +160,11 @@ class MemoryStore {
         protectedZones: Array.isArray(parsed.protectedZones)
           ? parsed.protectedZones.filter(z => z && z.name && z.min && z.max).map(z => ({ ...z, min: { ...z.min }, max: { ...z.max }, ...(z.center ? { center: { ...z.center } } : {}) }))
           : [],
-        storage: cloneStorage(parsed.storage || DEFAULT_STORAGE)
+        storage: cloneStorage(parsed.storage || DEFAULT_STORAGE),
+        waypoints: cloneWaypoints(parsed.waypoints || DEFAULT_WAYPOINTS)
+      }
+      if (!this.data.waypoints.nodes.length) {
+        this._seedWaypointsFromHubs()
       }
       if (!hadRules) this.save()
     }
@@ -235,6 +280,7 @@ class MemoryStore {
       dimension: dimension || 'overworld',
       updatedAt: Date.now()
     }
+    this.recordWaypoint({ ...this.data.lastBed, kind: 'home', label: 'home_bed', saveNow: false })
     this.save()
   }
 
@@ -257,6 +303,7 @@ class MemoryStore {
       dimension: dimension || 'overworld',
       updatedAt: Date.now()
     }
+    this.recordWaypoint({ ...this.data.mineEntrance, kind: 'mine_entrance', label: 'mine_entrance', saveNow: false })
     this.save()
     return { ...this.data.mineEntrance }
   }
@@ -292,6 +339,7 @@ class MemoryStore {
     deduped.push(entry)
     this.data.mineSupplyChests = deduped.slice(-12)
     this.data.mineSupplyChest = entry
+    this.recordWaypoint({ ...entry, kind: 'supply_chest', label: entry.label, saveNow: false })
     this.save()
     return { ...entry }
   }
@@ -487,6 +535,17 @@ class MemoryStore {
       updatedAt: patch.updatedAt || Date.now()
     }
     this.data.storage = cloneStorage(next)
+    if (this.data.storage.roomCenter && Number.isFinite(this.data.storage.roomCenter.x)) {
+      this.recordWaypoint({
+        x: this.data.storage.roomCenter.x,
+        y: this.data.storage.roomCenter.y ?? 64,
+        z: this.data.storage.roomCenter.z,
+        dimension: this.data.storage.roomCenter.dimension || 'overworld',
+        kind: 'storage',
+        label: 'storage_room',
+        saveNow: false
+      })
+    }
     this.save()
     return cloneStorage(this.data.storage)
   }
@@ -549,6 +608,225 @@ class MemoryStore {
       categories,
       updatedAt: st.updatedAt
     }
+  }
+
+  _seedWaypointsFromHubs () {
+    if (this.data.lastBed) {
+      this.recordWaypoint({ ...this.data.lastBed, kind: 'home', label: 'home_bed', saveNow: false })
+    }
+    if (this.data.mineEntrance) {
+      this.recordWaypoint({ ...this.data.mineEntrance, kind: 'mine_entrance', label: 'mine_entrance', saveNow: false })
+    }
+    for (const sc of this.getMineSupplyChests()) {
+      this.recordWaypoint({ ...sc, kind: 'supply_chest', label: sc.label || 'supply_chest', saveNow: false })
+    }
+    if (this.data.storage?.roomCenter && Number.isFinite(this.data.storage.roomCenter.x)) {
+      this.recordWaypoint({
+        x: this.data.storage.roomCenter.x,
+        y: this.data.storage.roomCenter.y ?? 64,
+        z: this.data.storage.roomCenter.z,
+        dimension: this.data.storage.roomCenter.dimension || 'overworld',
+        kind: 'storage',
+        label: 'storage_room',
+        saveNow: false
+      })
+    }
+  }
+
+  getWaypoints (dimension = null) {
+    const wp = cloneWaypoints(this.data.waypoints || DEFAULT_WAYPOINTS)
+    if (!dimension) return wp
+    const nodes = wp.nodes.filter(n => (n.dimension || 'overworld') === dimension)
+    const ids = new Set(nodes.map(n => n.id))
+    const edges = wp.edges.filter(([a, b]) => ids.has(a) && ids.has(b))
+    return { nodes, edges }
+  }
+
+  recordWaypoint ({ x, y, z, dimension = 'overworld', kind = 'crumb', label = '', connectFromId = null, mergeRadius = 8, saveNow = true } = {}) {
+    if (!Number.isFinite(Number(x)) || !Number.isFinite(Number(y)) || !Number.isFinite(Number(z))) return null
+    if (!this.data.waypoints) this.data.waypoints = cloneWaypoints(DEFAULT_WAYPOINTS)
+    const wp = this.data.waypoints
+    const rx = Math.round(Number(x))
+    const ry = Math.round(Number(y))
+    const rz = Math.round(Number(z))
+    const dim = dimension || 'overworld'
+    const now = Date.now()
+    const isHub = kind !== 'crumb' && kind !== 'stair'
+
+    let node = null
+    let bestDist = Infinity
+    for (const existing of wp.nodes) {
+      if ((existing.dimension || 'overworld') !== dim) continue
+      const d = Math.hypot(existing.x - rx, existing.y - ry, existing.z - rz)
+      if (d <= mergeRadius && d < bestDist) {
+        bestDist = d
+        node = existing
+      }
+    }
+
+    if (node) {
+      node.updatedAt = now
+      if (isHub && (node.kind === 'crumb' || node.kind === 'stair' || node.kind === kind)) {
+        node.kind = kind
+        node.x = rx
+        node.y = ry
+        node.z = rz
+        if (label) node.label = String(label).slice(0, 48)
+      } else if (label && !node.label) {
+        node.label = String(label).slice(0, 48)
+      }
+    } else {
+      let id = `wp_${rx}_${ry}_${rz}`
+      if (wp.nodes.some(n => n.id === id)) id = `${id}_${now % 1000}`
+      node = {
+        id,
+        x: rx,
+        y: ry,
+        z: rz,
+        dimension: dim,
+        kind: kind || 'crumb',
+        label: String(label || '').slice(0, 48),
+        updatedAt: now
+      }
+      wp.nodes.push(node)
+    }
+
+    const addEdge = (a, b) => {
+      if (!a || !b || a === b) return
+      const pair = a < b ? [a, b] : [b, a]
+      if (!wp.edges.some(([ea, eb]) => ea === pair[0] && eb === pair[1])) {
+        wp.edges.push(pair)
+      }
+    }
+
+    if (connectFromId && connectFromId !== node.id) {
+      const prev = wp.nodes.find(n => n.id === connectFromId && (n.dimension || 'overworld') === dim)
+      if (prev && Math.hypot(prev.x - node.x, prev.y - node.y, prev.z - node.z) <= 40) {
+        addEdge(prev.id, node.id)
+      }
+    }
+    for (const other of wp.nodes) {
+      if (other.id === node.id || (other.dimension || 'overworld') !== dim) continue
+      const d = Math.hypot(other.x - node.x, other.y - node.y, other.z - node.z)
+      if (d <= 18) addEdge(other.id, node.id)
+    }
+
+    // Prune oldest non-hub breadcrumbs if above node cap
+    if (wp.nodes.length > MAX_WAYPOINT_NODES) {
+      const removable = wp.nodes
+        .filter(n => n.id !== node.id && (n.kind === 'crumb' || n.kind === 'stair'))
+        .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0))
+      const dropIds = new Set()
+      let excess = wp.nodes.length - MAX_WAYPOINT_NODES
+      for (const r of removable) {
+        if (excess <= 0) break
+        dropIds.add(r.id)
+        excess--
+      }
+      if (dropIds.size) {
+        wp.nodes = wp.nodes.filter(n => !dropIds.has(n.id))
+        wp.edges = wp.edges.filter(([a, b]) => !dropIds.has(a) && !dropIds.has(b))
+      }
+    }
+    if (wp.edges.length > MAX_WAYPOINT_EDGES) {
+      wp.edges = wp.edges.slice(-MAX_WAYPOINT_EDGES)
+    }
+
+    if (saveNow) {
+      if (isHub || now - (this._lastCrumbSaveAt || 0) >= 4000) {
+        this._lastCrumbSaveAt = now
+        this.save()
+      }
+    }
+    return { ...node }
+  }
+
+  findWaypointPath (fromPos, toPos, { dimension = 'overworld', maxAttachDist = 36 } = {}) {
+    if (!fromPos || !toPos) return []
+    const { nodes, edges } = this.getWaypoints(dimension)
+    if (nodes.length < 2 || !edges.length) return []
+
+    const directDist = Math.hypot(toPos.x - fromPos.x, (toPos.y ?? fromPos.y) - fromPos.y, toPos.z - fromPos.z)
+    const directDy = Math.abs((toPos.y ?? fromPos.y) - fromPos.y)
+    if (directDist <= 28 && directDy <= 12) return []
+
+    const byId = new Map(nodes.map(n => [n.id, n]))
+    const adj = new Map(nodes.map(n => [n.id, []]))
+    for (const [a, b] of edges) {
+      const na = byId.get(a)
+      const nb = byId.get(b)
+      if (!na || !nb) continue
+      const w = Math.hypot(na.x - nb.x, na.y - nb.y, na.z - nb.z) + Math.abs(na.y - nb.y) * 0.5
+      adj.get(a).push({ id: b, w })
+      adj.get(b).push({ id: a, w })
+    }
+
+    const pickNearest = (p) => {
+      let best = null
+      let bestScore = Infinity
+      for (const n of nodes) {
+        const d3 = Math.hypot(n.x - p.x, n.y - (p.y ?? n.y), n.z - p.z)
+        if (d3 > maxAttachDist) continue
+        const dy = Math.abs(n.y - (p.y ?? n.y))
+        const score = d3 + (dy > 14 ? dy * 2 : dy * 0.4)
+        if (score < bestScore) {
+          bestScore = score
+          best = n
+        }
+      }
+      return best
+    }
+
+    const startNode = pickNearest(fromPos)
+    const endNode = pickNearest(toPos)
+    if (!startNode || !endNode) return []
+    if (startNode.id === endNode.id) return []
+
+    // Dijkstra over small graph (<= 64 nodes)
+    const dist = new Map([[startNode.id, 0]])
+    const prev = new Map()
+    const unvisited = new Set(nodes.map(n => n.id))
+    while (unvisited.size) {
+      let u = null
+      let bestD = Infinity
+      for (const id of unvisited) {
+        const d = dist.get(id) ?? Infinity
+        if (d < bestD) { bestD = d; u = id }
+      }
+      if (!u || !Number.isFinite(bestD)) break
+      unvisited.delete(u)
+      if (u === endNode.id) break
+      for (const { id: v, w } of (adj.get(u) || [])) {
+        if (!unvisited.has(v)) continue
+        const alt = bestD + w
+        if (alt < (dist.get(v) ?? Infinity)) {
+          dist.set(v, alt)
+          prev.set(v, u)
+        }
+      }
+    }
+
+    const totalCost = dist.get(endNode.id)
+    if (!Number.isFinite(totalCost)) return []
+    if (totalCost > Math.max(directDist * 4, directDist + 120)) return []
+
+    const pathNodes = []
+    let cur = endNode.id
+    while (cur) {
+      const n = byId.get(cur)
+      if (n) pathNodes.push({ id: n.id, x: n.x, y: n.y, z: n.z, kind: n.kind, label: n.label })
+      cur = prev.get(cur) || null
+    }
+    pathNodes.reverse()
+
+    // Trim endpoints already within 4 blocks of start/destination
+    while (pathNodes.length && Math.hypot(pathNodes[0].x - fromPos.x, pathNodes[0].y - fromPos.y, pathNodes[0].z - fromPos.z) <= 4) {
+      pathNodes.shift()
+    }
+    while (pathNodes.length && Math.hypot(pathNodes[pathNodes.length - 1].x - toPos.x, pathNodes[pathNodes.length - 1].y - (toPos.y ?? pathNodes[pathNodes.length - 1].y), pathNodes[pathNodes.length - 1].z - toPos.z) <= 4) {
+      pathNodes.pop()
+    }
+    return pathNodes
   }
 
   snapshot () {

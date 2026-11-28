@@ -1259,4 +1259,294 @@ describe('@bedboo/realm-ai survival & recovery', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('routes multi-level travel via 3D waypoint graph, prevents switchback false-STUCK, and uses single-open supply chest + stack-merge transfers (Phase 2 v1.5.0)', async () => {
+    const { Vec3 } = require('vec3')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const digMod = require('@bedboo/agent/src/dig')
+    const combatMod = require('@bedboo/agent/src/skills/combat')
+    const agentInv = require('@bedboo/agent/src/inventory')
+    const { walkToPosition, containerAction, stripMine } = require('../src/skills')
+    const { canFitItem } = require('../src/skills/containers')
+
+    const origEnsure = navigateMod.ensurePathfinder
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    const origStepTo = navigateMod.stepTo
+    const origNearStr = digMod.nearStructure
+    const origDigBlock = digMod.digBlock
+    const origPickup = digMod.pickupNear
+    const origEquipCombat = combatMod.equipForCombat
+    const origMakeRoom = agentInv.makeRoom
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'realm-ai-p2-v15-'))
+    try {
+      // 1. Persistent 3D Waypoint Graph: auto-seeding hubs, merging nearby crumbs, chaining stairs, persistence, and Dijkstra hops
+      const memFile = path.join(tmpDir, 'mem.json')
+      const mem = new MemoryStore(memFile)
+      mem.setMineEntrance({ x: 1530, y: -59, z: 1779, dimension: 'overworld' })
+      mem.setMineSupplyChest({ x: 1611, y: 16, z: 1788, dimension: 'overworld', label: 'Iron Supply' })
+
+      const wp0 = mem.recordWaypoint({ x: 1530, y: -59, z: 1779, kind: 'stair', saveNow: false })
+      // Within 8 blocks of wp0 -> merges into wp0 instead of creating a duplicate
+      const wp0Dup = mem.recordWaypoint({ x: 1532, y: -58, z: 1780, kind: 'crumb', saveNow: false })
+      assert.strictEqual(wp0Dup.id, wp0.id, 'nearby breadcrumb within mergeRadius must merge into existing node')
+
+      const wp1 = mem.recordWaypoint({ x: 1555, y: -35, z: 1782, kind: 'stair', connectFromId: wp0.id, saveNow: false })
+      const wp2 = mem.recordWaypoint({ x: 1582, y: -10, z: 1785, kind: 'stair', connectFromId: wp1.id, saveNow: false })
+      const wp3 = mem.recordWaypoint({ x: 1608, y: 15, z: 1787, kind: 'stair', connectFromId: wp2.id, saveNow: true })
+      assert.ok(wp3?.id)
+
+      // Reload from disk and confirm waypoints + edges persisted
+      const reloaded = new MemoryStore(memFile)
+      const hops = reloaded.findWaypointPath(
+        { x: 1524, y: -59, z: 1760 },
+        { x: 1611, y: 16, z: 1788 },
+        { dimension: 'overworld' }
+      )
+      assert.ok(hops.length >= 2, `expected multi-hop stair path, got ${JSON.stringify(hops)}`)
+      assert.strictEqual(hops[0].y, -59)
+      assert.ok(hops.some(h => h.y === -35), 'path should include Y=-35 stair landing')
+      assert.ok(hops.some(h => h.y === -10), 'path should include Y=-10 stair landing')
+
+      // 2. walkToPosition routes hop-by-hop via agent._memory AND extends short-leg vertical staircase budget (45s / 2 attempts)
+      const visitedGoals = []
+      const seenOpts = []
+      navigateMod.ensurePathfinder = () => {}
+      navigateMod.movements = () => ({ exclusionAreasBreak: [] })
+      navigateMod.goto = async (b, goal, opts) => {
+        visitedGoals.push({ x: Math.round(goal.x), y: Math.round(goal.y), z: Math.round(goal.z) })
+        seenOpts.push({ timeout: opts?.timeout, attempts: opts?.attempts })
+        b.entity.position = new Vec3(goal.x + 0.5, goal.y, goal.z + 0.5)
+        return { reached: true, ms: 1 }
+      }
+      const navBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(1524.5, -59, 1760.5) },
+        blockAt: () => ({ name: 'air', boundingBox: 'empty' })
+      }
+      await walkToPosition({ bot: navBot, _memory: reloaded }, { x: 1611, y: 16, z: 1788 }, { allowDigFallback: false })
+      assert.ok(visitedGoals.length >= 3, `expected >=3 waypoint + final hops, got ${JSON.stringify(visitedGoals)}`)
+      assert.strictEqual(visitedGoals[visitedGoals.length - 1].y, 16)
+      assert.ok(visitedGoals.some(g => g.y === -35) && visitedGoals.some(g => g.y === -10), 'walkToPosition must visit intermediate stair hops')
+
+      // Direct short vertical climb (distXZ <= 48, |dy| > 14) with useWaypoints: false gets 45s / 2 attempts
+      seenOpts.length = 0
+      navBot.entity.position = new Vec3(1611.5, -5, 1788.5)
+      await walkToPosition({ bot: navBot, _memory: reloaded }, { x: 1611, y: 16, z: 1788 }, { timeout: 90000, allowDigFallback: false, useWaypoints: false })
+      assert.strictEqual(seenOpts[0].timeout, 45000, 'vertical staircase leg (|dy|>14) must get 45s budget')
+      assert.strictEqual(seenOpts[0].attempts, 2, 'vertical staircase leg (|dy|>14) must get 2 attempts')
+
+      // 3. Switchback runOnce guard: traversing >= 6 fresh cells while moving survives past noProgressMs; stationary loop still throws STUCK
+      let resolveSwitchback = null
+      const switchBot = {
+        entity: { position: new Vec3(0.5, 10, 0.5) },
+        clearControlStates: () => {},
+        pathfinder: {
+          setGoal: () => {},
+          isMining: () => false,
+          isBuilding: () => false,
+          isMoving: () => true,
+          goto: () => new Promise(r => { resolveSwitchback = r })
+        }
+      }
+      // Move sideways/away into 7 fresh cells every 120ms so straight-line distance doesn't drop, yet freshCellCount >= 6
+      let swStep = 0
+      const swTicker = setInterval(() => {
+        swStep++
+        switchBot.entity.position = new Vec3(0.5 - swStep, 10, 0.5 + (swStep % 2))
+        if (swStep === 8 && resolveSwitchback) resolveSwitchback()
+      }, 120)
+      try {
+        await navigateMod.runOnce(switchBot, { x: 20, y: 10, z: 0 }, { ms: 4000, stuckMs: 3000, noProgressMs: 650 })
+      } finally {
+        clearInterval(swTicker)
+      }
+      assert.ok(swStep >= 8, 'switchback runOnce should stay alive past noProgressMs while traversing fresh cells')
+
+      const oscBot = {
+        entity: { position: new Vec3(0.5, 10, 0.5) },
+        clearControlStates: () => {},
+        pathfinder: {
+          setGoal: () => {},
+          isMining: () => false,
+          isBuilding: () => false,
+          isMoving: () => true,
+          goto: () => new Promise(() => {})
+        }
+      }
+      let oscStep = 0
+      const oscTicker = setInterval(() => {
+        oscStep++
+        // Oscillate between only 2 cells (never reaches 6 fresh cells)
+        oscBot.entity.position = new Vec3(0.5 + (oscStep % 2) * 0.8, 10, 0.5)
+      }, 120)
+      try {
+        await assert.rejects(
+          () => navigateMod.runOnce(oscBot, { x: 20, y: 10, z: 0 }, { ms: 4000, stuckMs: 3000, noProgressMs: 650 }),
+          (err) => err?.code === 'STUCK'
+        )
+      } finally {
+        clearInterval(oscTicker)
+      }
+
+      // 4. canFitItem + stack-merge withdrawal when emptySlotCount() === 0, plus deposit continue-on-reject & break-on-full
+      const fullInv = [
+        { type: 50, name: 'torch', metadata: 0, count: 10, stackSize: 64 },
+        { type: 18, name: 'raw_iron', metadata: 0, count: 12, stackSize: 64 },
+        { type: 19, name: 'raw_gold', metadata: 0, count: 6, stackSize: 64 }
+      ]
+      const mergeChest = [
+        { type: 50, name: 'torch', metadata: 0, count: 16, stackSize: 64 },
+        { type: 257, name: 'iron_pickaxe', metadata: 0, count: 1, stackSize: 1 }
+      ]
+      const mergeChestPos = new Vec3(12, 64, 10)
+      const mergeBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(10.5, 64, 10.5) },
+        registry: { blocksByName: { chest: { id: 54 } } },
+        blockAt: (p) => (p.floored().equals(mergeChestPos) ? { name: 'chest', position: mergeChestPos, getProperties: () => ({}) } : { name: 'air' }),
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => 0,
+          items: () => fullInv
+        },
+        openContainer: async () => ({
+          inventoryStart: 27,
+          containerItems: () => mergeChest,
+          withdraw: async (type, _meta, amount) => {
+            const src = mergeChest.find(s => s.type === type && s.count > 0)
+            if (!src) return
+            const take = Math.min(src.count, amount)
+            src.count -= take
+            const dst = fullInv.find(i => i.name === src.name)
+            if (dst) dst.count += take
+            else fullInv.push({ type, name: src.name, metadata: 0, count: take, stackSize: src.stackSize })
+          },
+          deposit: async (type, _meta, amount) => {
+            if (type === 50) throw new Error('window click timeout')
+            const idx = fullInv.findIndex(i => i.type === type && i.count > 0)
+            if (idx >= 0) {
+              const put = Math.min(fullInv[idx].count, amount)
+              fullInv[idx].count -= put
+              if (fullInv[idx].count <= 0) fullInv.splice(idx, 1)
+            }
+          },
+          close: async () => {}
+        })
+      }
+      assert.strictEqual(canFitItem(mergeBot, 'torch', 64), true, 'stackable torch with partial carried stack must fit even with 0 empty slots')
+      assert.strictEqual(canFitItem(mergeBot, 'iron_pickaxe', 1), false, 'non-stackable tool must not fit with 0 empty slots')
+      const mergeRes = await containerAction({ bot: mergeBot }, { action: 'withdraw', item: 'torch', count: 16, x: 12, y: 64, z: 10 })
+      assert.strictEqual(mergeRes.ok, true)
+      assert.strictEqual(mergeRes.withdrew.torch, 16)
+      assert.strictEqual(fullInv.find(i => i.name === 'torch')?.count, 26)
+
+      // Deposit continues past single rejected stack ('window click timeout') and still deposits raw_iron + raw_gold
+      const contRes = await containerAction({ bot: mergeBot }, { action: 'deposit', item: 'all', x: 12, y: 64, z: 10 })
+      assert.strictEqual(contRes.ok, true)
+      assert.strictEqual(contRes.deposited.raw_iron, 12)
+      assert.strictEqual(contRes.deposited.raw_gold, 6)
+
+      // 5. Single-open visitSupplyChest: depositing valuables + surplus stone + withdrawing mining_kit opens primary chest ONCE
+      const supplyPos = new Vec3(1611, 16, 1788)
+      const primaryStacks = [
+        { type: 901, name: 'copper_pickaxe', metadata: 0, count: 1, stackSize: 1 },
+        { type: 901, name: 'copper_pickaxe', metadata: 0, count: 1, stackSize: 1 },
+        { type: 50, name: 'torch', metadata: 0, count: 32, stackSize: 64 },
+        { type: 364, name: 'cooked_beef', metadata: 0, count: 16, stackSize: 64 },
+        { type: 5, name: 'oak_planks', metadata: 0, count: 32, stackSize: 64 }
+      ]
+      const smInv = [
+        { type: 18, name: 'raw_iron', metadata: 0, count: 20, stackSize: 64 },
+        { type: 4, name: 'cobblestone', metadata: 0, count: 64, stackSize: 64 },
+        { type: 4, name: 'cobblestone', metadata: 0, count: 32, stackSize: 64 }
+      ]
+      let primaryOpenCalls = 0
+      navigateMod.stepTo = async (b, dest) => {
+        b.entity.position = new Vec3(dest.x + 0.5, dest.y, dest.z + 0.5)
+        return true
+      }
+      combatMod.equipForCombat = async () => {}
+      digMod.nearStructure = () => false
+      digMod.pickupNear = async () => {}
+      digMod.digBlock = async () => true
+      agentInv.makeRoom = async () => {}
+
+      const smBot = {
+        game: { dimension: 'overworld' },
+        health: 20,
+        entity: { position: new Vec3(1614.5, 16, 1788.5), yaw: -Math.PI / 2 },
+        registry: { blocksByName: { chest: { id: 54 } }, itemsByName: {} },
+        findBlocks: ({ matching }) => (Array.isArray(matching) && matching.includes(54) ? [supplyPos] : []),
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if (f.equals(supplyPos)) return { name: 'chest', position: f, boundingBox: 'block', getProperties: () => ({}) }
+          return { name: 'stone', position: f, boundingBox: 'block', diggable: true }
+        },
+        canDigBlock: () => true,
+        equip: async () => {},
+        placeBlock: async () => {},
+        inventory: {
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => Math.max(8, 36 - smInv.length),
+          items: () => smInv
+        },
+        openContainer: async () => {
+          primaryOpenCalls++
+          return {
+            inventoryStart: 27,
+            containerItems: () => primaryStacks.filter(s => s.count > 0),
+            deposit: async (type, _meta, amount) => {
+              const idx = smInv.findIndex(i => i.type === type && i.count > 0)
+              if (idx < 0) return
+              const it = smInv[idx]
+              const put = Math.min(it.count, amount)
+              primaryStacks.push({ type, name: it.name, metadata: 0, count: put, stackSize: 64 })
+              it.count -= put
+              if (it.count <= 0) smInv.splice(idx, 1)
+            },
+            withdraw: async (type, _meta, amount) => {
+              const src = primaryStacks.find(s => s.type === type && s.count > 0)
+              if (!src) return
+              const take = Math.min(src.count, amount)
+              src.count -= take
+              if (src.name.endsWith('_pickaxe')) {
+                smInv.push({ type, name: src.name, metadata: 0, count: take, stackSize: 1 })
+              } else {
+                const dst = smInv.find(i => i.name === src.name)
+                if (dst) dst.count += take
+                else smInv.push({ type, name: src.name, metadata: 0, count: take, stackSize: 64 })
+              }
+            },
+            close: async () => {}
+          }
+        }
+      }
+      const smRes = await stripMine({ bot: smBot }, {
+        ore: 'iron',
+        count: 32,
+        maxLength: 1,
+        direction: 'east',
+        supplyChest: { x: 1611, y: 16, z: 1788, dimension: 'overworld' },
+        depositThreshold: 16
+      })
+      assert.strictEqual(smRes.ok, true)
+      assert.strictEqual(primaryOpenCalls, 1, `expected single-open supply chest transaction (1 open), got ${primaryOpenCalls}`)
+      assert.strictEqual(smRes.deposited.raw_iron, 20)
+      assert.strictEqual(smRes.depositedStone.cobblestone, 64)
+      assert.strictEqual(smInv.filter(i => i.name === 'copper_pickaxe').length, 2)
+    } finally {
+      navigateMod.ensurePathfinder = origEnsure
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+      navigateMod.stepTo = origStepTo
+      digMod.nearStructure = origNearStr
+      digMod.digBlock = origDigBlock
+      digMod.pickupNear = origPickup
+      combatMod.equipForCombat = origEquipCombat
+      agentInv.makeRoom = origMakeRoom
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

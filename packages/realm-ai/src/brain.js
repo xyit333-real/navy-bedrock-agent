@@ -418,6 +418,7 @@ class RealmBrain {
     this._running = true
     this._startedAt = Date.now()
     const bot = this.agent.bot
+    this.agent._memory = this.memory
 
     this.syncBedNotesToLastBed()
     this.syncProtectedZonesToAgent()

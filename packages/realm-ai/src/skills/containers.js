@@ -127,6 +127,95 @@ function summarizeContainerItems (items) {
   return counts
 }
 
+const NON_STACKABLE_RE = /_(?:pickaxe|sword|axe|shovel|hoe|helmet|chestplate|leggings|boots|bed|boat)$|^(?:shield|bow|shears|flint_and_steel|bucket|water_bucket|lava_bucket)$/
+
+function canFitItem (bot, itemName, stackSize = 64) {
+  if ((bot?.inventory?.emptySlotCount?.() ?? 0) > 0) return true
+  if (!itemName || stackSize <= 1 || NON_STACKABLE_RE.test(itemName)) return false
+  return (bot?.inventory?.items?.() || []).some(it => it && it.name === itemName && (it.count || 0) < (it.stackSize || stackSize))
+}
+
+function buildMiningKitPlan (bot, contents = [], { mode = 'essentials' } = {}) {
+  const carriedCounts = inventory.counts(bot)
+  const slots = bot.inventory?.slots || []
+  const wornArmor = [5, 6, 7, 8].map(idx => slots[idx]).filter(Boolean)
+  const offhandItem = slots[45] || null
+  const desiredList = []
+  for (const suffix of ['pickaxe', 'sword', 'axe', 'shovel', 'hoe', 'helmet', 'chestplate', 'leggings', 'boots']) {
+    let bestCarriedRank = Infinity
+    for (const [k, v] of Object.entries(carriedCounts)) {
+      if (v > 0 && k.endsWith(`_${suffix}`)) {
+        bestCarriedRank = Math.min(bestCarriedRank, toolTierRank(k))
+      }
+    }
+    for (const w of wornArmor) {
+      if (w?.name?.endsWith(`_${suffix}`)) {
+        bestCarriedRank = Math.min(bestCarriedRank, toolTierRank(w.name))
+      }
+    }
+    if (offhandItem?.name?.endsWith(`_${suffix}`)) {
+      bestCarriedRank = Math.min(bestCarriedRank, toolTierRank(offhandItem.name))
+    }
+    const bestInChest = contents
+      .filter(it => it?.name?.endsWith(`_${suffix}`))
+      .sort((a, b) => toolTierRank(a.name) - toolTierRank(b.name))[0]
+    if (bestInChest && toolTierRank(bestInChest.name) < bestCarriedRank) {
+      desiredList.push({ stack: bestInChest, want: 1 })
+    }
+  }
+  if (!(carriedCounts.shield > 0) && offhandItem?.name !== 'shield') {
+    const sh = contents.find(it => it?.name === 'shield')
+    if (sh) desiredList.push({ stack: sh, want: 1 })
+  }
+  if (mode === 'mining_kit') {
+    const isWorkPick = (n) => /^(?:copper|iron|diamond|netherite)_pickaxe$/.test(n || '')
+    let workPickCount = Object.entries(carriedCounts)
+      .filter(([k]) => isWorkPick(k))
+      .reduce((s, [, v]) => s + v, 0) +
+      desiredList.filter(d => isWorkPick(d.stack?.name)).reduce((s, d) => s + d.want, 0)
+    if (workPickCount < 2) {
+      const extraPicks = contents
+        .filter(it => it && isWorkPick(it.name))
+        .sort((a, b) => toolTierRank(a.name) - toolTierRank(b.name))
+      for (const st of extraPicks) {
+        if (workPickCount >= 2) break
+        const alreadyQueued = desiredList.filter(d => d.stack === st).reduce((s, d) => s + d.want, 0)
+        const avail = (st.count || 1) - alreadyQueued
+        if (avail <= 0) continue
+        const take = Math.min(avail, 2 - workPickCount)
+        for (let k = 0; k < take; k++) {
+          desiredList.push({ stack: st, want: 1 })
+        }
+        workPickCount += take
+      }
+    }
+  }
+  const supplyQuotas = [
+    { re: /^torch$/, max: mode === 'mining_kit' ? 64 : 32 },
+    { re: /^(?:cooked_.*|bread|baked_potato|golden_carrot|apple)$/, max: 16 },
+    { re: /^(?:coal|charcoal)$/, max: 16 },
+    { re: /^(?!stripped_).*_log$/, max: 16 },
+    { re: /_planks$/, max: 32 },
+    { re: /^stick$/, max: 16 },
+    { re: /^crafting_table$/, max: 1 },
+    { re: /^furnace$/, max: 1 },
+    { re: /^(?:dirt|cobblestone)$/, max: 64 }
+  ]
+  for (const sq of supplyQuotas) {
+    let have = Object.entries(carriedCounts).filter(([k]) => sq.re.test(k)).reduce((s, [, v]) => s + v, 0)
+    for (const stItem of contents) {
+      if (have >= sq.max) break
+      if (!stItem || !sq.re.test(stItem.name)) continue
+      const take = Math.min(stItem.count, sq.max - have)
+      if (take > 0) {
+        desiredList.push({ stack: stItem, want: take })
+        have += take
+      }
+    }
+  }
+  return desiredList
+}
+
 /**
  * Inspect, withdraw from, or deposit into a nearby/targeted chest, barrel, or container.
  */
@@ -186,39 +275,51 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
         let remainingFood = count ? Math.max(1, Number(count)) : 16
         let tookReady = 0
         for (const st of contents.filter(it => it && readyRe.test(it.name))) {
-          if (signal?.aborted || remainingFood <= 0 || bot.inventory.emptySlotCount() === 0) break
+          if (signal?.aborted || remainingFood <= 0) break
+          if (!canFitItem(bot, st.name, st.stackSize || 64)) continue
           const take = Math.min(st.count, remainingFood)
           const stName = st.name
           if (take <= 0) continue
           try {
+            const beforeCnt = inventory.count(bot, stName)
             await win.withdraw(st.type, st.metadata ?? null, take, st.nbt)
-            withdrewFood[stName] = (withdrewFood[stName] || 0) + take
-            remainingFood -= take
-            tookReady += take
+            const afterCnt = inventory.count(bot, stName)
+            const moved = afterCnt > beforeCnt ? (afterCnt - beforeCnt) : take
+            withdrewFood[stName] = (withdrewFood[stName] || 0) + moved
+            remainingFood -= moved
+            tookReady += moved
           } catch {}
         }
         let tookRaw = 0
         for (const st of contents.filter(it => it && rawRe.test(it.name))) {
-          if (signal?.aborted || remainingFood <= 0 || bot.inventory.emptySlotCount() === 0) break
+          if (signal?.aborted || remainingFood <= 0) break
+          if (!canFitItem(bot, st.name, st.stackSize || 64)) continue
           const take = Math.min(st.count, remainingFood)
           const stName = st.name
           if (take <= 0) continue
           try {
+            const beforeCnt = inventory.count(bot, stName)
             await win.withdraw(st.type, st.metadata ?? null, take, st.nbt)
-            withdrewFood[stName] = (withdrewFood[stName] || 0) + take
-            remainingFood -= take
-            tookRaw += take
+            const afterCnt = inventory.count(bot, stName)
+            const moved = afterCnt > beforeCnt ? (afterCnt - beforeCnt) : take
+            withdrewFood[stName] = (withdrewFood[stName] || 0) + moved
+            remainingFood -= moved
+            tookRaw += moved
           } catch {}
         }
         if (tookRaw > 0 && inventory.count(bot, 'coal') + inventory.count(bot, 'charcoal') < 4) {
           for (const st of contents.filter(it => it && (it.name === 'coal' || it.name === 'charcoal'))) {
-            if (signal?.aborted || bot.inventory.emptySlotCount() === 0) break
+            if (signal?.aborted) break
+            if (!canFitItem(bot, st.name, st.stackSize || 64)) continue
             const take = Math.min(st.count, 8)
             const stName = st.name
             if (take <= 0) continue
             try {
+              const beforeCnt = inventory.count(bot, stName)
               await win.withdraw(st.type, st.metadata ?? null, take, st.nbt)
-              withdrewFood[stName] = (withdrewFood[stName] || 0) + take
+              const afterCnt = inventory.count(bot, stName)
+              const moved = afterCnt > beforeCnt ? (afterCnt - beforeCnt) : take
+              withdrewFood[stName] = (withdrewFood[stName] || 0) + moved
               break
             } catch {}
           }
@@ -235,91 +336,19 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
       }
 
       if (targetName && ['essentials', 'essential', 'basic', 'basics', 'kit', 'gear', 'tools', 'supplies', 'mining_kit'].includes(targetName)) {
-        const carriedCounts = inventory.counts(bot)
-        const slots = bot.inventory?.slots || []
-        const wornArmor = [5, 6, 7, 8].map(idx => slots[idx]).filter(Boolean)
-        const offhandItem = slots[45] || null
-        const desiredList = []
-        for (const suffix of ['pickaxe', 'sword', 'axe', 'shovel', 'hoe', 'helmet', 'chestplate', 'leggings', 'boots']) {
-          let bestCarriedRank = Infinity
-          for (const [k, v] of Object.entries(carriedCounts)) {
-            if (v > 0 && k.endsWith(`_${suffix}`)) {
-              bestCarriedRank = Math.min(bestCarriedRank, toolTierRank(k))
-            }
-          }
-          for (const w of wornArmor) {
-            if (w?.name?.endsWith(`_${suffix}`)) {
-              bestCarriedRank = Math.min(bestCarriedRank, toolTierRank(w.name))
-            }
-          }
-          if (offhandItem?.name?.endsWith(`_${suffix}`)) {
-            bestCarriedRank = Math.min(bestCarriedRank, toolTierRank(offhandItem.name))
-          }
-          const bestInChest = contents
-            .filter(it => it?.name?.endsWith(`_${suffix}`))
-            .sort((a, b) => toolTierRank(a.name) - toolTierRank(b.name))[0]
-          if (bestInChest && toolTierRank(bestInChest.name) < bestCarriedRank) {
-            desiredList.push({ stack: bestInChest, want: 1 })
-          }
-        }
-        if (!(carriedCounts.shield > 0) && offhandItem?.name !== 'shield') {
-          const sh = contents.find(it => it?.name === 'shield')
-          if (sh) desiredList.push({ stack: sh, want: 1 })
-        }
-        if (targetName === 'mining_kit') {
-          const isWorkPick = (n) => /^(?:copper|iron|diamond|netherite)_pickaxe$/.test(n || '')
-          let workPickCount = Object.entries(carriedCounts)
-            .filter(([k]) => isWorkPick(k))
-            .reduce((s, [, v]) => s + v, 0) +
-            desiredList.filter(d => isWorkPick(d.stack?.name)).reduce((s, d) => s + d.want, 0)
-          if (workPickCount < 2) {
-            const extraPicks = contents
-              .filter(it => it && isWorkPick(it.name))
-              .sort((a, b) => toolTierRank(a.name) - toolTierRank(b.name))
-            for (const st of extraPicks) {
-              if (workPickCount >= 2) break
-              const alreadyQueued = desiredList.filter(d => d.stack === st).reduce((s, d) => s + d.want, 0)
-              const avail = (st.count || 1) - alreadyQueued
-              if (avail <= 0) continue
-              const take = Math.min(avail, 2 - workPickCount)
-              for (let k = 0; k < take; k++) {
-                desiredList.push({ stack: st, want: 1 })
-              }
-              workPickCount += take
-            }
-          }
-        }
-        const supplyQuotas = [
-          { re: /^torch$/, max: targetName === 'mining_kit' ? 64 : 32 },
-          { re: /^(?:cooked_.*|bread|baked_potato|golden_carrot|apple)$/, max: 16 },
-          { re: /^(?:coal|charcoal)$/, max: 16 },
-          { re: /^(?!stripped_).*_log$/, max: 16 },
-          { re: /_planks$/, max: 32 },
-          { re: /^stick$/, max: 16 },
-          { re: /^crafting_table$/, max: 1 },
-          { re: /^furnace$/, max: 1 },
-          { re: /^(?:dirt|cobblestone)$/, max: 64 }
-        ]
-        for (const sq of supplyQuotas) {
-          let have = Object.entries(carriedCounts).filter(([k]) => sq.re.test(k)).reduce((s, [, v]) => s + v, 0)
-          for (const stItem of contents) {
-            if (have >= sq.max) break
-            if (!stItem || !sq.re.test(stItem.name)) continue
-            const take = Math.min(stItem.count, sq.max - have)
-            if (take > 0) {
-              desiredList.push({ stack: stItem, want: take })
-              have += take
-            }
-          }
-        }
+        const desiredList = buildMiningKitPlan(bot, contents, { mode: targetName === 'mining_kit' ? 'mining_kit' : 'essentials' })
         for (const { stack, want } of desiredList) {
-          if (signal?.aborted || bot.inventory.emptySlotCount() === 0) break
+          if (signal?.aborted) break
+          if (!canFitItem(bot, stack.name, stack.stackSize || 64)) continue
           const take = Math.min(stack.count, want)
           if (take <= 0) continue
           const stackName = stack.name
           try {
+            const beforeCnt = inventory.count(bot, stackName)
             await win.withdraw(stack.type, stack.metadata ?? null, take, stack.nbt)
-            withdrew[stackName] = (withdrew[stackName] || 0) + take
+            const afterCnt = inventory.count(bot, stackName)
+            const moved = afterCnt > beforeCnt ? (afterCnt - beforeCnt) : take
+            withdrew[stackName] = (withdrew[stackName] || 0) + moved
           } catch {}
         }
         await combat.equipForCombat(bot, { armor: true, shield: true }).catch(() => {})
@@ -345,12 +374,16 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
 
       for (const stack of matches) {
         if (signal?.aborted || remainingBudget <= 0) break
-        if (bot.inventory.emptySlotCount() === 0) break
+        if (!canFitItem(bot, stack.name, stack.stackSize || 64)) continue
         const take = Math.min(stack.count, remainingBudget)
+        const stackName = stack.name
         try {
+          const beforeCnt = inventory.count(bot, stackName)
           await win.withdraw(stack.type, stack.metadata ?? null, take, stack.nbt)
-          withdrew[stack.name] = (withdrew[stack.name] || 0) + take
-          remainingBudget -= take
+          const afterCnt = inventory.count(bot, stackName)
+          const moved = afterCnt > beforeCnt ? (afterCnt - beforeCnt) : take
+          withdrew[stackName] = (withdrew[stackName] || 0) + moved
+          remainingBudget -= moved
         } catch (err) {
           if (Object.keys(withdrew).length === 0) {
             return { ok: false, error: err.message }
@@ -480,11 +513,15 @@ async function containerAction (agent, { action = 'inspect', item = 'all', count
         if (put <= 0) continue
         const stackName = stack.name
         try {
+          const beforeCnt = inventory.count(bot, stackName)
           await win.deposit(stack.type, stack.metadata ?? null, put, stack.nbt)
-          deposited[stackName] = (deposited[stackName] || 0) + put
-          remainingBudget -= put
-        } catch {
-          break
+          const afterCnt = inventory.count(bot, stackName)
+          const moved = beforeCnt > afterCnt ? (beforeCnt - afterCnt) : put
+          deposited[stackName] = (deposited[stackName] || 0) + moved
+          remainingBudget -= moved
+        } catch (err) {
+          if (/full|no space|destination full/i.test(err?.message || '')) break
+          continue
         }
       }
       return {
@@ -581,6 +618,8 @@ async function tidyInventory (agent, { minFree = 6, signal } = {}) {
 module.exports = {
   dropItems,
   summarizeContainerItems,
+  canFitItem,
+  buildMiningKitPlan,
   containerAction,
   tidyInventory
 }

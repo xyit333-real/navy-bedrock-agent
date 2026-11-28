@@ -4,13 +4,14 @@ const { goals } = require('mineflayer-pathfinder')
 const navigate = require('@bedboo/agent/src/skills/navigate')
 const survive = require('@bedboo/agent/src/skills/survive')
 const dig = require('@bedboo/agent/src/dig')
+const combat = require('@bedboo/agent/src/skills/combat')
 const inventory = require('@bedboo/agent/src/inventory')
 const world = require('@bedboo/agent/src/world')
 const stations = require('@bedboo/agent/src/stations')
 const craftMod = require('@bedboo/agent/src/skills/craft')
 const { setPreserveOrePickaxe } = require('@bedboo/agent/src/skill')
-const { sleep, clampInt, findPlayer, MINED_VALUABLE_ITEMS, MINED_STONE_ITEMS, createWalkMovements, pickFillerItem, findPlacementRef } = require('./common')
-const { containerAction } = require('./containers')
+const { sleep, clampInt, findPlayer, CONTAINER_BLOCKS, MINED_VALUABLE_ITEMS, MINED_STONE_ITEMS, createWalkMovements, pickFillerItem, findPlacementRef } = require('./common')
+const { containerAction, canFitItem, buildMiningKitPlan } = require('./containers')
 const { discoverStorageContainers, withContainer } = require('../storage')
 const { walkToPosition, goToPlayer } = require('./navigation')
 const { maybeAutoPlaceTorch } = require('./lighting')
@@ -677,49 +678,27 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
     return false
   }
 
-  const depositSurplusStoneAtSupply = async () => {
-    if (!validSupplyChest || depositStone === false || signal?.aborted) return false
-    let plan = getSurplusStonePlan()
-    if (!plan.length) return false
-
-    let depositedCount = 0
-    const primaryVec = new Vec3(
-      Math.floor(validSupplyChest.x),
-      Math.floor(validSupplyChest.y ?? bot.entity.position.y),
-      Math.floor(validSupplyChest.z)
-    )
-    const primaryBlock = typeof bot.blockAt === 'function' ? bot.blockAt(primaryVec) : null
-    if (primaryBlock && typeof bot.openContainer === 'function') {
-      let win = null
-      try {
-        win = await bot.openContainer(primaryBlock)
-        const cap = Number.isFinite(win?.inventoryStart) ? win.inventoryStart : 27
-        const cStacks = (win?.containerItems?.() || []).filter(Boolean)
-        const usedSlots = Math.max(cStacks.length, Array.isArray(win?.slots) ? win.slots.slice(0, cap).filter(Boolean).length : 0)
-        const emptySlots = Math.max(0, cap - usedSlots)
-        if (emptySlots >= 6) {
-          let slotBudget = emptySlots - 5
-          for (const { stack, maxPut } of plan) {
-            if (signal?.aborted || slotBudget <= 0) break
-            const put = Math.min(stack.count || 0, maxPut, slotBudget * 64)
-            if (put <= 0) continue
-            const stackName = stack.name
-            try {
-              await win.deposit(stack.type, stack.metadata ?? null, put, stack.nbt)
-              depositedStoneTotals[stackName] = (depositedStoneTotals[stackName] || 0) + put
-              depositedCount += put
-              slotBudget -= Math.max(1, Math.ceil(put / 64))
-            } catch {
-              break
-            }
-          }
-        }
-      } catch {} finally {
-        try { await win?.close?.() } catch {}
+  const getValuablesDepositPlan = () => {
+    if (!bot?.inventory || typeof bot.inventory.items !== 'function') return []
+    const allCarried = bot.inventory.items().filter(Boolean)
+    let coalReserve = 16
+    const plan = []
+    for (const st of allCarried) {
+      if (!MINED_VALUABLE_ITEMS.has(st.name)) continue
+      let put = st.count || 0
+      if (st.name === 'coal' && coalReserve > 0) {
+        const keep = Math.min(put, coalReserve)
+        coalReserve -= keep
+        put -= keep
       }
+      if (put > 0) plan.push({ stack: st, maxPut: put })
     }
+    return plan
+  }
 
-    plan = getSurplusStonePlan()
+  const depositOverflowStoneAtAdjacent = async (primaryVec, primaryDeposited = 0) => {
+    let depositedCount = primaryDeposited
+    let plan = getSurplusStonePlan()
     if (plan.length > 0 && !signal?.aborted) {
       const adjContainers = discoverStorageContainers(bot, { origin: primaryVec, radius: 5, maxVertical: 3 })
         .filter(c => !c.positions.some(p =>
@@ -742,12 +721,16 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
             if (put <= 0) continue
             const stackName = stack.name
             try {
+              const beforeCnt = inventory.count(bot, stackName)
               await win.deposit(stack.type, stack.metadata ?? null, put, stack.nbt)
-              depositedStoneTotals[stackName] = (depositedStoneTotals[stackName] || 0) + put
-              depositedCount += put
-              emptySlots -= Math.max(1, Math.ceil(put / 64))
-            } catch {
-              break
+              const afterCnt = inventory.count(bot, stackName)
+              const moved = beforeCnt > afterCnt ? (beforeCnt - afterCnt) : put
+              depositedStoneTotals[stackName] = (depositedStoneTotals[stackName] || 0) + moved
+              depositedCount += moved
+              emptySlots -= Math.max(1, Math.ceil(moved / 64))
+            } catch (err) {
+              if (/full|no space|destination full/i.test(err?.message || '')) break
+              continue
             }
           }
         }, { signal }).catch(() => {})
@@ -758,7 +741,7 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       stoneStationFull = false
       return true
     }
-    stoneStationFull = true
+    if (plan.length > 0) stoneStationFull = true
     return false
   }
 
@@ -802,53 +785,143 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
         })
       }
     }
+
+    const primaryVec = new Vec3(
+      Math.floor(validSupplyChest.x),
+      Math.floor(validSupplyChest.y ?? bot.entity?.position?.y ?? 0),
+      Math.floor(validSupplyChest.z)
+    )
+    const primaryBlock = typeof bot.blockAt === 'function' ? bot.blockAt(primaryVec) : null
+    if (!primaryBlock || !CONTAINER_BLOCKS.includes(primaryBlock.name) || typeof bot.openContainer !== 'function') {
+      return false
+    }
+
+    // Single-open transaction on the primary supply chest: deposit valuables + deposit surplus stone (reserving 5 slots) + withdraw mining_kit
     let touched = false
-    if (deposit && !signal?.aborted) {
-      const depRes = await containerAction(agent, {
-        action: 'deposit',
-        item: 'mined_valuables',
-        x: validSupplyChest.x,
-        y: validSupplyChest.y,
-        z: validSupplyChest.z,
-        signal
-      }).catch(() => null)
-      if (depRes?.ok && depRes.deposited) {
-        touched = true
-        depositTrips++
-        for (const [k, v] of Object.entries(depRes.deposited)) {
-          depositedTotals[k] = (depositedTotals[k] || 0) + (Number(v) || 0)
+    let depositedAny = false
+    let primaryStoneDeposited = 0
+    const hadSurplusStone = deposit && depositStone !== false && getSurplusStonePlan().length > 0
+
+    let win = null
+    try {
+      if (agent.safety?.busy) await agent.safety.idle(signal).catch(() => {})
+      win = await bot.openContainer(primaryBlock)
+
+      // 1. Deposit mined valuables (reserving 16 coal for torches)
+      if (deposit && !signal?.aborted) {
+        const valPlan = getValuablesDepositPlan()
+        let valMoved = 0
+        for (const { stack, maxPut } of valPlan) {
+          if (signal?.aborted) break
+          const put = Math.min(stack.count || 0, maxPut)
+          if (put <= 0) continue
+          const stackName = stack.name
+          try {
+            const beforeCnt = inventory.count(bot, stackName)
+            await win.deposit(stack.type, stack.metadata ?? null, put, stack.nbt)
+            const afterCnt = inventory.count(bot, stackName)
+            const moved = beforeCnt > afterCnt ? (beforeCnt - afterCnt) : put
+            depositedTotals[stackName] = (depositedTotals[stackName] || 0) + moved
+            valMoved += moved
+          } catch (err) {
+            if (/full|no space|destination full/i.test(err?.message || '')) break
+            continue
+          }
         }
-        startValuables = snapshotValuables()
-      }
-      if (depositStone !== false && !signal?.aborted) {
-        const stoneMoved = await depositSurplusStoneAtSupply()
-        if (stoneMoved) {
+        if (valMoved > 0) {
           touched = true
-          if (!depRes?.ok) depositTrips++
+          depositedAny = true
+          startValuables = snapshotValuables()
+        }
+
+        // 2. Deposit surplus stone into primary chest only if >= 6 empty slots remain (reserving 5 for ores/tools)
+        if (depositStone !== false && !signal?.aborted) {
+          const stonePlan = getSurplusStonePlan()
+          if (stonePlan.length) {
+            const cap = Number.isFinite(win?.inventoryStart) ? win.inventoryStart : 27
+            const cStacks = (win?.containerItems?.() || []).filter(Boolean)
+            const usedSlots = Math.max(cStacks.length, Array.isArray(win?.slots) ? win.slots.slice(0, cap).filter(Boolean).length : 0)
+            const emptySlots = Math.max(0, cap - usedSlots)
+            if (emptySlots >= 6) {
+              let slotBudget = emptySlots - 5
+              for (const { stack, maxPut } of stonePlan) {
+                if (signal?.aborted || slotBudget <= 0) break
+                const put = Math.min(stack.count || 0, maxPut, slotBudget * 64)
+                if (put <= 0) continue
+                const stackName = stack.name
+                try {
+                  const beforeCnt = inventory.count(bot, stackName)
+                  await win.deposit(stack.type, stack.metadata ?? null, put, stack.nbt)
+                  const afterCnt = inventory.count(bot, stackName)
+                  const moved = beforeCnt > afterCnt ? (beforeCnt - afterCnt) : put
+                  depositedStoneTotals[stackName] = (depositedStoneTotals[stackName] || 0) + moved
+                  primaryStoneDeposited += moved
+                  slotBudget -= Math.max(1, Math.ceil(moved / 64))
+                } catch (err) {
+                  if (/full|no space|destination full/i.test(err?.message || '')) break
+                  continue
+                }
+              }
+            }
+          }
         }
       }
+
+      // 3. Restock mining_kit in the exact same open container window
+      if (restock && restockFromSupply && !restockEmpty && !signal?.aborted && needsSupplyRestock()) {
+        const prevCoal = inventory.count(bot, 'coal')
+        const contents = (win.containerItems?.() || []).filter(Boolean)
+        const desiredList = buildMiningKitPlan(bot, contents, { mode: 'mining_kit' })
+        let withdrewCount = 0
+        for (const { stack, want } of desiredList) {
+          if (signal?.aborted) break
+          if (!canFitItem(bot, stack.name, stack.stackSize || 64)) continue
+          const take = Math.min(stack.count || 1, want)
+          if (take <= 0) continue
+          const stackName = stack.name
+          try {
+            const beforeCnt = inventory.count(bot, stackName)
+            await win.withdraw(stack.type, stack.metadata ?? null, take, stack.nbt)
+            const afterCnt = inventory.count(bot, stackName)
+            const moved = afterCnt > beforeCnt ? (afterCnt - beforeCnt) : take
+            withdrewCount += moved
+          } catch {}
+        }
+        if (withdrewCount > 0) {
+          touched = true
+        } else {
+          restockEmpty = true
+        }
+        const afterCoal = inventory.count(bot, 'coal')
+        if (afterCoal > prevCoal) {
+          startValuables.coal = (startValuables.coal || 0) + (afterCoal - prevCoal)
+        }
+      }
+    } catch {} finally {
+      if (win) {
+        await Promise.resolve(win.close?.()).catch(() => {})
+        await sleep(80, signal)
+      }
     }
-    if (restock && restockFromSupply && !restockEmpty && !signal?.aborted && needsSupplyRestock()) {
-      const prevCoal = inventory.count(bot, 'coal')
-      const wdRes = await containerAction(agent, {
-        action: 'withdraw',
-        item: 'mining_kit',
-        x: validSupplyChest.x,
-        y: validSupplyChest.y,
-        z: validSupplyChest.z,
-        signal
-      }).catch(() => null)
-      const withdrewCount = wdRes?.withdrew ? Object.values(wdRes.withdrew).reduce((s, n) => s + (Number(n) || 0), 0) : 0
-      if (wdRes?.ok && withdrewCount > 0) {
+
+    if (restock && restockFromSupply && !signal?.aborted) {
+      await combat.equipForCombat(bot, { armor: true, shield: true }).catch(() => {})
+    }
+
+    // 4. Overflow remaining surplus stone into adjacent chests within 5 blocks (if any)
+    if (deposit && depositStone !== false && hadSurplusStone && !signal?.aborted) {
+      const stoneMoved = await depositOverflowStoneAtAdjacent(primaryVec, primaryStoneDeposited)
+      if (stoneMoved) {
         touched = true
-      } else {
-        restockEmpty = true
+        depositedAny = true
       }
-      const afterCoal = inventory.count(bot, 'coal')
-      if (afterCoal > prevCoal) {
-        startValuables.coal = (startValuables.coal || 0) + (afterCoal - prevCoal)
-      }
+    } else if (primaryStoneDeposited > 0) {
+      stoneStationFull = false
+      touched = true
+      depositedAny = true
     }
+
+    if (depositedAny) depositTrips++
     return touched
   }
 

@@ -415,7 +415,11 @@ function runOnce (bot, goal, { ms, signal, stuckMs, noProgressMs = 30000 }) {
       ? (xzOnlyGoal ? distXZ(bot.entity.position, center) : bot.entity.position.distanceTo(center))
       : 0
     let best = distance()
+    let bestDy = center && !xzOnlyGoal ? Math.abs(bot.entity.position.y - center.y) : Infinity
     let lastProgress = Date.now()
+    const visitedCells = new Set()
+    let freshCellCount = 0
+    let lastFreshAt = Date.now()
     const finish = (err) => {
       if (done) return
       done = true
@@ -430,20 +434,41 @@ function runOnce (bot, goal, { ms, signal, stuckMs, noProgressMs = 30000 }) {
     const watch = setInterval(() => {
       if (!bot.entity?.position) return
       const pos = bot.entity.position
+      const now = Date.now()
+      const cellKey = `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`
+      if (!visitedCells.has(cellKey)) {
+        if (visitedCells.size > 256) visitedCells.clear()
+        visitedCells.add(cellKey)
+        freshCellCount++
+        lastFreshAt = now
+      }
       const busy = bot.pathfinder.isMining?.() || bot.pathfinder.isBuilding?.()
       if (pos.distanceTo(lastPos) > 0.5) {
         lastPos = pos.clone()
-        lastMove = Date.now()
-      } else if (Date.now() - lastMove > (busy ? Math.max(stuckMs, 25000) : stuckMs)) {
+        lastMove = now
+      } else if (now - lastMove > (busy ? Math.max(stuckMs, 25000) : stuckMs)) {
         stopPathfinder(bot)
         finish(Object.assign(new SkillError(`stuck at ${fmt(pos)}`, { code: 'STUCK' }), { name: 'Stuck' }))
         return
       }
       if (center) {
         const d = distance()
-        if (d < best - 1) { best = d; lastProgress = Date.now() } else if (Date.now() - lastProgress > noProgressMs) {
-          stopPathfinder(bot)
-          finish(Object.assign(new SkillError(`no progress towards ${fmt(center)} for ${noProgressMs / 1000} s (at ${fmt(pos)})`, { code: 'STUCK' }), { name: 'Stuck' }))
+        const curDy = !xzOnlyGoal ? Math.abs(pos.y - center.y) : Infinity
+        if (d < best - 1) {
+          best = d
+          bestDy = Math.min(bestDy, curDy)
+          lastProgress = now
+          freshCellCount = 0
+        } else if (!xzOnlyGoal && curDy < bestDy - 1) {
+          bestDy = curDy
+          lastProgress = now
+          freshCellCount = 0
+        } else if (now - lastProgress > noProgressMs) {
+          const switchbackActive = Boolean(bot.pathfinder.isMoving?.()) && freshCellCount >= 6 && now - lastFreshAt < 4000
+          if (!(switchbackActive && now - lastProgress < noProgressMs * 2.5)) {
+            stopPathfinder(bot)
+            finish(Object.assign(new SkillError(`no progress towards ${fmt(center)} for ${noProgressMs / 1000} s (at ${fmt(pos)})`, { code: 'STUCK' }), { name: 'Stuck' }))
+          }
         }
       }
     }, 500)
@@ -703,4 +728,4 @@ const navigate = defineSkill('navigate', async (bot, args) => {
   return { reached: true, position: { x: p.x, y: p.y, z: p.z }, ms: r.ms }
 }, { description: 'walk to a position with mineflayer-pathfinder (re-plans, unsticks)' })
 
-module.exports = Object.assign(navigate, { goto, travel, throughDoor, isDoorName, isStructureBlock, movements, goalFor, ensurePathfinder, unstick, digSafe, stepTo, stopPathfinder, fmt, dryNear, columnTop, targetSpec, describeBlocksAround, directPushToward })
+module.exports = Object.assign(navigate, { goto, runOnce, travel, throughDoor, isDoorName, isStructureBlock, movements, goalFor, ensurePathfinder, unstick, digSafe, stepTo, stopPathfinder, fmt, dryNear, columnTop, targetSpec, describeBlocksAround, directPushToward })
