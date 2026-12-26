@@ -16,7 +16,7 @@ const COPPER_CHESTS = [
   'waxed_copper_chest', 'waxed_exposed_copper_chest', 'waxed_weathered_copper_chest', 'waxed_oxidized_copper_chest'
 ]
 const COPPER_CHEST_SET = new Set(COPPER_CHESTS)
-const SORTABLE_CONTAINERS = ['chest', 'trapped_chest', 'barrel', ...COPPER_CHESTS]
+const SORTABLE_CONTAINERS = ['chest', 'trapped_chest', ...COPPER_CHESTS]
 const SORTABLE_SET = new Set(SORTABLE_CONTAINERS)
 
 const SIGN_OFFSETS = [

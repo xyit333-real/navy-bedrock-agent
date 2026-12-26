@@ -206,7 +206,7 @@ describe('@bedboo/realm-ai Hybrid Quartermaster storage', () => {
     assert.strictEqual(itemMatchesChestRule('spruce_log', itemSign), false)
   })
 
-  it('deduplicates Bedrock double chests, excludes ender_chest, and reads attached signs', () => {
+  it('deduplicates Bedrock double chests, excludes ender_chest and barrels, and reads attached signs', () => {
     const { bot } = makeRoomHarness({
       blocks: {
         '2,64,0': { name: 'chest', blockEntity: { pairx: 3, pairz: 0 } },
@@ -220,13 +220,14 @@ describe('@bedboo/realm-ai Hybrid Quartermaster storage', () => {
     })
 
     const found = discoverStorageContainers(bot, { radius: 8 })
-    assert.strictEqual(found.length, 2)
+    assert.strictEqual(found.length, 1)
     const doubleChest = found.find(c => c.id === '2,64,0')
     assert.ok(doubleChest)
     assert.strictEqual(doubleChest.isDouble, true)
     assert.strictEqual(doubleChest.positions.length, 2)
     assert.strictEqual(doubleChest.sign?.parsed?.category, 'ores')
     assert.ok(!found.some(c => c.name === 'ender_chest'))
+    assert.ok(!found.some(c => c.name === 'barrel'))
   })
 
   it('sorts disorganized chests with gear protection, keeps signs read-only unless authorized, and labels blank signs when allowed', async () => {
@@ -693,7 +694,7 @@ describe('@bedboo/realm-ai Hybrid Quartermaster storage', () => {
           '1,65,0': { name: 'oak_wall_sign', signText: 'Ores' },
           '-1,64,0': { name: 'chest' },
           '-1,65,0': { name: 'oak_wall_sign', signText: 'Stone' },
-          '7,64,7': { name: 'barrel' }
+          '7,64,7': { name: 'chest' }
         },
         chestContents,
         botInventory: [{ name: 'iron_pickaxe', count: 1 }]
