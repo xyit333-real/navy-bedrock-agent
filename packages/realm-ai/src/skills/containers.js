@@ -219,6 +219,42 @@ function buildMiningKitPlan (bot, contents = [], { mode = 'essentials', allowDia
         workPickCount += take
       }
     }
+    // Also grab a cheap workhorse pickaxe (copper/stone) when using iron pickaxes (no diamond/netherite pick carried)
+    const hasHighTierPick = (carriedCounts.diamond_pickaxe || 0) + (carriedCounts.netherite_pickaxe || 0) > 0
+    let carriedWorkhorse = (carriedCounts.copper_pickaxe || 0) + (carriedCounts.stone_pickaxe || 0) +
+      desiredList.filter(d => d.stack?.name === 'copper_pickaxe' || d.stack?.name === 'stone_pickaxe').reduce((s, d) => s + d.want, 0)
+    if (!hasHighTierPick && carriedWorkhorse === 0) {
+      const workhorsePick =
+        contents.find(it => it && it.name === 'copper_pickaxe' && !desiredList.some(d => d.stack === it)) ||
+        contents.find(it => it && it.name === 'stone_pickaxe' && !desiredList.some(d => d.stack === it))
+      if (workhorsePick) {
+        desiredList.push({ stack: workhorsePick, want: 1 })
+        carriedWorkhorse += 1
+      }
+    }
+    // If finished pickaxes are missing from chest, withdraw raw iron/copper ingots so field-crafting can make them
+    const totalIronPicks = (carriedCounts.iron_pickaxe || 0) + (carriedCounts.diamond_pickaxe || 0) + (carriedCounts.netherite_pickaxe || 0) +
+      desiredList.filter(d => /^(?:iron|diamond|netherite)_pickaxe$/.test(d.stack?.name || '')).reduce((s, d) => s + d.want, 0)
+    if (totalIronPicks < 1 && (carriedCounts.iron_ingot || 0) < 6) {
+      const needIron = 6 - (carriedCounts.iron_ingot || 0)
+      let pulledIron = 0
+      for (const st of contents) {
+        if (pulledIron >= needIron) break
+        if (st?.name !== 'iron_ingot') continue
+        const take = Math.min(st.count || 1, needIron - pulledIron)
+        if (take > 0) { desiredList.push({ stack: st, want: take }); pulledIron += take }
+      }
+    }
+    if (!hasHighTierPick && carriedWorkhorse === 0 && (carriedCounts.copper_ingot || 0) < 6) {
+      const needCopper = 6 - (carriedCounts.copper_ingot || 0)
+      let pulledCopper = 0
+      for (const st of contents) {
+        if (pulledCopper >= needCopper) break
+        if (st?.name !== 'copper_ingot') continue
+        const take = Math.min(st.count || 1, needCopper - pulledCopper)
+        if (take > 0) { desiredList.push({ stack: st, want: take }); pulledCopper += take }
+      }
+    }
   }
   const supplyQuotas = [
     { re: /^torch$/, max: mode === 'mining_kit' ? 64 : 32 },

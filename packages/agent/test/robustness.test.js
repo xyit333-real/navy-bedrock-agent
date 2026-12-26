@@ -1255,4 +1255,107 @@ describe('Phase 4 lifecycle caps, cancellation, and WeakMap hooks', () => {
       navigateMod.movements = origMovements
     }
   })
+
+  it('v1.8.1: treats zombie villagers as non-hostile, conserves iron pickaxes with copper/stone, never mines placed torches, and allows mining near deep supply chests', () => {
+    const combat = require('../src/skills/combat')
+    const inv = require('../src/inventory')
+    const { setPreserveOrePickaxe } = require('../src/skill')
+    const knowledge = require('../src/knowledge')
+    const dig = require('../src/dig')
+
+    // 1. Zombie villagers are strictly non-hostile (even when marked Hostile mobs)
+    assert.strictEqual(combat.isHostile({ name: 'zombie_villager', kind: 'Hostile mobs', type: 'hostile' }), false)
+    assert.strictEqual(combat.isHostile({ name: 'zombie_villager_v2', kind: 'Hostile mobs', type: 'hostile' }), false)
+    assert.strictEqual(combat.isHostile({ name: 'zombie', kind: 'Hostile mobs', type: 'hostile' }), true)
+
+    // 2. Iron pickaxe conservation works with >1 iron pickaxe and prefers copper_pickaxe -> stone_pickaxe on workhorse rock
+    const mockPickRegistry = {
+      items: {
+        1: { name: 'stone_pickaxe' },
+        2: { name: 'copper_pickaxe' },
+        3: { name: 'iron_pickaxe' },
+        4: { name: 'diamond_pickaxe' }
+      }
+    }
+    const makePickBot = (items) => ({
+      registry: mockPickRegistry,
+      inventory: { items: () => items }
+    })
+    const pickBlock = (name, harvestTools) => ({ name, material: 'mineable/pickaxe', harvestTools })
+    const twoIronPlusCopper = makePickBot([
+      { name: 'iron_pickaxe', count: 1 },
+      { name: 'iron_pickaxe', count: 1 },
+      { name: 'copper_pickaxe', count: 1 },
+      { name: 'stone_pickaxe', count: 1 }
+    ])
+    setPreserveOrePickaxe(twoIronPlusCopper, true)
+    try {
+      assert.strictEqual(inv.bestToolFor(twoIronPlusCopper, pickBlock('deepslate'))?.name, 'copper_pickaxe')
+      assert.strictEqual(inv.bestToolFor(twoIronPlusCopper, pickBlock('stone'))?.name, 'copper_pickaxe')
+      assert.strictEqual(inv.bestToolFor(twoIronPlusCopper, pickBlock('deepslate_iron_ore', { 1: true, 2: true, 3: true, 4: true }))?.name, 'copper_pickaxe')
+      assert.strictEqual(inv.bestToolFor(twoIronPlusCopper, pickBlock('coal_ore'))?.name, 'copper_pickaxe')
+      assert.strictEqual(inv.bestToolFor(twoIronPlusCopper, pickBlock('deepslate_diamond_ore', { 3: true, 4: true }))?.name, 'iron_pickaxe')
+      assert.strictEqual(inv.bestToolFor(twoIronPlusCopper, pickBlock('deepslate_gold_ore', { 3: true, 4: true }))?.name, 'iron_pickaxe')
+      assert.strictEqual(inv.bestToolFor(twoIronPlusCopper, pickBlock('deepslate_redstone_ore', { 3: true, 4: true }))?.name, 'iron_pickaxe')
+    } finally {
+      setPreserveOrePickaxe(twoIronPlusCopper, false)
+    }
+
+    const twoIronPlusStone = makePickBot([
+      { name: 'iron_pickaxe', count: 1 },
+      { name: 'iron_pickaxe', count: 1 },
+      { name: 'stone_pickaxe', count: 1 }
+    ])
+    setPreserveOrePickaxe(twoIronPlusStone, true)
+    try {
+      assert.strictEqual(inv.bestToolFor(twoIronPlusStone, pickBlock('deepslate'))?.name, 'stone_pickaxe')
+      assert.strictEqual(inv.bestToolFor(twoIronPlusStone, pickBlock('deepslate_iron_ore', { 1: true, 2: true, 3: true, 4: true }))?.name, 'stone_pickaxe')
+      assert.strictEqual(inv.bestToolFor(twoIronPlusStone, pickBlock('deepslate_diamond_ore', { 3: true, 4: true }))?.name, 'iron_pickaxe')
+    } finally {
+      setPreserveOrePickaxe(twoIronPlusStone, false)
+    }
+
+    // 3. Placed torches / workstations are never returned as harvestable blocks for obtain('torch')
+    const blocksByName = {
+      torch: { id: 50, name: 'torch', diggable: true, hardness: 0, drops: [50] },
+      wall_torch: { id: 51, name: 'wall_torch', diggable: true, hardness: 0, drops: [50] },
+      coal_ore: { id: 16, name: 'coal_ore', diggable: true, hardness: 3, material: 'mineable/pickaxe', drops: [263] }
+    }
+    const mockRegistry = {
+      items: { 50: { id: 50, name: 'torch' }, 263: { id: 263, name: 'coal' } },
+      itemsByName: { torch: { id: 50, name: 'torch' }, coal: { id: 263, name: 'coal' } },
+      blocksByName,
+      blocksArray: Object.values(blocksByName)
+    }
+    assert.deepStrictEqual(knowledge.blocksDropping(mockRegistry, 'torch'), [])
+    assert.deepStrictEqual(knowledge.blocksDropping(mockRegistry, 'coal').map(b => b.block), ['coal_ore'])
+
+    // 4. Deep underground supply camp (double chest + crafting table at y=-59) is not flagged as a house structure
+    const makeWorldBot = (overrides) => ({
+      blockAt: (p) => {
+        const key = `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`
+        return { name: overrides[key] || 'deepslate' }
+      }
+    })
+    const deepCampBot = makeWorldBot({
+      '1527,-59,1779': 'chest',
+      '1528,-59,1779': 'chest',
+      '1526,-59,1779': 'crafting_table'
+    })
+    assert.strictEqual(dig.nearStructure(deepCampBot, new Vec3(1527, -59, 1781)), false)
+
+    // Surface chests or deep structures with >=2 architectural blocks still refuse digging
+    const surfaceChestBot = makeWorldBot({
+      '1527,64,1779': 'chest',
+      '1528,64,1779': 'chest'
+    })
+    assert.strictEqual(dig.nearStructure(surfaceChestBot, new Vec3(1527, 64, 1781)), true)
+
+    const deepHouseBot = makeWorldBot({
+      '1527,-59,1779': 'chest',
+      '1528,-59,1779': 'oak_planks',
+      '1529,-59,1779': 'oak_planks'
+    })
+    assert.strictEqual(dig.nearStructure(deepHouseBot, new Vec3(1527, -59, 1781)), true)
+  })
 })

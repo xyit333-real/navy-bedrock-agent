@@ -1,5 +1,6 @@
 'use strict'
 const inventory = require('@bedboo/agent/src/inventory')
+const combat = require('@bedboo/agent/src/skills/combat')
 const { isNight } = require('@bedboo/agent/src/skills/rest')
 const survive = require('@bedboo/agent/src/skills/survive')
 const { classifyPhobia, isPrime } = require('./quirks')
@@ -122,7 +123,7 @@ function buildWorldState (agent, ctx = {}) {
         heldItem: e.heldItem?.name || null,
         position: { x: Math.round(e.position.x), y: Math.round(e.position.y), z: Math.round(e.position.z) }
       })
-    } else if (e.kind === 'Hostile mobs' || e.type === 'hostile') {
+    } else if (combat.isHostile(e)) {
       const name = e.name || 'hostile'
       if (!hostiles[name] || dist < hostiles[name].nearest) {
         hostiles[name] = { count: (hostiles[name]?.count || 0) + 1, nearest: dist }
@@ -243,7 +244,6 @@ function buildWorldState (agent, ctx = {}) {
     totalItemsIsPrime: isPrime(totalItems),
     ...(trimmedPlayers.length ? { nearbyPlayers: trimmedPlayers } : {}),
     ...(trimmedRemote.length ? { remotePlayers: trimmedRemote } : {}),
-    ...(trimmedPhobia.length ? { nearbyCatsAndDogs: trimmedPhobia } : {}),
     ...(hostileEntries.length ? { nearbyHostiles: hostiles } : {}),
     ...(passiveEntries.length ? { nearbyAnimals: passives } : {}),
     ...(nearbyStations.length ? { nearbyStations } : {}),

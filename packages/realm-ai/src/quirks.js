@@ -165,9 +165,10 @@ function isOpenDoorOrGate (block) {
  * Background quirk monitor: handles innate fear of cats/dogs, suspicious item warnings, and shutting doors/gates behind the bot.
  */
 class QuirkMonitor {
-  constructor ({ brain, fearRadius = 7.5, supplyAlertIntervalMs = 600000, log = console.log } = {}) {
+  constructor ({ brain, fearRadius = 7.5, phobiaEnabled = false, supplyAlertIntervalMs = 600000, log = console.log } = {}) {
     this.brain = brain
     this.fearRadius = fearRadius
+    this.phobiaEnabled = Boolean(phobiaEnabled)
     this.supplyAlertIntervalMs = Math.max(0, Number(supplyAlertIntervalMs) || 0)
     this.log = log
     this._timer = null
@@ -304,8 +305,8 @@ class QuirkMonitor {
     if (agent.safety?.busy) return
 
     const pos = bot.entity.position
-    const checkPhobia = now >= this._phobiaPausedUntil
-    const checkBait = now - this._lastBaitChatAt > 90000
+    const checkPhobia = Boolean(this.phobiaEnabled) && now >= this._phobiaPausedUntil
+    const checkBait = Boolean(this.phobiaEnabled) && now - this._lastBaitChatAt > 90000
     let phobia = null
     let nearestPlayer = null
     let baitMessage = null

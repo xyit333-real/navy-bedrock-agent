@@ -1383,16 +1383,22 @@ describe('@bedboo/realm-ai skills & containers', () => {
         supplyChest: savedSupply,
         depositThreshold: 16
       })
-      const { isPreserveOrePickaxe } = require('@bedboo/agent/src/skill')
+      const { isPreserveOrePickaxe, setPreserveOrePickaxe } = require('@bedboo/agent/src/skill')
       const agentInv = require('@bedboo/agent/src/inventory')
       assert.strictEqual(smRes.ok, true)
       assert.ok(smRes.depositTrips >= 1, `expected >= 1 deposit trip, got ${smRes.depositTrips}`)
       assert.strictEqual(smRes.deposited.raw_iron, 16)
       const ironPickCount = botInv.filter(i => i.name === 'iron_pickaxe').reduce((s, i) => s + (i.count || 1), 0)
       assert.strictEqual(ironPickCount, 2, 'expected mining_kit to carry 2 iron_pickaxes from supply chest')
-      assert.strictEqual(isPreserveOrePickaxe(mineBot), false, 'supply-backed stripMine must not downgrade bulk rock to stone_pickaxe')
+      assert.strictEqual(isPreserveOrePickaxe(mineBot), false, 'stripMine must restore preserveOrePickaxe flag on exit')
       botInv.push({ type: 274, name: 'stone_pickaxe', metadata: 0, count: 1 })
-      assert.strictEqual(agentInv.bestToolFor(mineBot, { name: 'deepslate', material: 'mineable/pickaxe' })?.name, 'iron_pickaxe')
+      setPreserveOrePickaxe(mineBot, true)
+      try {
+        assert.strictEqual(agentInv.bestToolFor(mineBot, { name: 'deepslate', material: 'mineable/pickaxe' })?.name, 'stone_pickaxe', 'must conserve iron_pickaxe on deepslate even when carrying 2 iron_pickaxes')
+        assert.strictEqual(agentInv.bestToolFor(mineBot, { name: 'deepslate_diamond_ore', material: 'mineable/pickaxe' })?.name, 'iron_pickaxe', 'must use iron_pickaxe on diamond ore')
+      } finally {
+        setPreserveOrePickaxe(mineBot, false)
+      }
       assert.ok(botInv.some(i => i.name === 'cherry_planks'), 'expected planks restocked from supply chest')
       assert.ok(botInv.some(i => i.name === 'torch'), 'expected torches restocked from supply chest')
       assert.ok(walkedGoals.some(g => g.x === 1527 && g.z === 1779), 'expected walk to Navy supply chest')
@@ -2846,6 +2852,100 @@ describe('@bedboo/realm-ai skills & containers', () => {
       navigateMod.goto = origGoto
       digMod.digBlock = origDigBlock
       invMod.makeRoom = origMakeRoom
+    }
+  })
+
+  it('v1.8.1: disables cat/dog phobia by default, excludes zombie villagers from world hostiles, pulls copper/iron ingots for mining kit, and attaches deep tunnel waypoints up to 96m', () => {
+    const { Vec3 } = require('vec3')
+    const { QuirkMonitor } = require('../src/quirks')
+    const { buildWorldState } = require('../src/state')
+    const { buildMiningKitPlan } = require('../src/skills/containers')
+
+    // 1. QuirkMonitor phobia disabled by default (cats/dogs at 3m do not trigger escape)
+    let escaped = false
+    const quirkBot = {
+      username: 'NavyBench6484',
+      entity: { position: new Vec3(10, 64, 10) },
+      entities: {
+        1: { id: 1, name: 'cat', type: 'mob', position: new Vec3(12, 64, 10) },
+        2: { id: 2, name: 'wolf', type: 'mob', position: new Vec3(10, 64, 12) }
+      },
+      inventory: { items: () => [] }
+    }
+    const qm = new QuirkMonitor({
+      bot: quirkBot,
+      brain: { mode: 'idle', busy: false },
+      log: () => {}
+    })
+    assert.strictEqual(qm.phobiaEnabled, false)
+    qm.triggerPhobiaEscape = () => { escaped = true }
+    qm.tick()
+    assert.strictEqual(escaped, false, 'cat/wolf proximity must not trigger phobia escape when phobiaEnabled is false')
+
+    // 2. buildWorldState omits nearbyCatsAndDogs and excludes zombie_villager from nearbyHostiles
+    const stateBot = {
+      username: 'NavyBench6484',
+      health: 20,
+      food: 20,
+      game: { dimension: 'overworld' },
+      time: { timeOfDay: 1000 },
+      entity: { position: new Vec3(100, -59, 100) },
+      entities: {
+        1: { id: 1, name: 'cat', kind: 'Passive mobs', type: 'mob', position: new Vec3(102, -59, 100) },
+        2: { id: 2, name: 'zombie_villager', kind: 'Hostile mobs', type: 'hostile', position: new Vec3(103, -59, 100) },
+        3: { id: 3, name: 'skeleton', kind: 'Hostile mobs', type: 'hostile', position: new Vec3(106, -59, 100) }
+      },
+      inventory: { items: () => [], slots: [], emptySlotCount: () => 25 },
+      registry: { blocksByName: {} },
+      blockAt: () => ({ name: 'deepslate' })
+    }
+    const ws = buildWorldState({ bot: stateBot }, {})
+    assert.strictEqual('nearbyCatsAndDogs' in ws, false)
+    assert.strictEqual(Boolean(ws.nearbyHostiles?.zombie_villager), false)
+    assert.strictEqual(ws.nearbyHostiles?.skeleton?.count, 1)
+
+    // 3. buildMiningKitPlan withdraws copper_pickaxe if available, or raw copper/iron ingots when pickaxes are missing
+    const makeKitBot = (items) => ({ inventory: { slots: new Array(46).fill(null), items: () => items } })
+    const planWithCopperPick = buildMiningKitPlan(
+      makeKitBot([{ name: 'iron_pickaxe', count: 1 }]),
+      [
+        { name: 'copper_pickaxe', count: 1 },
+        { name: 'torch', count: 32 },
+        { name: 'cooked_beef', count: 16 }
+      ],
+      { mode: 'mining_kit' }
+    )
+    assert.ok(planWithCopperPick.some(p => p.stack?.name === 'copper_pickaxe' && p.want === 1), `expected copper_pickaxe pull, got ${JSON.stringify(planWithCopperPick)}`)
+
+    const planWithIngotsOnly = buildMiningKitPlan(
+      makeKitBot([]),
+      [
+        { name: 'iron_ingot', count: 12 },
+        { name: 'copper_ingot', count: 52 },
+        { name: 'oak_planks', count: 32 }
+      ],
+      { mode: 'mining_kit' }
+    )
+    assert.ok(planWithIngotsOnly.some(p => p.stack?.name === 'iron_ingot' && p.want === 6), `expected 6 iron_ingot pull, got ${JSON.stringify(planWithIngotsOnly)}`)
+    assert.ok(planWithIngotsOnly.some(p => p.stack?.name === 'copper_ingot' && p.want === 6), `expected 6 copper_ingot pull, got ${JSON.stringify(planWithIngotsOnly)}`)
+
+    // 4. MemoryStore#findWaypointPath attaches to same-elevation mine nodes up to 96m away
+    const tmpMem = path.join(os.tmpdir(), `realm-ai-wp96-${Date.now()}.json`)
+    try {
+      const mem = new MemoryStore(tmpMem)
+      const n1 = mem.recordWaypoint({ x: 1551, y: -59, z: 1759, dimension: 'overworld', kind: 'crumb' })
+      const n2 = mem.recordWaypoint({ x: 1527, y: -59, z: 1779, dimension: 'overworld', kind: 'supply_chest', connectFromId: n1.id })
+      const n3 = mem.recordWaypoint({ x: 1530, y: -20, z: 1779, dimension: 'overworld', kind: 'stair', connectFromId: n2.id })
+      const n4 = mem.recordWaypoint({ x: 1560, y: 20, z: 1780, dimension: 'overworld', kind: 'stair', connectFromId: n3.id })
+      const n5 = mem.recordWaypoint({ x: 1595, y: 50, z: 1782, dimension: 'overworld', kind: 'stair', connectFromId: n4.id })
+      mem.recordWaypoint({ x: 1635, y: 74, z: 1785, dimension: 'overworld', kind: 'home', connectFromId: n5.id })
+
+      // Bot 65m east along the Y=-59 tunnel (was missed by the old 36m cutoff)
+      const wpPath = mem.findWaypointPath({ x: 1616, y: -59, z: 1759 }, { x: 1635, y: 74, z: 1785 }, { dimension: 'overworld' })
+      assert.ok(Array.isArray(wpPath) && wpPath.length >= 4, `expected connected staircase path from 65m deep tunnel, got ${JSON.stringify(wpPath)}`)
+      assert.strictEqual(wpPath[0].x, 1551)
+    } finally {
+      fs.rmSync(tmpMem, { force: true })
     }
   })
 })

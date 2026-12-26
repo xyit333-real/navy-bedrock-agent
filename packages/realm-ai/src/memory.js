@@ -1222,9 +1222,12 @@ class MemoryStore {
       let best = null
       let bestScore = Infinity
       for (const n of nodes) {
-        const d3 = Math.hypot(n.x - p.x, n.y - (p.y ?? n.y), n.z - p.z)
-        if (d3 > maxAttachDist) continue
         const dy = Math.abs(n.y - (p.y ?? n.y))
+        const d3 = Math.hypot(n.x - p.x, n.y - (p.y ?? n.y), n.z - p.z)
+        // Same-elevation mine tunnels can extend 60-90 blocks past the last recorded crumb; allow wider attachment
+        // when |dy| <= 8 so Navy still finds his supply chest and main staircase instead of digging blind vertical shafts.
+        const effectiveMaxAttach = dy <= 8 ? Math.max(maxAttachDist, 96) : maxAttachDist
+        if (d3 > effectiveMaxAttach) continue
         const score = d3 + (dy > 14 ? dy * 2 : dy * 0.4)
         if (score < bestScore) {
           bestScore = score

@@ -231,32 +231,38 @@ async function goto (bot, goal, { timeout = 90000, attempts = 4, signal, movemen
   const center = goalCenter(goal)
   if (legs && center && distXZ(center, bot.entity.position) > LEG * 1.5) {
     const survive = require('./survive')
-    // (an x / z goal has no height: GoalNearXZ / GoalXZ — the surface it is; any multi-leg trip > 48m surfaces first)
-    const goalY = goal.pos?.y ?? goal.y
-    const dist = distXZ(center, bot.entity.position)
-    const sameDeepLayer = goalY !== undefined && bot.entity.position.y < 40 && goalY < 40 && Math.abs(goalY - bot.entity.position.y) <= 28 && dist <= 128
-    const targetBelowUnderground = goalY !== undefined && goalY < 40 && goalY <= bot.entity.position.y - 6 && dist <= 96
-    const longDistance = dist > LEG * 1.5 && (goalY === undefined || goalY >= 40 || dist > 128)
-    if (!sameDeepLayer && !targetBelowUnderground && !survive.underOpenSky(bot) && (longDistance || goalY === undefined || goalY > bot.entity.position.y + 8)) {
-      const noDig = moves?.canDig === false
-      let openWayOut = false
-      if (!noDig && typeof bot.pathfinder?.getPathFromTo === 'function') {
-        try {
-          const here = bot.entity.position
-          const xz = distXZ(center, here) || 1
-          const step = Math.min(20, xz)
-          const wp = { x: here.x + ((center.x - here.x) / xz) * step, z: here.z + ((center.z - here.z) / xz) * step }
-          const { goals } = pf()
-          const walkMoves = movements(bot, { canDig: false, allow1by1towers: false, scafoldingBlocks: [] })
-          const res = bot.pathfinder.getPathFromTo(walkMoves, here, new goals.GoalNearXZ(wp.x, wp.z, 4), { timeout: 1000, searchRadius: 32 }).next()
-          openWayOut = res?.value?.result?.status === 'success'
-        } catch {}
+    const noDig = moves?.canDig === false
+    const undergroundNow = !survive.underOpenSky(bot)
+    // Underground with canDig:false (e.g. walking back through 1x2 mine corridors): straight-line 32m overland
+    // legs land inside solid rock walls and spam NoPath. Skip blind travel() legs and let direct A* (or caller
+    // waypoint hops) trace the open tunnel instead.
+    if (!(noDig && undergroundNow)) {
+      // (an x / z goal has no height: GoalNearXZ / GoalXZ — the surface it is; any multi-leg trip > 48m surfaces first)
+      const goalY = goal.pos?.y ?? goal.y
+      const dist = distXZ(center, bot.entity.position)
+      const sameDeepLayer = goalY !== undefined && bot.entity.position.y < 40 && goalY < 40 && Math.abs(goalY - bot.entity.position.y) <= 28 && dist <= 128
+      const targetBelowUnderground = goalY !== undefined && goalY < 40 && goalY <= bot.entity.position.y - 6 && dist <= 96
+      const longDistance = dist > LEG * 1.5 && (goalY === undefined || goalY >= 40 || dist > 128)
+      if (!sameDeepLayer && !targetBelowUnderground && undergroundNow && (longDistance || goalY === undefined || goalY > bot.entity.position.y + 8)) {
+        let openWayOut = false
+        if (!noDig && typeof bot.pathfinder?.getPathFromTo === 'function') {
+          try {
+            const here = bot.entity.position
+            const xz = distXZ(center, here) || 1
+            const step = Math.min(20, xz)
+            const wp = { x: here.x + ((center.x - here.x) / xz) * step, z: here.z + ((center.z - here.z) / xz) * step }
+            const { goals } = pf()
+            const walkMoves = movements(bot, { canDig: false, allow1by1towers: false, scafoldingBlocks: [] })
+            const res = bot.pathfinder.getPathFromTo(walkMoves, here, new goals.GoalNearXZ(wp.x, wp.z, 4), { timeout: 1000, searchRadius: 32 }).next()
+            openWayOut = res?.value?.result?.status === 'success'
+          } catch {}
+        }
+        if (!noDig && !openWayOut) {
+          await survive.surface(bot, { signal, timeout: Math.min(180000, timeout / 2) }).catch((err) => { if (isAbort(err)) throw err; log(bot, `goto: could not surface first: ${err.message}`) })
+        }
       }
-      if (!noDig && !openWayOut) {
-        await survive.surface(bot, { signal, timeout: Math.min(180000, timeout / 2) }).catch((err) => { if (isAbort(err)) throw err; log(bot, `goto: could not surface first: ${err.message}`) })
-      }
+      await travel(bot, center, { signal, timeout: timeout * 0.8, movements: moves, escape, allowUnstick, onLeg })
     }
-    await travel(bot, center, { signal, timeout: timeout * 0.8, movements: moves, escape, allowUnstick, onLeg })
   }
   let failures = 0
   let shortOfGoal = 0

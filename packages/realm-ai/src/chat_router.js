@@ -122,6 +122,9 @@ const READ_ONLY_MUTATION_RE = /\b(?:(?:can|could|would|will)\s+you\s+(?!tell|sho
 function isReadOnlyQuery (commandText) {
   const clean = String(commandText || '').trim()
   if (!clean || clean.length > 160) return false
+  if (/^(?:what\s+(?:did\s+you|have\s+you(?:\s+been)?)|how\s+(?:much|many)\b.*\b(?:have\s+you|did\s+you))\b/i.test(clean)) {
+    return true
+  }
   if (/\b(?:can\s+we\s+(?:craft|make)\b|what\s+can\s+(?:we|you)\s+(?:craft|make)|is\s+there\s+any\b.*\bnearby|any\s+.+\s+nearby|what\s+(?:biome|landmarks?|places?)\b)/i.test(clean) && !/\b(?:go|come|bring|deliver|craft\s+me|make\s+me|get\s+me)\b/i.test(clean)) {
     return true
   }
@@ -568,18 +571,24 @@ function parseFallbackCommand (text, sender, bot) {
     const spec = resolveOreStripSpec(rawOre)
     if (spec) return { name: 'strip_mine', args: { ore: spec.key, count } }
   }
-  const mineMatch = lower.match(/\b(mine|dig|get|gather|collect|obtain|harvest)\s+(.+)$/)
+  const isQuestionLike = /^(?:what|where|how|why|who|when|which|did\s+you|have\s+you)\b/i.test(lower) || /\?\s*$/.test(lower)
+  const mineAsNoun = !/\band\s+(?:mine|dig)\b/.test(lower) && /\b(?:to|at|from|in|into|of)\s+(?:(?:the|my|our|your|this|that|a)\s+(?:(?:diamond|iron|gold|coal|copper|strip|pit|main)\s+)?|(?:diamond|iron|gold|coal|copper|strip|pit|main)\s+)mine\b/.test(lower)
+  if (!isQuestionLike && mineAsNoun && /\b(?:return|go|head|walk|back)\b/.test(lower)) {
+    return { name: 'manage_landmarks', args: { action: 'go', name: 'mine' } }
+  }
+  const mineMatch = (!isQuestionLike && !mineAsNoun) ? lower.match(/\b(mine|dig|get|gather|collect|obtain|harvest)\s+(.+)$/) : null
   if (mineMatch) {
     const verb = mineMatch[1]
     const explicitMineTrip = /^(?:and\s+(?:mine|dig)\s+|to\s+(?:the\s+)?mine\s+and\s+(?:mine|dig)\s+|(?:(?:the|a)\s+)?mine\s+and\s+(?:mine|dig)\s+)/i.test(mineMatch[2])
     const body = mineMatch[2]
       .replace(/^(?:and\s+(?:mine|dig)\s+|to\s+(?:the\s+)?mine\s+and\s+(?:mine|dig)\s+|(?:(?:the|a)\s+)?mine\s+and\s+(?:mine|dig)\s+)/i, '')
-      .replace(/\s+(?:in\s+this\s+area|around\s+here|nearby|please)\b/gi, '')
+      .replace(/^for\s+/i, '')
+      .replace(/\s+(?:in\s+this\s+area|around\s+here|nearby|please|now|right\s+now)\b/gi, '')
       .replace(/[?!.]+$/g, '')
       .trim()
     const cleanItemText = body
       .replace(/^(?:some|a\s+few|a\s+couple(?:\s+of)?|half\s+(?:a\s+)?stack(?:\s+of)?|\d+(?:\.\d+)?(?:\s+and\s+(?:a\s+)?half)?\s+stacks?(?:\s+of)?|(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|dozen)\s+(?:and\s+(?:a\s+)?half\s+)?stacks?(?:\s+of)?|(?:a\s+)?stacks?\s+and\s+(?:a\s+)?half(?:\s+of)?|\d{1,4}\s+)\s*/gi, '')
-      .replace(/^\b(?:of|the|a|an|some)\s+/i, '')
+      .replace(/^\b(?:of|the|a|an|some|for)\s+/i, '')
       .trim()
       .replace(/\s+/g, '_')
     const item = cleanItemText === 'wood' || cleanItemText === 'logs' || cleanItemText === 'trees' ? 'log'
@@ -596,11 +605,16 @@ function parseFallbackCommand (text, sender, bot) {
       return { name: 'gather_blocks', args: { item: 'log', count } }
     }
     const oreSpec = verb === 'mine' ? resolveOreStripSpec(cleanItemText) : null
-    if (oreSpec && (explicitMineTrip || count > 32)) {
+    if (oreSpec && (explicitMineTrip || count > 32 || /\b(?:for\s+diamonds?|prepare\s+to\s+mine)\b/.test(lower))) {
       if (count > 32) return { name: 'work_order', args: { action: 'start', item: oreSpec.key, targetCount: count, depositSurplus: true } }
       return { name: 'strip_mine', args: { ore: oreSpec.key, count: hasExplicitNum ? count : 16 } }
     }
-    if (item) return { name: 'obtain_item', args: { item, count } }
+    const itemsByName = bot?.registry?.itemsByName
+    const blocksByName = bot?.registry?.blocksByName
+    const hasPopulatedRegistry = Boolean(itemsByName && Object.keys(itemsByName).length > 10)
+    const looksLikeSentence = item.split('_').length > 3 || /^(?:for_|to_|from_|in_|the_|my_|our_|your_)/.test(item)
+    const knownInReg = !hasPopulatedRegistry || Boolean(itemsByName[item] || blocksByName?.[item] || oreSpec || ['log', 'raw_iron', 'cobblestone', 'diamond'].includes(item))
+    if (item && !looksLikeSentence && knownInReg) return { name: 'obtain_item', args: { item, count } }
   }
   return null
 }

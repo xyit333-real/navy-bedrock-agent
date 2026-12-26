@@ -452,6 +452,9 @@ const HIGH_SIGNAL_STRUCTURE_SET = new Set([
   'chest', 'trapped_chest', 'barrel', 'bed', 'straw_bed',
   'crafting_table', 'furnace', 'lit_furnace'
 ])
+const MINE_CAMP_UTILITY_SET = new Set([
+  'chest', 'trapped_chest', 'barrel', 'crafting_table', 'furnace', 'lit_furnace'
+])
 const CAULDRON_RE = /^(?:cauldron|lava_cauldron|water_cauldron|powder_snow_cauldron)$/
 const structIdCache = new WeakMap()
 const nearStructureCache = new WeakMap()
@@ -462,13 +465,15 @@ function structureIdsFor (bot) {
   let entry = structIdCache.get(reg)
   if (!entry) {
     const highSignalIds = new Set()
+    const campUtilityIds = new Set()
     const structIds = new Set()
     for (const b of Object.values(reg.blocksByName)) {
       if (!b || b.id === undefined) continue
-      if (HIGH_SIGNAL_STRUCTURE_SET.has(b.name)) highSignalIds.add(b.id)
+      if (MINE_CAMP_UTILITY_SET.has(b.name)) campUtilityIds.add(b.id)
+      else if (HIGH_SIGNAL_STRUCTURE_SET.has(b.name)) highSignalIds.add(b.id)
       else if (navigate.isStructureBlock(b.name)) structIds.add(b.id)
     }
-    entry = { highSignalIds, structIds }
+    entry = { highSignalIds, campUtilityIds, structIds }
     structIdCache.set(reg, entry)
   }
   return entry
@@ -476,6 +481,8 @@ function structureIdsFor (bot) {
 
 /**
  * Fast bounded scan checking whether `origin` is inside a protected zone or beside player-built structures, paths, or farm contraptions.
+ * Deep underground (y < 40), a lone mine supply chest / crafting table / furnace surrounded by natural rock is treated as a mine camp
+ * rather than a player house unless architectural structure blocks (walls, planks, bricks, doors, beds, redstone) are also present.
  */
 function nearStructure (bot, origin = bot.entity?.position?.floored?.(), { radius = 5, threshold = 4, cacheMs } = {}) {
   if (!origin || typeof bot.blockAt !== 'function') return false
@@ -499,8 +506,10 @@ function nearStructure (bot, origin = bot.entity?.position?.floored?.(), { radiu
     if (hit && Date.now() - hit.at < ttl) return hit.value
   }
   const idSets = structureIdsFor(bot)
-  const useIds = Boolean(idSets && (idSets.highSignalIds.size > 0 || idSets.structIds.size > 0))
+  const useIds = Boolean(idSets && (idSets.highSignalIds.size > 0 || idSets.campUtilityIds.size > 0 || idSets.structIds.size > 0))
+  const deepUnderground = oy < 40
   let count = 0
+  let archCount = 0
   let result = false
   outer: for (let dx = -radius; dx <= radius; dx++) {
     for (let dy = -2; dy <= 4; dy++) {
@@ -508,14 +517,25 @@ function nearStructure (bot, origin = bot.entity?.position?.floored?.(), { radiu
         const b = bot.blockAt(new Vec3(ox + dx, oy + dy, oz + dz))
         if (!b) continue
         if (useIds && typeof b.type === 'number') {
-          if (idSets.highSignalIds.has(b.type)) count += 2
-          else if (idSets.structIds.has(b.type)) count += 1
+          if (idSets.campUtilityIds.has(b.type)) {
+            count += 2
+          } else if (idSets.highSignalIds.has(b.type)) {
+            count += 2
+            archCount += 2
+          } else if (idSets.structIds.has(b.type)) {
+            count += 1
+            archCount += 1
+          }
+        } else if (MINE_CAMP_UTILITY_SET.has(b.name || '')) {
+          count += 2
         } else if (HIGH_SIGNAL_STRUCTURE_SET.has(b.name || '')) {
           count += 2
+          archCount += 2
         } else if (navigate.isStructureBlock(b.name)) {
           count += 1
+          archCount += 1
         }
-        if (count >= threshold) {
+        if (count >= threshold && (!deepUnderground || archCount >= 2)) {
           result = true
           break outer
         }

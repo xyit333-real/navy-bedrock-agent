@@ -78,11 +78,28 @@ const BULK_ROCK_BLOCKS = new Set([
   'andesite', 'diorite', 'granite', 'tuff', 'netherrack', 'blackstone', 'basalt'
 ])
 
+const IRON_PLUS_HARVEST_BLOCKS = new Set([
+  'diamond_ore', 'deepslate_diamond_ore', 'diamond_block',
+  'gold_ore', 'deepslate_gold_ore', 'raw_gold_block', 'gold_block',
+  'redstone_ore', 'deepslate_redstone_ore', 'lit_redstone_ore', 'lit_deepslate_redstone_ore',
+  'emerald_ore', 'deepslate_emerald_ore', 'emerald_block',
+  'obsidian', 'crying_obsidian', 'ancient_debris', 'respawn_anchor', 'netherite_block'
+])
+
+const WORKHORSE_ROCK_BLOCKS = new Set([
+  ...BULK_ROCK_BLOCKS,
+  'coal_ore', 'deepslate_coal_ore',
+  'copper_ore', 'deepslate_copper_ore',
+  'iron_ore', 'deepslate_iron_ore',
+  'lapis_ore', 'deepslate_lapis_ore',
+  'calcite', 'dripstone_block', 'smooth_basalt', 'sandstone', 'red_sandstone', 'terracotta', 'amethyst_block'
+])
+
 /**
  * Best item in the inventory to dig `block` with: the fastest tool of the block's kind that can harvest it, else
  * the hand (null). Uses the bot's dig-time estimate when available.
- * When `bot._preserveOrePickaxe` is active (deep ore strip-mining) and only 1 iron_pickaxe is carried with no
- * diamond/netherite pickaxe, prefers a stone/copper pickaxe on plain bulk rock so iron durability stays for ores.
+ * When `bot._preserveOrePickaxe` is active (deep ore strip-mining / quarry) and no diamond/netherite pickaxe is carried,
+ * prefers a copper/stone pickaxe on bulk rock & low-tier ores so iron pickaxe durability is reserved for diamond/gold/redstone/emerald.
  */
 function bestToolFor (bot, block) {
   const harvest = harvestToolNames(bot.registry, block)
@@ -90,10 +107,12 @@ function bestToolFor (bot, block) {
   let best = null
   let bestTime = Infinity
   const items = bot.inventory.items()
-  if (isPreserveOrePickaxe(bot) && block?.name && BULK_ROCK_BLOCKS.has(block.name)) {
+  if (isPreserveOrePickaxe(bot) && block?.name && WORKHORSE_ROCK_BLOCKS.has(block.name) && !IRON_PLUS_HARVEST_BLOCKS.has(block.name)) {
     const have = counts(bot)
-    if ((have.iron_pickaxe ?? 0) === 1 && !(have.diamond_pickaxe > 0) && !(have.netherite_pickaxe > 0)) {
-      const workhorse = items.find((i) => (i.name === 'stone_pickaxe' || i.name === 'copper_pickaxe') && (!harvest || harvest.includes(i.name)))
+    if ((have.iron_pickaxe ?? 0) >= 1 && !(have.diamond_pickaxe > 0) && !(have.netherite_pickaxe > 0)) {
+      const workhorse =
+        items.find((i) => i.name === 'copper_pickaxe' && (!harvest || harvest.includes(i.name))) ||
+        items.find((i) => i.name === 'stone_pickaxe' && (!harvest || harvest.includes(i.name)))
       if (workhorse) return workhorse
     }
   }

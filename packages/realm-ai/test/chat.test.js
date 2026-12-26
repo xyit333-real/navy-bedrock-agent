@@ -1264,5 +1264,18 @@ describe('@bedboo/realm-ai chat, config & LLM', () => {
     } finally {
       fs.rmSync(qMemPath, { force: true })
     }
+
+    // 6. v1.8.1 chat fallback hygiene: never turn questions or mine noun phrases into bogus obtain_item orders
+    const { isReadOnlyQuery } = require('../src/chat_router')
+    assert.strictEqual(isReadOnlyQuery('what did you mine for the last hour then?'), true)
+    assert.strictEqual(parseFallbackCommand('what did you mine for the last hour then?', 'vinifishy', bot), null)
+    assert.deepStrictEqual(
+      parseFallbackCommand('return to the diamond mine to use the stairs', 'vinifishy', bot),
+      { name: 'manage_landmarks', args: { action: 'go', name: 'mine' } }
+    )
+    assert.deepStrictEqual(
+      parseFallbackCommand('prepare to mine for diamonds', 'vinifishy', bot),
+      { name: 'strip_mine', args: { ore: 'diamond', count: 16 } }
+    )
   })
 })

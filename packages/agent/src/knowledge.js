@@ -20,6 +20,13 @@ function dropNames (registry, block) {
   }).filter(Boolean)
 }
 
+/** Placed utility/lighting blocks the obtain planner must NEVER tear off walls/floors as raw-material sources. */
+const NEVER_HARVEST_PLACED = new Set([
+  'torch', 'wall_torch', 'soul_torch', 'soul_wall_torch', 'redstone_torch', 'redstone_wall_torch',
+  'copper_torch', 'copper_wall_torch', 'lantern', 'soul_lantern',
+  'crafting_table', 'furnace', 'lit_furnace', 'blast_furnace', 'smoker', 'chest', 'trapped_chest', 'barrel'
+])
+
 /**
  * Blocks whose drops include `item`: [{ block, yield, tools, kind }] (`tools` null when the hand harvests it,
  * `kind` 'mine' for pickaxe blocks, else 'gather').
@@ -30,6 +37,7 @@ function blocksDropping (registry, item) {
     index = new Map()
     for (const block of registry.blocksArray) {
       if (!block.diggable || block.hardness === null || block.hardness < 0) continue
+      if (NEVER_HARVEST_PLACED.has(block.name)) continue
       const drops = dropNames(registry, block)
       for (const name of new Set(drops)) {
         const y = data.dropYield(block.name, name, drops)

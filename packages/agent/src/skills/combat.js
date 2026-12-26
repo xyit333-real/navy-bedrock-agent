@@ -39,12 +39,14 @@ const ARROW = { speed: 3, gravity: 0.05, drag: 0.99 }
 
 /** Hostile mobs by registry name (Java and Bedrock names), on top of minecraft-data's `Hostile mobs` category. */
 const HOSTILE_MOBS = new Set([
-  'zombie', 'husk', 'drowned', 'zombie_villager', 'zombie_villager_v2', 'skeleton', 'stray', 'bogged', 'wither_skeleton',
+  'zombie', 'husk', 'drowned', 'skeleton', 'stray', 'bogged', 'wither_skeleton',
   'spider', 'cave_spider', 'creeper', 'enderman', 'endermite', 'silverfish', 'slime', 'magma_cube', 'witch',
   'pillager', 'vindicator', 'evoker', 'vex', 'ravager', 'illusioner', 'blaze', 'ghast', 'piglin', 'piglin_brute',
   'hoglin', 'zoglin', 'zombified_piglin', 'zombie_pigman', 'shulker', 'phantom', 'guardian', 'elder_guardian',
   'warden', 'breeze', 'creaking', 'wither', 'ender_dragon'
 ])
+/** Mobs explicitly kept non-hostile so Navy never harms them (e.g. zombie villagers being cured by players). */
+const NON_HOSTILE_MOBS = new Set(['zombie_villager', 'zombie_villager_v2'])
 /** Hostile only once provoked: never picked by {@link nearestHostile} unless named */
 const NEUTRAL_MOBS = new Set(['enderman', 'zombified_piglin', 'zombie_pigman', 'piglin'])
 /** Mobs that fly (or float) out of melee reach: the bow is preferred when they are above the reach */
@@ -73,6 +75,7 @@ const ARMOR_SLOTS = { head: 5, torso: 6, legs: 7, feet: 8 }
 function isHostile (entity, { includeNeutral = false } = {}) {
   if (!entity || entity.type === 'player') return false
   const name = entity.name
+  if (NON_HOSTILE_MOBS.has(name)) return false
   if (!includeNeutral && NEUTRAL_MOBS.has(name)) return false
   return HOSTILE_MOBS.has(name) || entity.kind === 'Hostile mobs' || entity.type === 'hostile'
 }

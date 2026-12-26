@@ -353,12 +353,14 @@ async function walkToPosition (agent, position, { range = 2, goal = 'near', time
     }
 
     const walkMovesLong = createWalkMovements(bot)
+    let isSurfaceWalk = true
+    try { isSurfaceWalk = survive.underOpenSky(bot) } catch {}
     const r = await navigate.goto(bot, navigate.goalFor({ position, range, goal }, bot), {
       signal,
       movements: walkMovesLong,
       timeout: timeLeft(),
       attempts: 2,
-      legs: true,
+      legs: isSurfaceWalk,
       escape: false,
       ...(useWaypoints ? { onLeg: recordCorridorCrumb } : {})
     })
@@ -971,7 +973,11 @@ async function surfaceIfNeededFor (agent, targetPos, signal) {
   const myY = bot.entity.position.y
   const hasTargetY = Number.isFinite(targetPos.y)
   const distXZ = Math.hypot((targetPos.x ?? 0) - bot.entity.position.x, (targetPos.z ?? 0) - bot.entity.position.z)
-  if (hasTargetY && targetPos.y < 40 && myY < 40 && targetPos.y - myY <= 24 && distXZ <= 128) return
+  if (hasTargetY && targetPos.y < 40 && myY < 40 && distXZ <= 160) {
+    // Both bot and destination are underground (e.g. Y=-39 -> Y=16): never dig a vertical shaft to open sky
+    // through an overhead surface protected zone; let waypoint routing or direct climb handle it.
+    return
+  }
   if (hasTargetY && targetPos.y < myY - 6 && distXZ <= 96) return
   const mem = agent?._memory || null
   if (mem && typeof mem.findWaypointPath === 'function') {

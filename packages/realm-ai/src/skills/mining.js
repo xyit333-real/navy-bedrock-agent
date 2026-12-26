@@ -12,7 +12,7 @@ const craftMod = require('@bedboo/agent/src/skills/craft')
 const { setPreserveOrePickaxe } = require('@bedboo/agent/src/skill')
 const { sleep, clampInt, findPlayer, CONTAINER_BLOCKS, MINED_VALUABLE_ITEMS, MINED_STONE_ITEMS, createWalkMovements, pickFillerItem, findPlacementRef } = require('./common')
 const { containerAction, canFitItem, computeTransferDelta, buildMiningKitPlan } = require('./containers')
-const { discoverStorageContainers, withContainer } = require('../storage')
+const { discoverStorageContainers, withContainer, recordOpenedChest } = require('../storage')
 const { walkToPosition, goToPlayer } = require('./navigation')
 const { maybeAutoPlaceTorch } = require('./lighting')
 
@@ -542,6 +542,7 @@ async function maintainStripMineKit (bot, { needRank = 1, preserveIronForOre = f
   const hasHighPick = (latest.diamond_pickaxe || 0) + (latest.netherite_pickaxe || 0) > 0
   const hasWorkhorseStone = (latest.stone_pickaxe || 0) + (latest.copper_pickaxe || 0) > 0
   const stoneMat = (latest.cobblestone || 0) + (latest.cobbled_deepslate || 0) + (latest.blackstone || 0)
+  const copperMat = latest.copper_ingot || 0
 
   if (curRank < needRank && needRank >= 4 && (latest.diamond || 0) >= 3) {
     if ((await ensureSticks(2)) && (await ensureTableAvailable())) {
@@ -551,8 +552,14 @@ async function maintainStripMineKit (bot, { needRank = 1, preserveIronForOre = f
     if ((await ensureSticks(2)) && (await ensureTableAvailable())) {
       await craftMod.craftItem(bot, 'iron_pickaxe', 1, { signal }).catch(() => {})
     }
-  } else if ((curRank === 0 || (preserveIronForOre && !hasHighPick && (latest.iron_pickaxe || 0) === 1 && !hasWorkhorseStone)) && stoneMat >= 3) {
-    if ((await ensureSticks(2)) && (await ensureTableAvailable())) {
+  }
+  const latestAfterOrePick = inventory.counts(bot)
+  const hasWorkhorseNow = (latestAfterOrePick.stone_pickaxe || 0) + (latestAfterOrePick.copper_pickaxe || 0) > 0
+  const needWorkhorse = bestPickaxeTierRank(bot) === 0 || (preserveIronForOre && !hasHighPick && (latestAfterOrePick.iron_pickaxe || 0) >= 1 && !hasWorkhorseNow)
+  if (needWorkhorse) {
+    if (copperMat >= 3 && (await ensureSticks(2)) && (await ensureTableAvailable())) {
+      await craftMod.craftItem(bot, 'copper_pickaxe', 1, { signal }).catch(() => {})
+    } else if (stoneMat >= 3 && (await ensureSticks(2)) && (await ensureTableAvailable())) {
       await craftMod.craftItem(bot, 'stone_pickaxe', 1, { signal }).catch(() => {})
     }
   }
@@ -578,7 +585,7 @@ function findBlockingProtectedZone (agent, pos) {
 /**
  * Simple straight-line 1x2 strip-mining skill at the optimal Bedrock Y-level for any ore.
  */
-async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, direction = 'forward', targetY, mineEntrance = null, supplyChest = null, depositThreshold = 16, depositStone = true, restockFromSupply = true, mineAllOres, onStep = null, say = null, signal } = {}) {
+async function stripMine (agent, { ore = 'any', count = 16, maxLength, direction = 'forward', targetY, mineEntrance = null, supplyChest = null, depositThreshold = 16, depositStone = true, restockFromSupply = true, mineAllOres, onStep = null, say = null, signal } = {}) {
   const bot = agent.bot
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
 
@@ -595,14 +602,15 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
   const effectiveMineAll = mineAllOres ?? (spec.key === 'any')
   const needRank = PICKAXE_TIER_RANK[spec.minPickTier] || 1
   const want = clampInt(count, 1, 256, 16)
-  const limit = clampInt(maxLength, 4, 128, 48)
+  const defaultLen = (spec.key === 'diamond' || spec.key === 'ancient_debris') ? 96 : 48
+  const limit = clampInt(maxLength, 4, 160, defaultLen)
   const validSupplyChest = (
     supplyChest &&
     Number.isFinite(supplyChest.x) &&
     Number.isFinite(supplyChest.z) &&
     (supplyChest.dimension || 'overworld') === curDim
   ) ? supplyChest : null
-  const preserveIronForOre = !validSupplyChest && (needRank >= 3 || effectiveMineAll)
+  const preserveIronForOre = needRank >= 3 || effectiveMineAll
 
   const snapshotValuables = () => {
     const out = {}
@@ -922,6 +930,16 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
       }
     } catch {} finally {
       if (win) {
+        if (agent?._memory && typeof recordOpenedChest === 'function') {
+          try {
+            const curItems = win.containerItems?.() || []
+            const cap = Number.isFinite(win?.inventoryStart) ? win.inventoryStart : undefined
+            const free = Array.isArray(win?.slots) && Number.isFinite(cap)
+              ? win.slots.slice(0, cap).filter(s => !s).length
+              : undefined
+            recordOpenedChest(agent._memory, bot, primaryBlock, curItems, { capacity: cap, freeSlots: free })
+          } catch {}
+        }
         await Promise.resolve(win.close?.()).catch(() => {})
         await sleep(80, signal)
       }
@@ -1392,6 +1410,8 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
     let turns = 0
     let consecutiveStepFails = 0
     let stoppedReason = 'completed'
+    let lastMineCrumbPos = null
+    let lastMineCrumbId = null
     const deadline = Date.now() + 240000
 
     const mineAdjacentVein = async (centerFeet) => {
@@ -1667,6 +1687,28 @@ async function stripMine (agent, { ore = 'any', count = 16, maxLength = 48, dire
         markVisitedBranch(nextFeet)
         if (!bot.entity.isInWater) {
           lastSafeTunnelPos = bot.entity.position.floored()
+        }
+        // Record connected underground tunnel breadcrumbs every ~18 blocks so return-to-chest & staircase walks always have a live path
+        const wpMem = agent?._memory
+        if (wpMem && typeof wpMem.recordWaypoint === 'function') {
+          const curP = bot.entity.position
+          if (!lastMineCrumbPos) {
+            const nearExisting = wpMem.getWaypoints?.(curDim)?.nodes?.find(n =>
+              Math.hypot(n.x - curP.x, n.y - curP.y, n.z - curP.z) <= 16
+            )
+            lastMineCrumbPos = curP.clone()
+            lastMineCrumbId = nearExisting?.id || wpMem.recordWaypoint({
+              x: curP.x, y: curP.y, z: curP.z, dimension: curDim, kind: 'crumb', saveNow: false
+            })?.id || null
+          } else if (Math.hypot(curP.x - lastMineCrumbPos.x, curP.z - lastMineCrumbPos.z) >= 18 || Math.abs(curP.y - lastMineCrumbPos.y) >= 8) {
+            const wp = wpMem.recordWaypoint({
+              x: curP.x, y: curP.y, z: curP.z, dimension: curDim, kind: 'crumb', connectFromId: lastMineCrumbId
+            })
+            if (wp) {
+              lastMineCrumbPos = curP.clone()
+              lastMineCrumbId = wp.id
+            }
+          }
         }
       } else if (agent.safety?.busy || agent.safety?.recentlyIntervened?.(2500)) {
         if (agent.safety?.busy) await agent.safety.idle(signal).catch(() => {})
@@ -2157,6 +2199,8 @@ async function digQuarry (agent, {
     return true
   }
 
+  setPreserveOrePickaxe(bot, true)
+  try {
   for (let yPos = currentY; yPos >= targetY; yPos--) {
     if (signal?.aborted) { stoppedReason = 'aborted'; break }
     if (Date.now() >= deadline) { stoppedReason = 'timeout'; break }
@@ -2290,6 +2334,9 @@ async function digQuarry (agent, {
     if (yPos > targetY && stair && !signal?.aborted && dug < blockBudget) {
       await moveNearQuarryCell(new Vec3(stair.x, yPos, stair.z), 2.5).catch(() => {})
     }
+  }
+  } finally {
+    setPreserveOrePickaxe(bot, false)
   }
 
   let completed = resumeY < targetY

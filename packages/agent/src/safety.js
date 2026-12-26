@@ -38,7 +38,7 @@ const DEFLECTABLE = new Set(['fireball', 'large_fireball'])
 const GIVEN_UP_MS = 3 * 60 * 1000
 const fullCube = (b) => b.shapes?.length === 1 && b.shapes[0].join(',') === '0,0,0,1,1,1'
 /** melee mobs that follow the bot at its own speed: no use running from them */
-const CHASERS = new Set(['zombie', 'husk', 'drowned', 'zombie_villager', 'zombie_villager_v2', 'spider', 'cave_spider', 'zombified_piglin', 'zombie_pigman', 'piglin', 'piglin_brute', 'hoglin', 'zoglin', 'vindicator', 'enderman', 'silverfish', 'endermite', 'slime', 'magma_cube'])
+const CHASERS = new Set(['zombie', 'husk', 'drowned', 'spider', 'cave_spider', 'zombified_piglin', 'zombie_pigman', 'piglin', 'piglin_brute', 'hoglin', 'zoglin', 'vindicator', 'enderman', 'silverfish', 'endermite', 'slime', 'magma_cube'])
 
 class Safety extends EventEmitter {
   /**
