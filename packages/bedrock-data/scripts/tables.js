@@ -148,8 +148,10 @@ const ENTITIES_MANUAL = {
   cushion: { displayName: 'Cushion', type: 'other', category: 'Immobile' },
   sulfur_cube: { displayName: 'Sulfur Cube', type: 'hostile', category: 'Hostile mobs' },
   elder_guardian_ghost: { displayName: 'Elder Guardian Ghost', type: 'other', category: 'UNKNOWN' },
-  // 1.26.60: the thrown ice ball (the experimental frostbite's ranged attack; a projectile like snowball)
-  ice_ball: { displayName: 'Ice Ball', type: 'projectile', category: 'Projectiles' }
+  // 1.26.60: the thrown ice ball (the frostbite's ranged attack; a projectile like snowball)
+  ice_ball: { displayName: 'Ice Ball', type: 'projectile', category: 'Projectiles' },
+  // 1.26.70: Deep Freeze hostile ranged mob
+  frostbite: { displayName: 'Frostbite', type: 'hostile', category: 'Hostile mobs' }
 }
 
 /**
@@ -221,6 +223,11 @@ const VERSION_TABLES = {
   '1.26.45': {
     BIOME_IDS_ADDED: without(BIOME_IDS_ADDED, 'dappled_forest'),
     BIOMES_ADDED: without(BIOMES_ADDED, 'dappled_forest')
+  },
+  // BDS 1.26.70 (Deep Freeze): adds ice_caves (196) after dappled_forest (195)
+  '1.26.70': {
+    BIOME_IDS_ADDED: { ...BIOME_IDS_ADDED, ice_caves: 196 },
+    BIOMES_ADDED: { ...BIOMES_ADDED, ice_caves: { displayName: 'Ice Caves', category: 'underground' } }
   }
 }
 

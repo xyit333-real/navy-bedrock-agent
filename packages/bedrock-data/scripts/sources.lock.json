@@ -58,5 +58,20 @@
     "cloudburst/stripped_biome_definitions.json": "743f56178045cd79744a77494006c76fce8819ed15b8c366efe285e2fdbef7da",
     "gophertunnel/level_sound_event.go": "6358c2f103b9d2e8f20b944678b4ddc01e4cc975c3e6615cd54498e556e54b1a",
     "pmmp/biome_id_map.json": "4f27df3f1e58476fc65e337f7cf3e275f65a98b6c40ea46c31b24016b85e0052"
+  },
+  "1.26.70": {
+    "pr1335/blocks.json": "74b4da398ae8877b6bda628eaf848386e0ccdcf18c8a4cc3cc28774218cb648e",
+    "pr1335/blockStates.json": "0f37d23bcc768ee2fb7ec31876e2b8a095f737318b70fe73be2dc44e67b76fa5",
+    "pr1335/blockCollisionShapes.json": "e7571d5fbb323c087fa74fb22f181df9a45aad4e754d2f51d9d94b58d0ed4367",
+    "pr1335/items.json": "a9648505bb44f0236d8f986293d5e2948d50c5fa07aaf41f89e2e0be3077e413",
+    "pr1335/materials.json": "cb9a1998ce1b8b67bd722b69c63b30550656ff73a3c602ed936f7492a2fc93f5",
+    "cloudburst/blocks.json": "5a01dda09216f11e84b6ea5596153f3477bf728bed456ea5e655a25fbe9683d4",
+    "cloudburst/runtime_item_states.json": "09816c509563585c7cea9eb1ab5eaac5f346477ff00181646ecd95735499cb7c",
+    "cloudburst/item_components.nbt": "4b9697225e1522a5220c08f0b3aeec2f03db6ac9240b5597347f6341bfd5a312",
+    "cloudburst/entity_identifiers.dat": "b5d3b4ac2ccbc44cfebde38cde57ad4ee268fd71bfbbff95fbf1a59695737666",
+    "cloudburst/creative_items.json": "950839e3898eff7c8037d3e9a0da0bcc7995a96242660bc537f8a9cc735dc7c5",
+    "cloudburst/stripped_biome_definitions.json": "c4d1e02979731b130909458ff14e5138fac2248605ca07d726610a8fd3eddf6d",
+    "gophertunnel/level_sound_event.go": "0416f8972a17293458f5ad943db747d3c8c024e91edcc23a4bdc4c38eb770888",
+    "pmmp/biome_id_map.json": "4f27df3f1e58476fc65e337f7cf3e275f65a98b6c40ea46c31b24016b85e0052"
   }
 }

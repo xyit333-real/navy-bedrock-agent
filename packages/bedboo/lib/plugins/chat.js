@@ -198,6 +198,24 @@ function inject (bot, options) {
     if (parsed.position === 'game_info') bot.emit('actionBar', parsed.message, null)
   })
 
+  // Bedrock 1.26.70+ signed chat packet (packet_chat)
+  bot._client.on('chat', (packet) => {
+    const signed = packet?.signed_chat
+    if (!signed) return
+    const username = String(signed.author_name || '').trim()
+    const body = String(signed.redacted_text || signed.scan_text || '')
+    if (!body) return
+    let parsed
+    try {
+      parsed = text.parseText({ type: 'chat', source_name: username, message: body, needs_translation: false })
+    } catch (err) {
+      bot.emit('error', err)
+      return
+    }
+    if (parsed.source) sources.set(parsed.message, parsed.source)
+    emitMessage(parsed.message, parsed.position, senderUuid(parsed.username))
+  })
+
   // `/title <player> actionbar …` / `/titleraw … actionbar …`
   bot._client.on('set_title', (packet) => {
     if (packet.type !== 'action_bar_message' && packet.type !== 'action_bar_message_json') return

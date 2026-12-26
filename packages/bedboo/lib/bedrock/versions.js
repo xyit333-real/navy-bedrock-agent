@@ -17,7 +17,8 @@ const FAMILIES = Object.freeze([
   { version: '1.26.40', protocol: 2168, bds: ['1.26.42.1', '1.26.43.1', '1.26.44.3'] },
   { version: '1.26.45', protocol: 2169, bds: ['1.26.45.1'] },
   { version: '1.26.51', protocol: 2193, bds: ['1.26.50.5', '1.26.51.1', '1.26.52.3'] },
-  { version: '1.26.60', protocol: 2225, bds: ['1.26.60.6', '1.26.61.1', '1.26.62.1', '1.26.63.1'] }
+  { version: '1.26.60', protocol: 2225, bds: ['1.26.60.6', '1.26.61.1', '1.26.62.1', '1.26.63.1'] },
+  { version: '1.26.70', protocol: 2259, bds: ['1.26.70.2'] }
 ].map(f => Object.freeze({ ...f, bds: Object.freeze([...f.bds]) })))
 
 const byFamily = new Map(FAMILIES.map(f => [f.version, f]))

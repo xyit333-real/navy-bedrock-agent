@@ -3,8 +3,8 @@ packages:
 
 # one (patched) copy of each, shared by mineflayer, bedrock-protocol and the ecosystem plugins
 overrides:
-  bedrock-protocol: 3.61.0
-  minecraft-data: 3.119.0
+  bedrock-protocol: 3.62.0
+  minecraft-data: 3.120.0
   mineflayer: 4.39.0
   prismarine-block: 1.23.0
   prismarine-chat: 1.13.0
@@ -40,7 +40,7 @@ allowBuilds:
   raknet-native: false
 
 patchedDependencies:
-  bedrock-protocol@3.61.0: patches/bedrock-protocol@3.61.0.patch
+  bedrock-protocol@3.62.0: patches/bedrock-protocol@3.62.0.patch
   mineflayer-armor-manager@2.0.1: patches/mineflayer-armor-manager@2.0.1.patch
   mineflayer-auto-eat@5.0.3: patches/mineflayer-auto-eat@5.0.3.patch
   mineflayer-collectblock@1.6.0: patches/mineflayer-collectblock@1.6.0.patch

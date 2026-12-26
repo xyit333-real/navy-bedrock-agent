@@ -103,7 +103,7 @@ function loadConfig (env = process.env) {
     host,
     port,
     username: String(env.BOT_USERNAME || 'BedbooAI').trim(),
-    version: String(env.BEDROCK_VERSION || '1.26.60').trim(),
+    version: String(env.BEDROCK_VERSION || '1.26.70').trim(),
     profilesFolder: path.resolve(__dirname, '..', env.PROFILES_FOLDER || '.auth-cache'),
     realmId,
     realmInvite: env.REALM_INVITE ? String(env.REALM_INVITE).trim() : undefined,
