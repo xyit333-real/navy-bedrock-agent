@@ -388,11 +388,11 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'work_order',
-    description: 'Start, check, or cancel a persistent multi-trip resource quota (or continuous mining) with supply-chest restock, ore/gem deposits, and stone saving.',
+    description: 'Start, resume, check, or cancel a persistent multi-trip resource quota (or continuous mining) with supply-chest restock, ore/gem deposits, and stone saving.',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', description: '"start", "status", or "cancel"' },
+        action: { type: 'string', description: '"start", "resume", "status", or "cancel"' },
         item: { type: 'string', description: 'Resource/ore for start ("any" for all ores/gems, iron, diamond, coal, copper, gold, redstone, lapis, log)' },
         targetCount: { type: 'integer', description: 'Total quota (default 64, 128 for any, or 512 for continuous "until stopped")' },
         targetY: { type: 'integer', description: 'Optional Y-level override for strip mining (e.g. 16 or -59)' },
@@ -432,7 +432,7 @@ const TOOL_DEFINITIONS = [
       type: 'object',
       properties: {
         item: { type: 'string', description: 'Item or block ID (e.g. granite, log, oak_planks, torch — use "log" for generic logs/wood unless a species is specified)' },
-        count: { type: 'integer', description: 'Total item count (e.g. 256 for 4 stacks)' },
+        count: { type: 'integer', description: 'Total item count (e.g. 256 for 4 stacks, or -1 for all carried/available)' },
         stacks: { type: 'number', description: 'Optional stack count (e.g. 4 for 4 stacks = 256 for normal items)' },
         targetType: { type: 'string', description: '"chest", "player", or "landmark"' },
         toPlayer: { type: 'string', description: 'Target or requesting player gamertag' },

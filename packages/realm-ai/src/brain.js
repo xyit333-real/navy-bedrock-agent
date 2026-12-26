@@ -1062,7 +1062,7 @@ class RealmBrain {
         systemPrompt: COMMAND_SYSTEM_PROMPT,
         messages: [{
           role: 'user',
-          content: `Player "${username}" asked a read-only question (do NOT cancel current task; reply concisely in chat): ${command}\n\nWorld state:\n${JSON.stringify(state)}`
+          content: `Player "${username}" asked a read-only question (do NOT cancel current task; reply honestly and concisely in chat based on recent chat and world state): ${command}\n\nRecent chat:\n${this.chatHistory.slice(-8).join('\n')}\n\nWorld state:\n${JSON.stringify(state)}`
         }],
         tools: sayOnlyTools
       })
@@ -1904,7 +1904,7 @@ class RealmBrain {
           })
           return
         }
-        if (!isDeliveryOrder && freeNow <= 3 && order.depositChest) {
+        if (!isDeliveryOrder && order.mode !== 'strip_mine' && freeNow <= 3 && order.depositChest) {
           hadIdleWork = true
           await this.withSuppressedToolBreak(async () => {
             const dep = await containerAction(this.agent, {
@@ -1956,12 +1956,12 @@ class RealmBrain {
             }).catch(() => null)
             res = await stripMine(this.agent, {
               ore: order.ore,
-              count: Math.min(order.item === 'any' ? 32 : 16, remaining),
-              maxLength: 40,
+              count: Math.min(order.item === 'any' ? 48 : 32, remaining),
+              maxLength: order.ore === 'diamond' || order.ore === 'ancient_debris' ? 96 : 80,
               targetY: order.targetY ?? undefined,
               mineEntrance: this.soak ? null : this.memory?.getMineEntrance?.(),
               supplyChest,
-              depositThreshold: order.depositThreshold ?? 16,
+              depositThreshold: order.depositThreshold ?? (order.ore === 'diamond' || order.ore === 'ancient_debris' ? 16 : 32),
               depositStone: this.memory?.getRules?.()?.depositStone !== false,
               say: (msg) => this.saySafe(msg),
               signal
@@ -2102,7 +2102,10 @@ class RealmBrain {
         } else {
           const escortTarget = this.findEscortTarget()
           if (escortTarget) {
-            if (survivalOpts.autoSleep && !survivalOpts.skipSleep && isNight(bot)) {
+            const tod = (bot.time?.timeOfDay ?? 0) % 24000
+            const trueSleepableNight = (tod >= 13200 && tod <= 23400) || Boolean(bot.isRaining && tod >= 12541)
+            const quietSinceCmd = Date.now() - (this._lastCommandAt || 0) >= 30000
+            if (survivalOpts.autoSleep && !survivalOpts.skipSleep && trueSleepableNight && quietSinceCmd) {
               if (hasCarriedBed(bot) || restSkill.bedNear(bot, 32)) {
                 chosen = { name: 'sleep_or_shelter', args: { shelter: false } }
               } else {
@@ -2142,7 +2145,7 @@ class RealmBrain {
         if (step.name === 'get_food') this._foodCooldownUntil = Date.now() + 180000
         if (step.name === 'mine_blocks') this._mineCooldownUntil = Date.now() + 180000
         if (step.name === 'smelt_item') this._smeltCooldownUntil = Date.now() + 180000
-        if (step.name === 'sleep_or_shelter' || step.name === 'craft_opportunistic_bed') this._sleepCooldownUntil = Date.now() + 90000
+        if (step.name === 'sleep_or_shelter' || step.name === 'craft_opportunistic_bed') this._sleepCooldownUntil = Date.now() + 180000
         if (step.name === 'gather_blocks' && step.args?.item === 'log') this._woodCooldownUntil = Date.now() + 180000
         if (step.name === 'obtain_item') this._obtainCooldownUntil = Date.now() + 120000
       }

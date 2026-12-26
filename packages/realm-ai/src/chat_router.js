@@ -72,7 +72,7 @@ function checkSocialAck (commandText, { username = 'player' } = {}) {
   return { reply: `Acknowledged, ${username}. Continuing current operations.` }
 }
 
-const STATUS_COORD_RE = /\b(?:what(?:'s| is| are)?\s+(?:your\s+)?(?:current\s+)?(?:coords?|coordinates?|position|location)|where\s+are\s+you)\b/i
+const STATUS_COORD_RE = /\b(?:what(?:'s| is| are)?\s+(?:your\s+)?(?:current\s+)?(?:coords?|coordinates?|position|location)|where\s+are\s+you(?!\s+(?:going|heading|walking|running|off\s+to)))\b/i
 const STATUS_PROGRESS_RE = /\b(?:making\s+progress|are\s+you\s+(?:on\s+your\s+way|heading|coming|close|nearly\s+here)|what\s+are\s+you\s+doing|how\s+far\s+(?:away\s+)?are\s+you)\b/i
 const STATUS_ACTION_RE = /\b(?:come|head|go|follow|mine|dig|quarry|gather|chop|farm|plant|harvest|drop|give|toss|bring|fetch|sort|organize|tidy|dump|empty|clear|flatten|tunnel|breed|feed|shear|milk|torch|light|place|put|stay|stop|halt|wait|pause|resume|build|sleep|craft|smelt|fish|hunt|explore|guard|protect|boat|board|dismount|remember)\b/i
 const SITREP_RE = /\b(?:how(?:'s|\s+is|\s+are)\s+(?:it\s+going|things|you(?:\s+doing)?)|how\s+you\s+doing|what(?:'s|\s+is)\s+the\s+sitrep|\bsitrep\b|status\s+report|situation\s+report|report\s+in|what(?:'s|\s+is)\s+around\s+you|what\s+biome(?:\s+(?:are\s+(?:we|you)|is\s+this))?|any\s+(?:creatures?|animals?|mobs?|hostiles?)\s+(?:around|nearby))\b/i
@@ -446,6 +446,22 @@ function parseFallbackCommand (text, sender, bot) {
             ...(landmark ? { landmark } : {})
           }
         }
+      }
+    }
+  }
+
+  const usePickMatch = lower.match(/\b(?:min(?:e|ing)\s+with|use|switch\s+to)\s+(?:your\s+)?(copper|iron|diamond|stone)(?:\s+pickaxes?)?\b/)
+  if (usePickMatch && /\b(?:pickaxe|mining|mine|faster)\b/.test(lower) && !/\?\s*$/.test(lower)) {
+    return { name: 'obtain_item', args: { item: `${usePickMatch[1]}_pickaxe`, count: 2 } }
+  }
+  const giveAllMatch = lower.match(/\b(?:give|hand|drop|pass)\s+(?:me\s+)?all\s+(?:of\s+)?(?:your\s+)?([a-z0-9_ ]+?)(?:\s+please|\s+now)?$/)
+  if (giveAllMatch) {
+    const rawGive = giveAllMatch[1].trim()
+    const normGive = normalizeDeliveryItemName(bot, rawGive)
+    if (normGive) {
+      return {
+        name: 'deliver_item',
+        args: { item: normGive, count: -1, targetType: 'player', toPlayer: sender }
       }
     }
   }

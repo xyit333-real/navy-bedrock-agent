@@ -315,6 +315,15 @@ async function depositItemToChest (agent, chestPos, item, count = 64, { signal }
   return { ok: moved > 0, moved, chestFull, at: { x: dest.x, y: dest.y, z: dest.z } }
 }
 
+const ORE_PAIRED_ITEMS = {
+  iron_ingot: 'raw_iron',
+  raw_iron: 'iron_ingot',
+  copper_ingot: 'raw_copper',
+  raw_copper: 'copper_ingot',
+  gold_ingot: 'raw_gold',
+  raw_gold: 'gold_ingot'
+}
+
 /**
  * Atomic storage-backed item delivery (`deliver_item`):
  * anchors destination, checks carried + base storage (excluding target chest), delivers available stock immediately,
@@ -340,10 +349,44 @@ async function deliverItem (agent, {
   if (!bot?.entity) return { ok: false, error: 'Bot is not spawned.' }
   const mem = memory || agent?._memory || null
   const dim = bot.game?.dimension || 'overworld'
-  const normItem = normalizeDeliveryItemName(bot, item)
+  let normItem = normalizeDeliveryItemName(bot, item)
   if (!normItem) return { ok: false, error: 'Specify an item to deliver.' }
 
-  const wantCount = Math.max(1, Math.min(1728, Math.round(Number(count) || 1)))
+  const rawCountStr = String(count ?? '').trim().toLowerCase()
+  const rawCountNum = Number(count)
+  const deliverAll = rawCountStr === 'all' || (Number.isFinite(rawCountNum) && rawCountNum <= 0)
+
+  // When asked for "all" of an ore/ingot (e.g. "give me all your iron"), automatically resolve to raw_<ore> if carrying/storing raw ore instead of smelted ingots
+  if (deliverAll && ORE_PAIRED_ITEMS[normItem]) {
+    const primaryCarried = countCarriedMatching(bot, normItem).total
+    const altName = ORE_PAIRED_ITEMS[normItem]
+    const altCarried = countCarriedMatching(bot, altName).total
+    if (primaryCarried === 0 && altCarried > 0) {
+      normItem = altName
+    } else if (primaryCarried === 0 && altCarried === 0 && mem) {
+      const primaryStored = findInStorage(mem, { item: normItem, dimension: dim, origin: bot.entity.position })?.totalCount || 0
+      const altStored = findInStorage(mem, { item: altName, dimension: dim, origin: bot.entity.position })?.totalCount || 0
+      if (primaryStored === 0 && altStored > 0) {
+        normItem = altName
+      }
+    }
+  }
+
+  let wantCount
+  if (deliverAll) {
+    const carriedNow = countCarriedMatching(bot, normItem).total
+    const storedNow = mem
+      ? (findInStorage(mem, { item: normItem === 'log' ? '_log' : normItem, dimension: dim, origin: bot.entity.position })?.totalCount || 0)
+      : 0
+    // If carrying items right next to the requesting player, hand over everything carried immediately unless carrying 0
+    const targetEnt = toPlayer ? findPlayer(bot, toPlayer)?.entity : null
+    const playerRightHere = Boolean(targetEnt?.position && targetEnt.position.distanceTo(bot.entity.position) <= 24)
+    wantCount = (carriedNow > 0 && playerRightHere)
+      ? Math.min(1728, carriedNow)
+      : Math.max(1, Math.min(1728, carriedNow + storedNow || 64))
+  } else {
+    wantCount = Math.max(1, Math.min(1728, Math.round(rawCountNum || 1)))
+  }
   const explicitDiamond = Boolean(allowDiamondGear || isProtectedCommunalGear(normItem) || normItem === 'diamond' || normItem === 'netherite_ingot')
   const hasExplicitCoords = Number.isFinite(Number(chestPos?.x ?? x)) && Number.isFinite(Number(chestPos?.z ?? z))
 
@@ -401,6 +444,7 @@ async function deliverItem (agent, {
   let storageExhausted = false
   let liveRoomScanned = false
   let craftAttempted = false
+  let announcedChestTrip = false
 
   for (let batch = 0; batch < 8 && totalDelivered < wantCount && !signal?.aborted; batch++) {
     const remaining = wantCount - totalDelivered
@@ -418,22 +462,40 @@ async function deliverItem (agent, {
           excludeChestIds,
           excludeNearPos
         })
-        if (roomCenter) {
-          const dRoom = Math.hypot(roomCenter.x - bot.entity.position.x, roomCenter.z - bot.entity.position.z)
-          const nearKnownSource = (lookup.locations || []).some(loc =>
-            loc?.at && Math.hypot(loc.at.x - bot.entity.position.x, loc.at.z - bot.entity.position.z) <= 18
-          )
-          if (dRoom > 18 && !nearKnownSource) {
-            const roomTimeout = Math.min(480000, Math.max(60000, Math.round(dRoom * 550)))
-            await walkToPosition(agent, roomCenter, { range: 3, goal: 'near', timeout: roomTimeout, signal })
-            lookup = findInStorage(mem, {
-              item: normItem === 'log' ? '_log' : normItem,
-              dimension: dim,
-              origin: bot.entity.position,
-              excludeChestIds,
-              excludeNearPos
-            })
+        const firstLoc = lookup.locations?.[0]?.at || null
+        const distToFirstLoc = firstLoc
+          ? Math.hypot(firstLoc.x - bot.entity.position.x, (firstLoc.y ?? bot.entity.position.y) - bot.entity.position.y, firstLoc.z - bot.entity.position.z)
+          : Infinity
+        const dRoom = roomCenter
+          ? Math.hypot(roomCenter.x - bot.entity.position.x, (roomCenter.y ?? bot.entity.position.y) - bot.entity.position.y, roomCenter.z - bot.entity.position.z)
+          : Infinity
+        // Only trek to roomCenter when NO indexed chest already holds the item (or when roomCenter is closer than the indexed source)
+        const shouldWalkToRoomFirst = Boolean(
+          roomCenter &&
+          dRoom > 18 &&
+          (!firstLoc || distToFirstLoc > dRoom + 12)
+        )
+        const fetchDest = firstLoc && !shouldWalkToRoomFirst ? firstLoc : (shouldWalkToRoomFirst ? roomCenter : null)
+        if (!announcedChestTrip && fetchDest && modeTarget === 'player' && typeof say === 'function') {
+          const fetchDist = Math.hypot(fetchDest.x - bot.entity.position.x, (fetchDest.y ?? bot.entity.position.y) - bot.entity.position.y, fetchDest.z - bot.entity.position.z)
+          if (fetchDist > 16) {
+            announcedChestTrip = true
+            const label = firstLoc && !shouldWalkToRoomFirst
+              ? `chest at (${Math.round(firstLoc.x)}, ${Math.round(firstLoc.y ?? bot.entity.position.y)}, ${Math.round(firstLoc.z)})`
+              : 'storage room'
+            say(`Heading to the ${label} to grab ${normItem.replace(/_/g, ' ')} for you.`)
           }
+        }
+        if (shouldWalkToRoomFirst) {
+          const roomTimeout = Math.min(480000, Math.max(60000, Math.round(dRoom * 550)))
+          await walkToPosition(agent, roomCenter, { range: 3, goal: 'near', timeout: roomTimeout, signal })
+          lookup = findInStorage(mem, {
+            item: normItem === 'log' ? '_log' : normItem,
+            dimension: dim,
+            origin: bot.entity.position,
+            excludeChestIds,
+            excludeNearPos
+          })
         }
 
         if (lookup.ok && lookup.locations.length) {

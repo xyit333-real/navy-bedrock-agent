@@ -4,8 +4,8 @@ const dig = require('@bedboo/agent/src/dig')
 const restSkill = require('@bedboo/agent/src/skills/rest')
 const { isNight } = restSkill
 const { extractCoordsFromText } = require('./locator')
-const { hasCarriedBed, countSupplyItems, isLogItemName, carriedEdibleFoodPoints } = require('./skills/common')
-const { countOrderItem, resolveBedCraftItem } = require('./survival_planner')
+const { hasCarriedBed, countSupplyItems, isLogItemName, carriedEdibleFoodPoints, MINED_VALUABLE_ITEMS } = require('./skills/common')
+const { countOrderItem, sumOrderDeposited, resolveBedCraftItem } = require('./survival_planner')
 const {
   claimNearbyBed,
   runAgentSkill,
@@ -222,6 +222,16 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         signal
       })
     }
+    case 'resume_autonomous': {
+      brain._holdPosition = false
+      brain._idlePausedUntil = 0
+      brain._lastCommandAt = 0
+      if (brain.activeOrder) {
+        const carried = countOrderItem(bot, brain.activeOrder.item)
+        return { ok: true, status: 'resumed_order', order: brain.activeOrder, progress: (brain.activeOrder.totalDeposited || 0) + carried }
+      }
+      return { ok: true, status: 'resumed' }
+    }
     case 'work_order': {
       const act = String(args.action || 'status').trim().toLowerCase()
       if (act === 'cancel' || act === 'stop') {
@@ -231,13 +241,34 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       if (act === 'status') {
         if (!brain.activeOrder) return { ok: true, activeOrder: null }
         const carried = countOrderItem(bot, brain.activeOrder.item)
-        const progress = brain.activeOrder.totalDeposited + carried
+        let storedInDepositChest = null
+        if (brain.activeOrder.depositChest && brain.memory?.getStorage) {
+          const chests = Object.values(brain.memory.getStorage()?.chests || {})
+          const dc = brain.activeOrder.depositChest
+          const matchChest = chests.find(c => c?.at && Math.hypot(c.at.x - dc.x, c.at.z - dc.z) <= 2 && Math.abs((c.at.y ?? dc.y) - dc.y) <= 2)
+          if (matchChest?.items) {
+            storedInDepositChest = matchChest.items[brain.activeOrder.item] || 0
+          }
+        }
+        const progress = Math.max(brain.activeOrder.totalDeposited + carried, (storedInDepositChest || 0) + carried)
         return {
           ok: true,
           activeOrder: brain.activeOrder,
+          carried,
+          storedInDepositChest,
+          depositChest: brain.activeOrder.depositChest || null,
           progress,
           remaining: Math.max(0, brain.activeOrder.targetCount - progress)
         }
+      }
+      if (act === 'resume') {
+        if (!brain.activeOrder) return { ok: false, error: 'No active work order to resume.' }
+        brain._holdPosition = false
+        brain._idlePausedUntil = 0
+        brain._lastCommandAt = 0
+        const carried = countOrderItem(bot, brain.activeOrder.item)
+        const progress = brain.activeOrder.totalDeposited + carried
+        return { ok: true, status: 'resumed', order: brain.activeOrder, progress }
       }
       if (act === 'start') {
         const rawItem = String(args.item || 'any').trim().toLowerCase().replace(/\s+/g, '_')
@@ -249,9 +280,10 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         const parsedTargetY = (args.targetY !== undefined && args.targetY !== null && args.targetY !== '' && Number.isFinite(Number(args.targetY)))
           ? Math.round(Number(args.targetY))
           : null
+        const defaultThreshold = (spec && (spec.key === 'diamond' || spec.key === 'ancient_debris')) ? 16 : 32
         const depositThreshold = (args.depositThreshold !== undefined && args.depositThreshold !== null && Number.isFinite(Number(args.depositThreshold)))
           ? Math.max(1, Math.min(64, Math.round(Number(args.depositThreshold))))
-          : 16
+          : defaultThreshold
         const nearPosForSupply = (parsedTargetY !== null && bot?.entity?.position)
           ? { x: bot.entity.position.x, y: parsedTargetY, z: bot.entity.position.z }
           : null
@@ -272,26 +304,34 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
             depositChest = { x: Math.round(rc.x), y: Math.round(rc.y), z: Math.round(rc.z) }
           }
         }
+        // Preserve progress when re-starting / resuming the exact same active work order (e.g. after "carry on")
+        const prev = brain.activeOrder
+        const sameOrder = Boolean(
+          prev &&
+          !args.reset &&
+          (prev.item === item || (spec && prev.ore === spec.key)) &&
+          prev.mode === (spec ? 'strip_mine' : 'gather_blocks')
+        )
         const nextOrder = {
           item,
           ore: spec ? spec.key : null,
           mode: spec ? 'strip_mine' : 'gather_blocks',
           targetCount,
-          targetY: parsedTargetY,
+          targetY: parsedTargetY ?? (sameOrder ? prev.targetY : null),
           depositThreshold,
           depositSurplus,
-          depositChest,
-          owner: sender || null,
-          totalDeposited: 0,
-          startedAt: Date.now()
+          depositChest: depositChest || (sameOrder ? prev.depositChest : null),
+          owner: sender || (sameOrder ? prev.owner : null),
+          totalDeposited: sameOrder ? (prev.totalDeposited || 0) : 0,
+          startedAt: sameOrder ? (prev.startedAt || Date.now()) : Date.now()
         }
         if (typeof brain.setActiveOrder === 'function') brain.setActiveOrder(nextOrder)
         else brain.activeOrder = nextOrder
         brain._idlePausedUntil = 0
         brain._lastCommandAt = 0
-        return { ok: true, status: 'started', order: brain.activeOrder }
+        return { ok: true, status: sameOrder ? 'resumed' : 'started', order: brain.activeOrder }
       }
-      return { ok: false, error: `Unknown work_order action "${args.action}". Use start, status, or cancel.` }
+      return { ok: false, error: `Unknown work_order action "${args.action}". Use start, resume, status, or cancel.` }
     }
     case 'obtain_item': {
       const req = normalizeItemAlias(args.item, 'obtain_item')
@@ -678,13 +718,20 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
           const nearbySupply = nearby.find(c => /navy\s*supply/i.test(c.sign?.rawText || ''))
           const curY = bot.entity.position.y
           const supplyNear = supplyChest && Math.hypot(supplyChest.x - bot.entity.position.x, supplyChest.z - bot.entity.position.z) <= 24 && Math.abs((supplyChest.y ?? curY) - curY) <= 12
-          const wantsKit = ['essentials', 'mining_kit', 'food', 'surplus', 'mined_valuables', 'mined_ores', 'ores_and_gems'].includes(String(effectiveItem).toLowerCase())
+          const effLow = String(effectiveItem).toLowerCase().trim()
+          const isMinedOreDeposit = String(args.action ?? '').toLowerCase() === 'deposit' && (
+            MINED_VALUABLE_ITEMS.has(effLow) ||
+            /^raw_/.test(effLow) ||
+            ['iron', 'copper', 'gold', 'coal', 'diamond', 'redstone', 'lapis', 'emerald', 'mined_valuables', 'mined_ores', 'ores_and_gems', 'surplus', 'all'].includes(effLow)
+          )
+          const supplySameLevel = supplyChest && Math.abs((supplyChest.y ?? curY) - curY) <= 16
+          const wantsKit = ['essentials', 'mining_kit', 'food', 'surplus', 'mined_valuables', 'mined_ores', 'ores_and_gems'].includes(effLow)
           if (nearbySupply) {
             const sp = nearbySupply.primaryPos || nearbySupply.pos
             tx = sp.x
             ty = sp.y
             tz = sp.z
-          } else if (supplyChest && (supplyNear || (curY <= 32 && ['essentials', 'mining_kit', 'food', 'mined_valuables', 'mined_ores', 'ores_and_gems'].includes(String(effectiveItem).toLowerCase())))) {
+          } else if (supplyChest && (supplyNear || (curY <= 32 && supplySameLevel && (isMinedOreDeposit || ['essentials', 'mining_kit', 'food', 'mined_valuables', 'mined_ores', 'ores_and_gems'].includes(effLow))))) {
             tx = supplyChest.x
             ty = supplyChest.y
             tz = supplyChest.z
@@ -780,6 +827,13 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
               memory: brain.memory,
               signal
             })
+          }
+        }
+        if (actLower === 'deposit' && res?.deposited && brain.activeOrder && typeof sumOrderDeposited === 'function') {
+          const addedOrderDep = sumOrderDeposited(res.deposited, brain.activeOrder.item)
+          if (addedOrderDep > 0) {
+            brain.activeOrder.totalDeposited = (brain.activeOrder.totalDeposited || 0) + addedOrderDep
+            if (typeof brain.setActiveOrder === 'function') brain.setActiveOrder(brain.activeOrder)
           }
         }
         if (sender && res?.ok !== false && bot?.entity?.position) brain.soak?.setAnchor(bot.entity.position, 'chest_interact')
@@ -1307,9 +1361,12 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
       const rawItem = normalizeDeliveryItemName(bot, args.item)
       if (!rawItem) return { ok: false, error: 'deliver_item requires an item name.' }
       const stackSize = getItemStackSize(bot, rawItem)
+      const rawCountNum = Number(args.count)
       const count = (args.stacks !== undefined && args.stacks !== null && Number.isFinite(Number(args.stacks)))
         ? Math.max(1, Math.round(Number(args.stacks) * stackSize))
-        : Math.max(1, Math.round(Number(args.count) || 1))
+        : (String(args.count ?? '').trim().toLowerCase() === 'all' || (args.count !== undefined && args.count !== null && Number.isFinite(rawCountNum) && rawCountNum <= 0))
+            ? -1
+            : Math.max(1, Math.round(rawCountNum || 1))
       const res = await deliverItem(agent, {
         item: rawItem,
         count,
@@ -1321,6 +1378,7 @@ async function executeTool (brain, name, args = {}, { sender, signal } = {}) {
         z: args.z,
         allowCraft: args.allowCraft !== false,
         memory: brain.memory,
+        say: (msg) => brain.saySafe(msg),
         signal
       })
       if (res?.offer) {

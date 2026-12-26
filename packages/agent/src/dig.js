@@ -974,19 +974,35 @@ async function walkOnto (bot, entity, signal) {
   const pickupMoves = navigate.movements(bot, { canDig: false, allow1by1towers: false, scafoldingBlocks: [] })
   let clearedLeaves = false
   let clearedNiche = false
+  let clearedLedge = false
   while (bot.entities[entity.id] && Date.now() < deadline) {
     checkAbort(signal)
     const p = entity.position
-    if (bot.entity.position.distanceTo(p) < 1.35) { await waitTicks(bot, 3, signal); continue }
-    // Skip unreachable overhead ceiling-ledge drops (e.g. mined ceiling ore vein >=1.75m above feet with walk-only moves)
     const horizDist = Math.hypot(p.x - bot.entity.position.x, p.z - bot.entity.position.z)
-    if (p.y - bot.entity.position.y > 1.75 && horizDist < 2.6) break
+    if (bot.entity.position.distanceTo(p) < 1.55 || (horizDist < 1.45 && Math.abs(p.y - bot.entity.position.y) <= 1.25)) {
+      await waitTicks(bot, 3, signal)
+      continue
+    }
+    const cell = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+    // Drop stranded on an overhead ceiling ledge (>=1.75m above feet): dig the single non-structure support block beneath it once so it falls to tunnel floor
+    if (p.y - bot.entity.position.y > 1.75 && horizDist < 3.2) {
+      if (!clearedLedge && typeof bot.blockAt === 'function') {
+        clearedLedge = true
+        const support = bot.blockAt(cell.offset(0, -1, 0))
+        if (support && !world.isPassable(support) && !world.isLiquid(support) && !isProtected(bot, support.position) && !navigate.isStructureBlock(support.name) && world.safeToDig(bot, support.position) && bot.canDigBlock?.(support)) {
+          await navigate.digSafe(bot, support, signal).catch((err) => { if (isAbort(err)) throw err })
+          await waitTicks(bot, 6, signal)
+          continue
+        }
+      }
+      break
+    }
     const goal = new (goals().GoalNear)(p.x, p.y, p.z, 1.4)
     let unreachable = false
     await navigate.goto(bot, goal, {
       signal,
       movements: pickupMoves,
-      timeout: Math.max(1000, deadline - Date.now()),
+      timeout: Math.max(1000, Math.min(2500, deadline - Date.now())),
       attempts: 0,
       legs: false,
       escape: false,
@@ -997,7 +1013,6 @@ async function walkOnto (bot, entity, signal) {
     })
     if (unreachable) {
       const distToDrop = bot.entity.position.distanceTo(p)
-      const cell = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
       // Low tree foliage blocking walk-only pickup: clear up to 3 non-protected leaf blocks between bot and drop
       if (!clearedLeaves && bot.entities[entity.id] && distToDrop <= 5.5 && typeof bot.blockAt === 'function') {
         clearedLeaves = true
@@ -1029,12 +1044,25 @@ async function walkOnto (bot, entity, signal) {
           continue
         }
       }
-      // Drop sitting inside a 1-block-tall rock pocket right next to us: dig the overhanging non-structure block once
+      // Drop sitting inside a 1-block-tall rock pocket or floor niche right next to us: dig the overhanging non-structure lip once
       if (!clearedNiche && bot.entities[entity.id] && distToDrop <= 4.2 && typeof bot.blockAt === 'function') {
         clearedNiche = true
-        const over = bot.blockAt(cell.offset(0, 1, 0))
-        if (over && !world.isPassable(over) && !navigate.isStructureBlock(over.name) && world.safeToDig(bot, over.position) && bot.canDigBlock?.(over)) {
-          await navigate.digSafe(bot, over, signal).catch((err) => { if (isAbort(err)) throw err })
+        const myFeetY = Math.floor(bot.entity.position.y)
+        const nicheTargets = []
+        const over1 = bot.blockAt(cell.offset(0, 1, 0))
+        if (over1 && !world.isPassable(over1) && !isProtected(bot, over1.position) && !navigate.isStructureBlock(over1.name) && world.safeToDig(bot, over1.position) && bot.canDigBlock?.(over1)) {
+          nicheTargets.push(over1)
+        }
+        if (cell.y < myFeetY) {
+          const over2 = bot.blockAt(cell.offset(0, 2, 0))
+          if (over2 && !world.isPassable(over2) && !isProtected(bot, over2.position) && !navigate.isStructureBlock(over2.name) && world.safeToDig(bot, over2.position) && bot.canDigBlock?.(over2)) {
+            nicheTargets.push(over2)
+          }
+        }
+        if (nicheTargets.length) {
+          for (const nb of nicheTargets) {
+            await navigate.digSafe(bot, nb, signal).catch((err) => { if (isAbort(err)) throw err })
+          }
           await navigate.stepTo(bot, cell, signal, { ticks: 20 }).catch((err) => { if (isAbort(err)) throw err })
           continue
         }

@@ -245,7 +245,7 @@ function buildMiningKitPlan (bot, contents = [], { mode = 'essentials', allowDia
         if (take > 0) { desiredList.push({ stack: st, want: take }); pulledIron += take }
       }
     }
-    if (!hasHighTierPick && carriedWorkhorse === 0 && (carriedCounts.copper_ingot || 0) < 6) {
+    if (!hasHighTierPick && (carriedCounts.copper_pickaxe || 0) === 0 && (carriedCounts.copper_ingot || 0) < 6) {
       const needCopper = 6 - (carriedCounts.copper_ingot || 0)
       let pulledCopper = 0
       for (const st of contents) {
@@ -253,6 +253,19 @@ function buildMiningKitPlan (bot, contents = [], { mode = 'essentials', allowDia
         if (st?.name !== 'copper_ingot') continue
         const take = Math.min(st.count || 1, needCopper - pulledCopper)
         if (take > 0) { desiredList.push({ stack: st, want: take }); pulledCopper += take }
+      }
+      // If chest has raw_copper (and bot has furnace + fuel) instead of smelted copper_ingot, pull up to 9 raw_copper to field-smelt copper pickaxes
+      const hasFurnaceAndFuel = ((carriedCounts.furnace || 0) > 0 || contents.some(s => s?.name === 'furnace')) &&
+        ((carriedCounts.coal || 0) + (carriedCounts.charcoal || 0) > 0 || contents.some(s => s?.name === 'coal' || s?.name === 'charcoal'))
+      if (pulledCopper === 0 && hasFurnaceAndFuel && (carriedCounts.raw_copper || 0) < 9) {
+        const needRawCopper = 9 - (carriedCounts.raw_copper || 0)
+        let pulledRaw = 0
+        for (const st of contents) {
+          if (pulledRaw >= needRawCopper) break
+          if (st?.name !== 'raw_copper') continue
+          const take = Math.min(st.count || 1, needRawCopper - pulledRaw)
+          if (take > 0) { desiredList.push({ stack: st, want: take }); pulledRaw += take }
+        }
       }
     }
   }

@@ -1358,4 +1358,60 @@ describe('Phase 4 lifecycle caps, cancellation, and WeakMap hooks', () => {
     })
     assert.strictEqual(dig.nearStructure(deepHouseBot, new Vec3(1527, -59, 1781)), true)
   })
+
+  it('v1.8.2: dig.pickupNear drops ceiling-ledge ore items by digging the single support rock below them', async () => {
+    const dig = require('../src/dig')
+    const navigateMod = require('../src/skills/navigate')
+    const origDigSafe = navigateMod.digSafe
+    const origMoves = navigateMod.movements
+    const origGoto = navigateMod.goto
+    const dugSupports = []
+    let collectedCount = 0
+    const dropEntity = {
+      id: 901,
+      name: 'item',
+      position: new Vec3(10.5, 18.2, 10.5),
+      getDroppedItem: () => ({ name: 'raw_iron' })
+    }
+    const ledgeBot = {
+      entity: { position: new Vec3(10.5, 16, 9.5) },
+      entities: { 901: dropEntity },
+      inventory: {
+        items: () => collectedCount > 0 ? [{ name: 'raw_iron', count: collectedCount }] : [],
+        slots: new Array(46).fill(null)
+      },
+      registry: { items: {}, blocksByName: {} },
+      blockAt: (p) => {
+        const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+        if (f.x === 10 && f.y === 17 && f.z === 10 && !dugSupports.length) {
+          return { name: 'stone', position: f, boundingBox: 'block', diggable: true, material: 'mineable/pickaxe' }
+        }
+        return { name: 'air', position: f, boundingBox: 'empty', diggable: false }
+      },
+      canDigBlock: () => true,
+      waitForTicks: async () => {
+        if (dugSupports.length && ledgeBot.entities[901]) {
+          // Support block was dug -> ore falls to floor and gets picked up
+          dropEntity.position = new Vec3(10.5, 16.2, 10.2)
+          delete ledgeBot.entities[901]
+          collectedCount = 1
+        }
+      }
+    }
+    navigateMod.movements = () => ({})
+    navigateMod.goto = async () => ({ reached: true })
+    navigateMod.digSafe = async (_b, blk) => {
+      dugSupports.push(`${blk.position.x},${blk.position.y},${blk.position.z}`)
+      return true
+    }
+    try {
+      const ok = await dig.pickupNear(ledgeBot, new Vec3(10.5, 16, 9.5), { radius: 4, item: 'raw_iron', wait: 200, timeout: 3000 })
+      assert.strictEqual(ok, true)
+      assert.deepStrictEqual(dugSupports, ['10,17,10'], 'must dig the single support stone beneath ceiling-ledge ore drop')
+    } finally {
+      navigateMod.digSafe = origDigSafe
+      navigateMod.movements = origMoves
+      navigateMod.goto = origGoto
+    }
+  })
 })

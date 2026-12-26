@@ -259,53 +259,68 @@ async function withContainer (agent, container, fn, { signal } = {}) {
   posList.sort((a, b) => Math.hypot(a.x - bp.x, a.y - bp.y, a.z - bp.z) - Math.hypot(b.x - bp.x, b.y - bp.y, b.z - bp.z))
 
   let lastErr = null
-  for (const p of posList) {
-    if (signal?.aborted) throw new Error('aborted')
-    const dist = Math.hypot(p.x + 0.5 - bot.entity.position.x, p.y - bot.entity.position.y, p.z + 0.5 - bot.entity.position.z)
-    const distY = Math.abs(p.y - bot.entity.position.y)
-    let gotoErr = null
-    if (dist > 14 || distY > 6) {
-      const { walkToPosition } = require('./skills/navigation')
-      await walkToPosition(agent, p, {
-        range: 2.5,
-        goal: 'near',
-        timeout: Math.min(90000, Math.max(20000, Math.round(dist * 1000))),
-        signal,
-        allowDigFallback: false
-      }).catch((err) => {
-        gotoErr = err
-        lastErr = err
-      })
-    } else if (dist > 3.2) {
-      await navigate.goto(bot, new goals.GoalNear(p.x, p.y, p.z, 2.5), {
-        signal,
-        movements: walkMoves,
-        timeout: 15000,
-        attempts: dist > 4 ? 2 : 1,
-        legs: false,
-        escape: false
-      }).catch((err) => {
-        gotoErr = err
-        lastErr = err
-      })
-    }
-    const afterDist = Math.hypot(p.x + 0.5 - bot.entity.position.x, p.y - bot.entity.position.y, p.z + 0.5 - bot.entity.position.z)
-    if (gotoErr && afterDist > 4.8) continue
-    if (agent.safety?.busy) await agent.safety.idle(signal).catch(() => {})
-    const block = bot.blockAt?.(toVec3(p))
-    if (!block || !SORTABLE_SET.has(block.name)) continue
+  for (let combatRetry = 0; combatRetry < 2; combatRetry++) {
+    let sawCombatInterrupt = false
+    for (const p of posList) {
+      if (signal?.aborted) throw new Error('aborted')
+      if (agent.safety?.busy) {
+        sawCombatInterrupt = true
+        await agent.safety.idle(signal).catch(() => {})
+      }
+      const dist = Math.hypot(p.x + 0.5 - bot.entity.position.x, p.y - bot.entity.position.y, p.z + 0.5 - bot.entity.position.z)
+      const distY = Math.abs(p.y - bot.entity.position.y)
+      let gotoErr = null
+      if (dist > 14 || distY > 6) {
+        const { walkToPosition } = require('./skills/navigation')
+        await walkToPosition(agent, p, {
+          range: 2.5,
+          goal: 'near',
+          timeout: Math.min(90000, Math.max(20000, Math.round(dist * 1000))),
+          signal,
+          allowDigFallback: false
+        }).catch((err) => {
+          gotoErr = err
+          lastErr = err
+        })
+      } else if (dist > 3.2) {
+        await navigate.goto(bot, new goals.GoalNear(p.x, p.y, p.z, 2.5), {
+          signal,
+          movements: walkMoves,
+          timeout: 15000,
+          attempts: dist > 4 ? 2 : 1,
+          legs: false,
+          escape: false
+        }).catch((err) => {
+          gotoErr = err
+          lastErr = err
+        })
+      }
+      if (agent.safety?.busy || agent.safety?.recentlyIntervened?.(4000)) {
+        sawCombatInterrupt = true
+        if (agent.safety?.busy) await agent.safety.idle(signal).catch(() => {})
+      }
+      const afterDist = Math.hypot(p.x + 0.5 - bot.entity.position.x, p.y - bot.entity.position.y, p.z + 0.5 - bot.entity.position.z)
+      if (gotoErr && afterDist > 4.8) continue
+      const block = bot.blockAt?.(toVec3(p))
+      if (!block || !SORTABLE_SET.has(block.name)) continue
 
-    let win = null
-    try {
-      win = await bot.openContainer(block)
-      return await fn(win, block)
-    } catch (err) {
-      lastErr = err
-    } finally {
-      if (win) {
-        await Promise.resolve(win.close?.()).catch(() => {})
+      let win = null
+      try {
+        win = await bot.openContainer(block)
+        return await fn(win, block)
+      } catch (err) {
+        lastErr = err
+        if (agent.safety?.busy || agent.safety?.recentlyIntervened?.(4000)) {
+          sawCombatInterrupt = true
+        }
+      } finally {
+        if (win) {
+          await Promise.resolve(win.close?.()).catch(() => {})
+        }
       }
     }
+    if (!sawCombatInterrupt || signal?.aborted) break
+    if (agent.safety?.busy) await agent.safety.idle(signal).catch(() => {})
   }
   throw lastErr || new Error(`Could not open container at ${container.id}`)
 }
@@ -1098,7 +1113,7 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
         return res
       }, { signal }).catch(() => {
         markUnreachable(src, signal, agent)
-        fullSet.add(src.id)
+        if (src.live?.unreachable) fullSet.add(src.id)
         return { movedStacks: 0, movedItems: 0 }
       })
 
@@ -1145,7 +1160,7 @@ async function sortStorageRoom (agent, { memory, radius = 12, labelSigns = false
             }
           }, { signal }).catch(() => {
             markUnreachable(dest, signal, agent)
-            fullSet.add(destId)
+            if (dest.live?.unreachable) fullSet.add(destId)
           })
           if (shuttle.totalItems() < beforeCount) progress = true
         }

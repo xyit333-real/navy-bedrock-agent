@@ -1277,5 +1277,51 @@ describe('@bedboo/realm-ai chat, config & LLM', () => {
       parseFallbackCommand('prepare to mine for diamonds', 'vinifishy', bot),
       { name: 'strip_mine', args: { ore: 'diamond', count: 16 } }
     )
+
+    // 7. v1.8.2 chat hygiene: ONE_SHOT_ACK_TOOLS does not swallow query tools, STATUS_COORD_RE ignores "where are you going",
+    //    fallback routes carry on / mine with copper / give me all your iron, and answerReadOnlyQuery includes recent chat history
+    const { ONE_SHOT_ACK_TOOLS } = require('../src/prompts')
+    const { checkStatusQuery } = require('../src/chat_router')
+    assert.strictEqual(ONE_SHOT_ACK_TOOLS.has('what_can_i_craft'), false)
+    assert.strictEqual(ONE_SHOT_ACK_TOOLS.has('scan_area'), false)
+    assert.strictEqual(checkStatusQuery('where are you going?! im right here?!', { bot }), null)
+    assert.ok(checkStatusQuery('where are you?', { bot })?.reply?.includes('Current position'))
+    assert.deepStrictEqual(parseFallbackCommand('alright navy, carry on then', 'vinifishy', bot), {
+      name: 'resume_autonomous',
+      args: {}
+    })
+    assert.deepStrictEqual(parseFallbackCommand('u really should be mining with copper pickaxes', 'vinifishy', bot), {
+      name: 'obtain_item',
+      args: { item: 'copper_pickaxe', count: 2 }
+    })
+    assert.deepStrictEqual(parseFallbackCommand('give me all your iron', 'vinifishy', bot), {
+      name: 'deliver_item',
+      args: { item: 'iron_ingot', count: -1, targetType: 'player', toPlayer: 'vinifishy' }
+    })
+
+    // answerReadOnlyQuery includes recent chat history so follow-up questions make sense
+    const roMemPath = path.join(os.tmpdir(), `realm-ai-ro-hist-${Date.now()}.json`)
+    try {
+      let seenPrompt = ''
+      const roBrain = new RealmBrain({
+        agent: { bot, _abortTask: () => {} },
+        llm: {
+          configured: true,
+          complete: async ({ messages }) => {
+            seenPrompt = messages[0]?.content || ''
+            return { text: '', calls: [{ id: 's1', name: 'say', args: { message: '41 raw iron is stored in the Y16 chest.' } }] }
+          }
+        },
+        memory: new MemoryStore(roMemPath),
+        config: { autonomousPlay: false, joinGreeting: false, botTrigger: 'navy', owners: [] },
+        log: () => {}
+      })
+      roBrain.chatHistory.push('vinifishy: hows it going navy', 'NavyBench6484: Iron quota progress is 37 of 192 units.')
+      await roBrain.answerReadOnlyQuery('vinifishy', 'last time i checked you had 37. what happened?')
+      assert.ok(seenPrompt.includes('Recent chat:'), 'answerReadOnlyQuery must include Recent chat history')
+      assert.ok(seenPrompt.includes('37 of 192'), 'answerReadOnlyQuery must pass prior chat turns')
+    } finally {
+      fs.rmSync(roMemPath, { force: true })
+    }
   })
 })

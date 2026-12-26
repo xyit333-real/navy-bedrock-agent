@@ -2948,4 +2948,191 @@ describe('@bedboo/realm-ai skills & containers', () => {
       fs.rmSync(tmpMem, { force: true })
     }
   })
+
+  it('v1.8.2: preserves work_order progress on restart/resume, resolves deliver_item count:-1 from nearest chest with chat announcement, pulls raw_copper for smelting, and retries container access after combat', async () => {
+    const { Vec3 } = require('vec3')
+    const { executeTool } = require('../src/tool_executor')
+    const { deliverItem } = require('../src/skills/delivery')
+    const { buildMiningKitPlan } = require('../src/skills/containers')
+    const { withContainer } = require('../src/storage')
+    const navigateMod = require('@bedboo/agent/src/skills/navigate')
+    const origGoto = navigateMod.goto
+    const origMoves = navigateMod.movements
+    const origEnsure = navigateMod.ensurePathfinder
+
+    const tmpMem = path.join(os.tmpdir(), `realm-ai-v182-${Date.now()}.json`)
+    try {
+      const mem = new MemoryStore(tmpMem)
+      mem.updateStorage({
+        schemaVersion: 2,
+        roomCenter: { x: 1664, y: 74, z: 1785, dimension: 'overworld' },
+        radius: 16,
+        chests: {
+          '1611,16,1788': {
+            id: '1611,16,1788',
+            dimension: 'overworld',
+            at: { x: 1611, y: 16, z: 1788 },
+            positions: [{ x: 1611, y: 16, z: 1788 }],
+            capacity: 54,
+            freeSlots: 10,
+            items: { raw_iron: 41, raw_copper: 46 }
+          }
+        }
+      })
+
+      // 1. work_order(start) for same ore preserves totalDeposited: 37 (never wipes to 0) and supports resume
+      const mockBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(1561, 16, 1820) },
+        inventory: { items: () => [{ name: 'raw_iron', count: 5 }], slots: new Array(46).fill(null) },
+        blockAt: () => ({ name: 'stone' }),
+        findBlocks: () => []
+      }
+      const mockBrain = {
+        agent: { bot: mockBot },
+        memory: mem,
+        soak: false,
+        activeOrder: {
+          item: 'raw_iron',
+          ore: 'iron',
+          mode: 'strip_mine',
+          targetCount: 192,
+          targetY: 16,
+          depositThreshold: 16,
+          depositSurplus: true,
+          depositChest: { x: 1611, y: 16, z: 1788 },
+          owner: 'vinifishy',
+          totalDeposited: 37,
+          startedAt: 1000
+        },
+        getMineSupplyChest: () => ({ x: 1611, y: 16, z: 1788, dimension: 'overworld' }),
+        getHomeChest: () => null,
+        setActiveOrder (o) { this.activeOrder = o }
+      }
+      const restartRes = await executeTool(mockBrain, 'work_order', { action: 'start', item: 'raw_iron', targetCount: 192, targetY: 16 }, { sender: 'vinifishy' })
+      assert.strictEqual(restartRes.ok, true)
+      assert.strictEqual(restartRes.status, 'resumed')
+      assert.strictEqual(mockBrain.activeOrder.totalDeposited, 37, 'must preserve totalDeposited when restarting same work order')
+      assert.strictEqual(mockBrain.activeOrder.startedAt, 1000)
+
+      const resumeRes = await executeTool(mockBrain, 'work_order', { action: 'resume' }, { sender: 'vinifishy' })
+      assert.strictEqual(resumeRes.ok, true)
+      assert.strictEqual(resumeRes.progress, 42)
+
+      const statusRes = await executeTool(mockBrain, 'work_order', { action: 'status' }, { sender: 'vinifishy' })
+      assert.strictEqual(statusRes.storedInDepositChest, 41)
+      assert.strictEqual(statusRes.progress, 46)
+
+      // 2. deliverItem with count:-1, item:'iron_ingot' when carrying 0 resolves to Y16 chest's 41 raw_iron, announces in chat, and skips Y=74 roomCenter
+      const walkedTargets = []
+      const spoken = []
+      const invItems = []
+      const chestItems = [{ type: 400, name: 'raw_iron', metadata: 0, count: 41 }]
+      const dropped = []
+      navigateMod.ensurePathfinder = () => {}
+      navigateMod.movements = () => ({})
+      navigateMod.goto = async (b, goal) => {
+        if (Number.isFinite(goal?.x) && Number.isFinite(goal?.z)) {
+          walkedTargets.push({ x: Math.round(goal.x), y: Math.round(goal.y ?? b.entity.position.y), z: Math.round(goal.z) })
+          b.entity.position = new Vec3(goal.x, goal.y ?? b.entity.position.y, goal.z)
+        }
+        return { reached: true }
+      }
+      const delBot = {
+        game: { dimension: 'overworld' },
+        entity: { position: new Vec3(1561, 16, 1820) },
+        players: { vinifishy: { username: 'vinifishy', entity: { position: new Vec3(1571, 16, 1820) } } },
+        entities: { 9: { type: 'player', username: 'vinifishy', position: new Vec3(1571, 16, 1820) } },
+        inventory: {
+          items: () => invItems,
+          slots: new Array(46).fill(null),
+          emptySlotCount: () => 25
+        },
+        registry: { itemsByName: { raw_iron: { id: 400, stackSize: 64 }, iron_ingot: { id: 265, stackSize: 64 } }, blocksByName: {} },
+        blockAt: (p) => {
+          const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
+          if (f.x === 1611 && f.y === 16 && f.z === 1788) return { name: 'chest', position: f, boundingBox: 'block' }
+          return { name: 'stone', position: f, boundingBox: 'block' }
+        },
+        openContainer: async () => ({
+          containerItems: () => chestItems,
+          withdraw: async (_t, _m, cnt) => {
+            const take = Math.min(cnt, chestItems[0].count)
+            chestItems[0].count -= take
+            const existing = invItems.find(i => i.name === 'raw_iron')
+            if (existing) existing.count += take
+            else invItems.push({ type: 400, name: 'raw_iron', metadata: 0, count: take })
+          },
+          close: async () => {}
+        }),
+        lookAt: async () => {},
+        toss: async (_t, _m, cnt) => {
+          const existing = invItems.find(i => i.name === 'raw_iron')
+          if (existing) existing.count = Math.max(0, existing.count - cnt)
+          dropped.push(cnt)
+        },
+        waitForTicks: async () => {}
+      }
+      const delRes = await deliverItem({
+        bot: delBot,
+        _memory: mem,
+        run: async (_skill, args) => {
+          if (Number.isFinite(args?.x) && Number.isFinite(args?.z)) {
+            delBot.entity.position = new Vec3(args.x, args.y ?? delBot.entity.position.y, args.z)
+          } else {
+            delBot.entity.position = new Vec3(1571, 16, 1820)
+          }
+          return { ok: true }
+        }
+      }, {
+        item: 'iron_ingot',
+        count: -1,
+        targetType: 'player',
+        toPlayer: 'vinifishy',
+        memory: mem,
+        say: (m) => spoken.push(m)
+      })
+      assert.strictEqual(delRes.ok, true, `expected delRes.ok=true, got ${JSON.stringify(delRes)}`)
+      assert.strictEqual(delRes.item, 'raw_iron')
+      assert.strictEqual(delRes.delivered, 41, 'must deliver all 41 raw_iron instead of clamping count:-1 to 1')
+      assert.ok(spoken.some(s => /1611.*16.*1788/i.test(s)), `must announce Y16 chest trip in chat, got ${JSON.stringify(spoken)}`)
+      assert.strictEqual(walkedTargets.some(t => t.y >= 70), false, `must not detour to Y=74 roomCenter when Y16 chest holds the iron: ${JSON.stringify(walkedTargets)}`)
+
+      // 3. buildMiningKitPlan pulls raw_copper (up to 9) when bot has furnace + coal and 0 copper pickaxes/ingots
+      const rawCopperPlan = buildMiningKitPlan(
+        { inventory: { slots: new Array(46).fill(null), items: () => [{ name: 'furnace', count: 1 }, { name: 'coal', count: 8 }] } },
+        [{ name: 'raw_copper', count: 46 }],
+        { mode: 'mining_kit' }
+      )
+      assert.ok(rawCopperPlan.some(p => p.stack?.name === 'raw_copper' && p.want === 9), `expected 9 raw_copper pull for smelting, got ${JSON.stringify(rawCopperPlan)}`)
+
+      // 4. withContainer retries once after a safety combat interruption instead of failing immediately
+      let openAttempts = 0
+      let safetyBusy = true
+      const combatSortAgent = {
+        safety: {
+          get busy () { return safetyBusy },
+          recentlyIntervened: () => openAttempts === 1,
+          idle: async () => { safetyBusy = false }
+        },
+        bot: {
+          entity: { position: new Vec3(10, 74, 10) },
+          blockAt: () => ({ name: 'chest', position: new Vec3(11, 74, 10) }),
+          openContainer: async () => {
+            openAttempts++
+            if (openAttempts === 1) throw new Error('interrupted by combat')
+            return { close: async () => {} }
+          }
+        }
+      }
+      const retryVal = await withContainer(combatSortAgent, { id: '11,74,10', primaryPos: { x: 11, y: 74, z: 10 }, positions: [{ x: 11, y: 74, z: 10 }] }, async () => 'sorted_ok', {})
+      assert.strictEqual(retryVal, 'sorted_ok')
+      assert.strictEqual(openAttempts, 2, 'must retry container open once after combat interruption')
+    } finally {
+      navigateMod.goto = origGoto
+      navigateMod.movements = origMoves
+      navigateMod.ensurePathfinder = origEnsure
+      fs.rmSync(tmpMem, { force: true })
+    }
+  })
 })
